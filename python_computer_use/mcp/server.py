@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -410,6 +411,13 @@ def _win_dict(w) -> dict:
 def main() -> None:
     import asyncio
 
+    print(
+        "[python-computer-use] This server exposes control of the local Windows "
+        "desktop (window focus, UI-tree reads, click/type) to the MCP client. "
+        "Avoid sharing sensitive or personal information you do not want the "
+        "client to see or act on.",
+        file=sys.stderr,
+    )
     asyncio.run(build_server().run_stdio_async())
 
 
