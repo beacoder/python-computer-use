@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly (Mon 06:00 UTC) so pip-audit catches newly disclosed CVEs even
+    # without a code change.
+    - cron: "0 6 * * 1"
+
+jobs:
+  lint:
+    name: Ruff (lint + format)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format (check only)
+        run: ruff format --check .
+
+  typecheck:
+    name: Pyright
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install package + pyright
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # The Windows provider imports comtypes/ctypes.WinDLL; type-check
+            # it with its extra installed.
+            pip install -e ".[dev,windows]"
+          else
+            pip install -e ".[dev]"
+          fi
+
+      # Pyright is a blocking gate: any diagnostic fails the build.
+      - name: Pyright
+        run: pyright
+
+  test:
+    name: Tests (py${{ matrix.python-version }} on ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" "coverage[toml]>=7.0"
+
+      - name: Run tests with coverage
+        run: coverage run -m unittest discover -t . -s tests -v
+
+      # The Windows provider needs a real desktop session and is omitted
+      # from coverage on every platform in Phase 1; the gate measures the
+      # platform-independent core + MCP layer.
+      - name: Coverage report (enforces fail_under)
+        run: coverage report
+
+      - name: Coverage XML
+        if: always()
+        run: coverage xml --fail-under=0
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  package:
+    name: Build wheel, install & CLI smoke test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist + wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install the built wheel into a clean venv
+        shell: bash
+        run: |
+          python -m venv wheeltest
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_PY=wheeltest/Scripts/python
+          else
+            VENV_PY=wheeltest/bin/python
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install dist/*.whl
+
+      - name: CLI smoke test
+        # Run from a neutral directory: if we ran inside the checkout, the
+        # source `computer_use/` tree would shadow the installed wheel on
+        # sys.path and we'd be testing the source, not the built artifact.
+        shell: bash
+        run: |
+          set -euxo pipefail
+          NEUTRAL_DIR=$(mktemp -d)
+          cd "$NEUTRAL_DIR"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/computer-use.exe"
+            PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
+          else
+            BIN="$GITHUB_WORKSPACE/wheeltest/bin/computer-use"
+            PY="$GITHUB_WORKSPACE/wheeltest/bin/python"
+          fi
+          # Console script is installed and importable
+          "$BIN" --help
+          # Module entry point works too
+          "$PY" -m computer_use --help
+          # Import resolves to the INSTALLED wheel
+          "$PY" - <<'PY'
+          import computer_use
+          loc = computer_use.__file__
+          assert "site-packages" in loc, f"imported source, not wheel: {loc}"
+          print("wheel import OK:", loc)
+          PY
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/*
+
+  audit:
+    name: pip-audit (dependency CVEs)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pip-audit>=2.7"
+
+      # Audit the PROJECT's dependency closure resolved from pyproject.toml
+      # (mss, Pillow, mcp, psutil + transitives) — NOT the whole runner
+      # environment, which would flag unrelated tooling like pip/setuptools.
+      # Record accepted/unfixable advisories in .pip-audit-known-vulnerabilities.
+      - name: pip-audit
+        shell: bash
+        run: |
+          IGNORE_VULNS=""
+          if [ -f .pip-audit-known-vulnerabilities ]; then
+            while IFS= read -r vuln_id || [ -n "$vuln_id" ]; do
+              # Skip blank lines and comments
+              case "$vuln_id" in ''|\#*) continue ;; esac
+              IGNORE_VULNS="$IGNORE_VULNS --ignore-vuln $vuln_id"
+            done < .pip-audit-known-vulnerabilities
+          fi
+          pip-audit . --strict --progress-spinner=off $IGNORE_VULNS

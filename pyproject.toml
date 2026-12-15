@@ -1,0 +1,100 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-computer-use"
+version = "0.1.0"
+description = "A lightweight, cross-platform Desktop Automation Engine with MCP server."
+authors = [
+    {name = "Huming Chen", email = "chenhuming@gmail.com"}
+]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14"
+]
+dependencies = [
+    "mss>=9",
+    "Pillow>=10",
+    "mcp>=2.0,<3",
+    "psutil>=5",
+]
+
+[project.urls]
+Homepage = "https://github.com/beacoder/python-computer-use"
+
+[project.optional-dependencies]
+# Windows accessibility + input backend.  The core library and tests run on
+# any platform; this extra is only needed to actually drive a Windows desktop.
+windows = [
+    "comtypes>=1.2; sys_platform == 'win32'",
+]
+
+# Tooling used by CI (lint + type check + wheel build + coverage + audit).
+# Install with:  pip install -e ".[dev]"
+dev = [
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+    "build>=1.2",
+    "coverage[toml]>=7.0",
+    "pip-audit>=2.7",
+    "pytest>=8",
+]
+
+[project.scripts]
+computer-use = "computer_use.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["computer_use*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# Core pyflakes (F) + pycodestyle error (E), plus import sorting (I),
+# bugbears (B), pyupgrade (UP) and simplify (SIM).  The tree is clean
+# under this set (CI blocks on it).
+select = ["E", "F", "I", "B", "UP", "SIM"]
+# E501 (line-too-long) is left to the formatter.
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["computer_use"]
+venvPath = "."
+venv = "venv"
+pythonVersion = "3.11"
+# "standard" adds override-compatibility and possibly-unbound checks on top of
+# basic without the full strict firehose.
+typeCheckingMode = "standard"
+
+[tool.coverage.run]
+source = ["computer_use"]
+branch = true
+# The Windows provider is only exercised on Windows; omit it elsewhere so
+# the gate measures code the platform can actually run.
+omit = [
+    "computer_use/providers/windows.py",
+    "computer_use/cli.py",
+    "computer_use/__main__.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+# The Windows provider and CLI are omitted (they need a real desktop);
+# the gate measures the platform-independent core + MCP layer.
+fail_under = 90
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
