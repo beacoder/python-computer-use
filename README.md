@@ -1,7 +1,17 @@
+<div align="center">
+
 # python-computer-use
 
 Lightweight, cross-platform Desktop Automation Engine: a "Playwright for
 Desktop" — discover apps, understand UIs, locate controls, act, and verify.
+
+[![CI](https://github.com/beacoder/python-computer-use/actions/workflows/ci.yml/badge.svg)](https://github.com/beacoder/python-computer-use/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/python-computer-use.svg)](https://pypi.org/project/python-computer-use/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/python-computer-use?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/python-computer-use)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+</div>
 
 Three faces, one core:
 
