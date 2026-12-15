@@ -1,0 +1,77 @@
+# AGENTS.md
+
+Desktop automation engine ("Playwright for Desktop"): Python library + MCP
+server + CLI. Windows is the only implemented provider; core logic is
+platform-independent.
+
+## Commands
+
+The product targets Windows, but the core + MCP tests run on any platform.
+Use the venv layout of your platform (`venv\Scripts\` on Windows,
+`venv/bin/` on POSIX). The `Makefile` hardcodes `BIN := bin`, so it only
+works with a POSIX venv — CI does not use it.
+
+```bash
+python -m venv venv
+venv\Scripts\pip install -e ".[dev,windows]"   # POSIX: venv/bin/pip
+                                               # dev = ruff/pyright/coverage/pytest
+
+venv\Scripts\python -m unittest discover -t . -s tests -v   # NOT pytest
+ruff check . && ruff format --check .
+pyright                                                     # blocking gate
+coverage run -m unittest discover -t . -s tests -v && coverage report
+```
+
+Run a single test:
+`venv\Scripts\python -m unittest tests.test_core.CoreTests.test_list_and_connect -v`
+
+`pyright` reads `venvPath = "."` / `venv = "venv"` from pyproject, so the
+venv must exist at `./venv` or it cannot resolve imports.
+
+## Architecture
+
+- `computer_use/core/` — platform-independent: `Desktop`/`Window`/
+  `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types.
+  Never touches OS APIs.
+- `computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
+  (`ProviderError`, `ElementNotFoundError`, `StaleRefError`, `WaitTimeout`)
+  + `retry()` helper. New platforms implement this ABC.
+- `computer_use/providers/windows.py` — the only real provider (UIA via
+  comtypes + SendInput). Imports `ctypes.WinDLL` at module scope, so it
+  raises `AttributeError` on import on non-Windows hosts — never import it
+  unconditionally; go through `create_provider()`.
+- `computer_use/mcp/server.py` — stdio MCP server, 29 tools, one lazily
+  created global `Desktop`.
+- `computer_use/cli.py` — argparse CLI, entry point `computer-use`.
+
+## Conventions & gotchas
+
+- **Tests use stdlib `unittest`**, not pytest (pytest is in dev deps but CI
+  and the `Makefile` both run `unittest discover`).
+  `tests/test_windows_provider.py` is `@unittest.skipUnless(IS_WINDOWS, ...)`
+  — it drives a real Notepad window, so it is skipped on non-Windows
+  (11 skips on Linux).
+- **Coverage gate is 90%** (`fail_under` in pyproject) and deliberately
+  omits `providers/windows.py`, `cli.py`, `__main__.py` — the gate measures
+  core + MCP only. Don't lower it to make a change pass.
+- **mcp is v2**: import `from mcp.server.mcpserver import MCPServer` (not the
+  v1 `mcp.server.Server` API). Constraint is `mcp>=2.0,<3`.
+- **mss>=10.2** is required for the `mss.MSS` class; the old `mss.mss()`
+  factory is deprecated.
+- **Element ref lifecycle**: `observe()`/`find()` register elements in a
+  `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
+  against a fresh tree and raises `StaleRefError` if gone. Batched elements
+  (e.g. from `get_children`) must be registered in ONE snapshot, not one per
+  element (linear ref lookup).
+- **CI runs on `windows-latest`** for all jobs (lint, typecheck, tests,
+  wheel build, pip-audit). The wheel smoke test installs the built wheel in a
+  clean venv and runs from a neutral directory so the source tree doesn't
+  shadow it.
+- **pip-audit** is strict; if you need to accept an unfixable CVE, create
+  `.pip-audit-known-vulnerabilities` (one ID per line, `#` comments) — CI
+  reads it if present.
+- **Release** is automated: publishing a GitHub release triggers
+  `release.yml` which builds and publishes to PyPI.
+- Python >= 3.11; ruff line-length 100, E501 ignored (formatter owns it).
+- macOS/Linux providers are Phase 5 — `create_provider()` raises
+  `ProviderError` for them; don't advertise them in classifiers.
