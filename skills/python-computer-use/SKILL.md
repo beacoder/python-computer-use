@@ -1,5 +1,5 @@
 ---
-name: desktop-automation
+name: python-computer-use
 description: 'Expert-level Windows desktop automation using the python-computer-use MCP server. Use for driving native apps and desktop UIs: listing and focusing windows, reading accessibility trees, locating and acting on UI elements, typing and hotkeys, taking screenshots, and verifying UI state.'
 license: MIT
 ---
