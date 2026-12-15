@@ -4,7 +4,7 @@ description: 'Expert-level Windows desktop automation using the python-computer-
 license: MIT
 ---
 
-# Desktop Automation Agent
+# Python Computer Use Agent
 
 ## Overview
 
