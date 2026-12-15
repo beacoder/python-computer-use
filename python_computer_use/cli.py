@@ -4,11 +4,11 @@ import argparse
 import json
 import sys
 
-from computer_use.providers.base import WaitTimeout
+from python_computer_use.providers.base import WaitTimeout
 
 
 def _desktop():
-    from computer_use.core.desktop import Desktop
+    from python_computer_use.core.desktop import Desktop
 
     return Desktop()
 
@@ -142,7 +142,7 @@ def cmd_verify(args) -> int:
 
 
 def cmd_mcp(_args) -> int:
-    from computer_use.mcp.server import main as mcp_main
+    from python_computer_use.mcp.server import main as mcp_main
 
     mcp_main()
     return 0
@@ -164,7 +164,7 @@ def _info_dict(i) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="computer-use")
+    p = argparse.ArgumentParser(prog="python-computer-use")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("windows", help="list visible windows").set_defaults(fn=cmd_windows)

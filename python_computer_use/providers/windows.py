@@ -10,14 +10,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from computer_use.core.types import (
+from python_computer_use.core.types import (
     Element,
     Point,
     Rect,
     Screenshot,
     WindowInfo,
 )
-from computer_use.providers.base import (
+from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,

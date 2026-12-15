@@ -31,7 +31,7 @@ build: setup
 	$(PY) -m build
 
 run: install
-	$(PY) -m computer_use.cli mcp
+	$(PY) -m python_computer_use.cli mcp
 
 clean:
 	rm -rf $(VENV) build dist *.egg-info

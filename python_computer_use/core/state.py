@@ -4,7 +4,7 @@ import itertools
 import time
 from collections.abc import Callable
 
-from computer_use.core.types import Element, Snapshot
+from python_computer_use.core.types import Element, Snapshot
 
 
 class StateManager:
@@ -52,7 +52,7 @@ class StateManager:
         `capture` is a zero-arg callable returning list[Element] for the
         window. Raises StaleRefError if the element can no longer be found.
         """
-        from computer_use.providers.base import StaleRefError
+        from python_computer_use.providers.base import StaleRefError
 
         original = self.get_element(ref)
         fresh = capture()

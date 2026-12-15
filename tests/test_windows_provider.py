@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 
-from computer_use.providers.base import ProviderError
+from python_computer_use.providers.base import ProviderError
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -28,8 +28,8 @@ class WindowsProviderSmokeTests(unittest.TestCase):
     TITLE = "cu-smoke-test"
 
     def setUp(self):
-        from computer_use.core.desktop import Desktop
-        from computer_use.providers.windows import WindowsProvider
+        from python_computer_use.core.desktop import Desktop
+        from python_computer_use.providers.windows import WindowsProvider
 
         self._tmpdir = tempfile.mkdtemp(prefix="cu-smoke-")
         self._path = os.path.join(self._tmpdir, f"{self.TITLE}.txt")
@@ -234,13 +234,13 @@ class WindowsProviderSmokeTests(unittest.TestCase):
                 raise
 
     def test_unknown_window_id(self):
-        from computer_use.providers.base import ElementNotFoundError
+        from python_computer_use.providers.base import ElementNotFoundError
 
         with self.assertRaises(ElementNotFoundError):
             self.desktop.provider.get_window_info("w99999")
 
     def test_unknown_key_raises(self):
-        from computer_use.providers.base import ProviderError
+        from python_computer_use.providers.base import ProviderError
 
         with self.assertRaises(ProviderError):
             self._run_with_timeout(lambda: self.desktop.press_key("not-a-key"), label="press_key")

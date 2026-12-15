@@ -5,8 +5,8 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from computer_use.core.desktop import Desktop
-from computer_use.mcp import server as mcp_server
+from python_computer_use.core.desktop import Desktop
+from python_computer_use.mcp import server as mcp_server
 from tests.test_core import FakeProvider
 
 

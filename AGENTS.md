@@ -30,19 +30,19 @@ venv must exist at `./venv` or it cannot resolve imports.
 
 ## Architecture
 
-- `computer_use/core/` — platform-independent: `Desktop`/`Window`/
+- `python_computer_use/core/` — platform-independent: `Desktop`/`Window`/
   `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types.
   Never touches OS APIs.
-- `computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
+- `python_computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
   (`ProviderError`, `ElementNotFoundError`, `StaleRefError`, `WaitTimeout`)
   + `retry()` helper. New platforms implement this ABC.
-- `computer_use/providers/windows.py` — the only real provider (UIA via
+- `python_computer_use/providers/windows.py` — the only real provider (UIA via
   comtypes + SendInput). Imports `ctypes.WinDLL` at module scope, so it
   raises `AttributeError` on import on non-Windows hosts — never import it
   unconditionally; go through `create_provider()`.
-- `computer_use/mcp/server.py` — stdio MCP server, 29 tools, one lazily
+- `python_computer_use/mcp/server.py` — stdio MCP server, 29 tools, one lazily
   created global `Desktop`.
-- `computer_use/cli.py` — argparse CLI, entry point `computer-use`.
+- `python_computer_use/cli.py` — argparse CLI, entry point `python-computer-use`.
 
 ## Conventions & gotchas
 

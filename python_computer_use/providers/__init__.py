@@ -1,4 +1,4 @@
-from computer_use.providers.base import (
+from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
@@ -22,7 +22,7 @@ def create_provider() -> DesktopProvider:
 
     system = platform.system()
     if system == "Windows":
-        from computer_use.providers.windows import WindowsProvider
+        from python_computer_use.providers.windows import WindowsProvider
 
         return WindowsProvider()
     if system == "Darwin":

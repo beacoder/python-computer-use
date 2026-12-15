@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from computer_use.core.types import (
+from python_computer_use.core.types import (
     Element,
     Point,
     Rect,

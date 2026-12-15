@@ -1,5 +1,5 @@
-from computer_use.core.desktop import Desktop
-from computer_use.core.types import (
+from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.types import (
     Element,
     Point,
     Rect,
@@ -18,4 +18,4 @@ __all__ = [
     "WindowInfo",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

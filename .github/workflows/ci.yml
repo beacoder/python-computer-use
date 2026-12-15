@@ -116,23 +116,23 @@ jobs:
 
       - name: CLI smoke test
         # Run from a neutral directory: if we ran inside the checkout, the
-        # source `computer_use/` tree would shadow the installed wheel on
+        # source `python_computer_use/` tree would shadow the installed wheel on
         # sys.path and we'd be testing the source, not the built artifact.
         shell: bash
         run: |
           set -euxo pipefail
           NEUTRAL_DIR=$(mktemp -d)
           cd "$NEUTRAL_DIR"
-          BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/computer-use.exe"
+          BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/python-computer-use.exe"
           PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
           # Console script is installed and importable
           "$BIN" --help
           # Module entry point works too
-          "$PY" -m computer_use --help
+          "$PY" -m python_computer_use --help
           # Import resolves to the INSTALLED wheel
           "$PY" - <<'PY'
-          import computer_use
-          loc = computer_use.__file__
+          import python_computer_use
+          loc = python_computer_use.__file__
           assert "site-packages" in loc, f"imported source, not wheel: {loc}"
           print("wheel import OK:", loc)
           PY

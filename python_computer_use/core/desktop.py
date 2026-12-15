@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import time
 
-from computer_use.core.locator import Locator
-from computer_use.core.state import StateManager
-from computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
-from computer_use.providers.base import (
+from python_computer_use.core.locator import Locator
+from python_computer_use.core.state import StateManager
+from python_computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
+from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
@@ -344,7 +344,7 @@ class Window:
 class Desktop:
     def __init__(self, provider: DesktopProvider | None = None) -> None:
         if provider is None:
-            from computer_use.providers import create_provider
+            from python_computer_use.providers import create_provider
 
             provider = create_provider()
         self._provider = provider

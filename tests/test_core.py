@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from computer_use.core.desktop import Desktop
-from computer_use.core.locator import Locator
-from computer_use.core.state import StateManager
-from computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
-from computer_use.providers.base import (
+from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.locator import Locator
+from python_computer_use.core.state import StateManager
+from python_computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
+from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     StaleRefError,
@@ -290,7 +290,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(handle.element.role, "button")
 
     def test_wait_for_element_timeout(self):
-        from computer_use.providers.base import WaitTimeout
+        from python_computer_use.providers.base import WaitTimeout
 
         excel = self.desktop.connect("Excel")
         with self.assertRaises(WaitTimeout):
@@ -346,7 +346,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(results[2]["ok"])
 
     def test_retry(self):
-        from computer_use.providers.base import retry
+        from python_computer_use.providers.base import retry
 
         calls = [0]
 
@@ -360,7 +360,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(calls[0], 3)
 
     def test_retry_exhausted(self):
-        from computer_use.providers.base import retry
+        from python_computer_use.providers.base import retry
 
         def always_fail():
             raise RuntimeError("permanent")
@@ -519,8 +519,8 @@ class CoreTests(unittest.TestCase):
     def test_create_provider(self):
         import platform
 
-        from computer_use.providers import create_provider
-        from computer_use.providers.base import ProviderError
+        from python_computer_use.providers import create_provider
+        from python_computer_use.providers.base import ProviderError
 
         if platform.system() == "Windows":
             self.assertIsInstance(create_provider().platform_name, str)
@@ -531,8 +531,8 @@ class CoreTests(unittest.TestCase):
     def test_create_provider_unsupported_platforms(self):
         from unittest.mock import patch
 
-        from computer_use.providers import create_provider
-        from computer_use.providers.base import ProviderError
+        from python_computer_use.providers import create_provider
+        from python_computer_use.providers.base import ProviderError
 
         for system, expected in (
             ("Darwin", "macOS"),
@@ -549,7 +549,7 @@ class CoreTests(unittest.TestCase):
         import sys
 
         out = subprocess.run(
-            [sys.executable, "-m", "computer_use", "--help"],
+            [sys.executable, "-m", "python_computer_use", "--help"],
             capture_output=True,
             text=True,
         )

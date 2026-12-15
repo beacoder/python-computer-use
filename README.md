@@ -5,7 +5,7 @@ Desktop" — discover apps, understand UIs, locate controls, act, and verify.
 
 Three faces, one core:
 
-- **Python library** — `from computer_use import Desktop`
+- **Python library** — `from python_computer_use import Desktop`
 - **MCP server** — 29 tools for agents (python-agent-harness, Claude Code, ...)
 - **CLI** — manual debugging: windows, UI tree, screenshots, input
 
@@ -57,7 +57,7 @@ venv\Scripts\pip install -e ".[dev,windows]"
 ```
 
 ```python
-from computer_use import Desktop
+from python_computer_use import Desktop
 
 desktop = Desktop()
 window = desktop.connect("Notepad")
@@ -68,25 +68,25 @@ shot = desktop.screenshot()
 ## CLI
 
 ```bash
-computer-use windows                 # list visible windows
-computer-use active                  # foreground window
-computer-use observe "Notepad"       # dump accessibility tree
-computer-use find "Notepad" --role button --name Save
-computer-use element "Notepad" click --role button --name Save
-computer-use element "Notepad" value --role edit
-computer-use element "Notepad" set --role edit --set "hello"
-computer-use element "Notepad" toggle --role checkbox --name Word wrap
-computer-use element "Notepad" children --role window
-computer-use wait "Notepad" --role button --name Save --timeout 5
-computer-use verify "Notepad" value --role edit --expected "hello"
-computer-use verify "Notepad" state --role checkbox --name Word wrap --expected unchecked
-computer-use screenshot -o shot.png
-computer-use click 100 200
-computer-use right-click 100 200
-computer-use type "hello"
-computer-use key "ctrl+s"
-computer-use hotkey ctrl shift s
-computer-use mcp                     # run MCP server on stdio
+python-computer-use windows                 # list visible windows
+python-computer-use active                  # foreground window
+python-computer-use observe "Notepad"       # dump accessibility tree
+python-computer-use find "Notepad" --role button --name Save
+python-computer-use element "Notepad" click --role button --name Save
+python-computer-use element "Notepad" value --role edit
+python-computer-use element "Notepad" set --role edit --set "hello"
+python-computer-use element "Notepad" toggle --role checkbox --name Word wrap
+python-computer-use element "Notepad" children --role window
+python-computer-use wait "Notepad" --role button --name Save --timeout 5
+python-computer-use verify "Notepad" value --role edit --expected "hello"
+python-computer-use verify "Notepad" state --role checkbox --name Word wrap --expected unchecked
+python-computer-use screenshot -o shot.png
+python-computer-use click 100 200
+python-computer-use right-click 100 200
+python-computer-use type "hello"
+python-computer-use key "ctrl+s"
+python-computer-use hotkey ctrl shift s
+python-computer-use mcp                     # run MCP server on stdio
 ```
 
 ## MCP

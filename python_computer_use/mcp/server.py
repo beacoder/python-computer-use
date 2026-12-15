@@ -7,8 +7,8 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
 
-from computer_use.core.desktop import Desktop
-from computer_use.core.types import Point, Rect
+from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.types import Point, Rect
 
 _desktop: Desktop | None = None
 
@@ -114,7 +114,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Set the value of an editable element by ref.")
     def set_value(window_id: str, ref: str, value: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ElementHandle(_window(window_id), el).set_value(value)
         return _text({"ok": True, "ref": ref})
@@ -126,14 +126,14 @@ def build_server() -> MCPServer:
     @server.tool(description="Read the current value of an editable element by ref.")
     def get_value(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         return _text({"ref": ref, "value": ElementHandle(_window(window_id), el).get_value()})
 
     @server.tool(description="Toggle a checkbox/radio element by ref.")
     def toggle_element(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ElementHandle(_window(window_id), el).toggle()
         return _text({"ok": True, "ref": ref})
@@ -141,7 +141,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Select a list/tree item element by ref.")
     def select_element(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ElementHandle(_window(window_id), el).select()
         return _text({"ok": True, "ref": ref})
@@ -149,7 +149,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Expand a collapsible element (menu, tree node) by ref.")
     def expand_element(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ElementHandle(_window(window_id), el).expand()
         return _text({"ok": True, "ref": ref})
@@ -157,7 +157,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Collapse an expanded element by ref.")
     def collapse_element(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ElementHandle(_window(window_id), el).collapse()
         return _text({"ok": True, "ref": ref})
@@ -170,7 +170,7 @@ def build_server() -> MCPServer:
     )
     def get_children(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         kids = ElementHandle(_window(window_id), el).children()
         return _text([k.element.to_dict() for k in kids])
@@ -196,7 +196,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Verify that an element's value equals the expected string.")
     def verify_value(window_id: str, ref: str, expected: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ok = _window(window_id).verify_value(ElementHandle(_window(window_id), el), expected)
         return _text({"ref": ref, "verified": ok})
@@ -204,7 +204,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Verify that an element's states contain the given state.")
     def verify_state(window_id: str, ref: str, state: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ok = _window(window_id).verify_state(ElementHandle(_window(window_id), el), state)
         return _text({"ref": ref, "verified": ok})
@@ -212,7 +212,7 @@ def build_server() -> MCPServer:
     @server.tool(description="Verify that an element is visible (not offscreen).")
     def verify_visible(window_id: str, ref: str) -> list[TextContent]:
         el = _d().state.get_element(ref)
-        from computer_use.core.desktop import ElementHandle
+        from python_computer_use.core.desktop import ElementHandle
 
         ok = _window(window_id).verify_visible(ElementHandle(_window(window_id), el))
         return _text({"ref": ref, "verified": ok})

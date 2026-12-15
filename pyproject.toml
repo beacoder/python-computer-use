@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "python-computer-use"
-version = "0.1.0"
+version = "0.2.0"
 description = "A lightweight, cross-platform Desktop Automation Engine with MCP server."
 authors = [
     {name = "Huming Chen", email = "chenhuming@gmail.com"}
@@ -55,10 +55,10 @@ dev = [
 ]
 
 [project.scripts]
-computer-use = "computer_use.cli:main"
+python-computer-use = "python_computer_use.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["computer_use*"]
+include = ["python_computer_use*"]
 
 [tool.ruff]
 line-length = 100
@@ -73,7 +73,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 ignore = ["E501"]
 
 [tool.pyright]
-include = ["computer_use"]
+include = ["python_computer_use"]
 venvPath = "."
 venv = "venv"
 pythonVersion = "3.11"
@@ -82,14 +82,14 @@ pythonVersion = "3.11"
 typeCheckingMode = "standard"
 
 [tool.coverage.run]
-source = ["computer_use"]
+source = ["python_computer_use"]
 branch = true
 # The Windows provider is only exercised on Windows; omit it elsewhere so
 # the gate measures code the platform can actually run.
 omit = [
-    "computer_use/providers/windows.py",
-    "computer_use/cli.py",
-    "computer_use/__main__.py",
+    "python_computer_use/providers/windows.py",
+    "python_computer_use/cli.py",
+    "python_computer_use/__main__.py",
 ]
 
 [tool.coverage.report]

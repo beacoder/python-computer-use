@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from computer_use.core.types import Element
+from python_computer_use.core.types import Element
 
 
 class Locator:
