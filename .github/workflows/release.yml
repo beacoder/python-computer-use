@@ -60,7 +60,7 @@ jobs:
       # on Linux runners. uv publish does the same OIDC trusted-publishing
       # handshake natively, so the whole release stays on windows-latest.
       - name: Install uv
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Publish to PyPI
         run: uv publish --trusted-publishing always
