@@ -13,8 +13,15 @@ from computer_use.providers.base import ProviderError
 
 IS_WINDOWS = platform.system() == "Windows"
 
+try:
+    import comtypes  # noqa: F401
 
-@unittest.skipUnless(IS_WINDOWS, "requires a Windows desktop")
+    HAS_COMTYPES = True
+except ImportError:
+    HAS_COMTYPES = False
+
+
+@unittest.skipUnless(IS_WINDOWS and HAS_COMTYPES, "requires a Windows desktop with comtypes")
 class WindowsProviderSmokeTests(unittest.TestCase):
     """End-to-end smoke tests against a real Notepad window."""
 
