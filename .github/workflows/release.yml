@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build:
     name: Build package
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     steps:
       - name: Check out repository
@@ -40,7 +40,7 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     environment:
       name: pypi
@@ -56,5 +56,11 @@ jobs:
           name: distributions
           path: dist/
 
+      # pypa/gh-action-pypi-publish is a Docker container action and only runs
+      # on Linux runners. uv publish does the same OIDC trusted-publishing
+      # handshake natively, so the whole release stays on windows-latest.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        run: uv publish --trusted-publishing always

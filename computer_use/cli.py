@@ -4,6 +4,8 @@ import argparse
 import json
 import sys
 
+from computer_use.providers.base import WaitTimeout
+
 
 def _desktop():
     from computer_use.core.desktop import Desktop
@@ -67,6 +69,78 @@ def cmd_key(args) -> int:
     return 0
 
 
+def cmd_hotkey(args) -> int:
+    _desktop().hotkey(*args.keys)
+    return 0
+
+
+def cmd_right_click(args) -> int:
+    _desktop().right_click(args.x, args.y)
+    return 0
+
+
+def cmd_element(args) -> int:
+    d = _desktop()
+    w = d.connect(args.title)
+    handle = w.find(role=args.role, name=args.name, automation_id=args.aid)
+    if args.action == "click":
+        handle.click()
+    elif args.action == "value":
+        print(handle.get_value())
+    elif args.action == "set":
+        if args.set is None:
+            print("set requires --set VALUE", file=sys.stderr)
+            return 1
+        handle.set_value(args.set)
+    elif args.action == "toggle":
+        handle.toggle()
+    elif args.action == "select":
+        handle.select()
+    elif args.action == "expand":
+        handle.expand()
+    elif args.action == "collapse":
+        handle.collapse()
+    elif args.action == "children":
+        for kid in handle.children():
+            e = kid.element
+            print(f"{e.role}\t{e.name!r}\t{e.automation_id}\t{e.ref}")
+    else:
+        print(f"unknown action: {args.action}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_wait(args) -> int:
+    d = _desktop()
+    w = d.connect(args.title)
+    try:
+        handle = w.wait_for_element(
+            role=args.role, name=args.name, automation_id=args.aid, timeout=args.timeout
+        )
+    except WaitTimeout as exc:
+        print(f"timeout: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(handle.element.to_dict(), indent=2))
+    return 0
+
+
+def cmd_verify(args) -> int:
+    d = _desktop()
+    w = d.connect(args.title)
+    handle = w.find(role=args.role, name=args.name, automation_id=args.aid)
+    if args.check == "value":
+        ok = w.verify_value(handle, args.expected)
+    elif args.check == "state":
+        ok = w.verify_state(handle, args.expected)
+    elif args.check == "visible":
+        ok = w.verify_visible(handle)
+    else:
+        print(f"unknown check: {args.check}", file=sys.stderr)
+        return 1
+    print(json.dumps({"verified": ok}))
+    return 0 if ok else 1
+
+
 def cmd_mcp(_args) -> int:
     from computer_use.mcp.server import main as mcp_main
 
@@ -126,6 +200,56 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("key")
     sp.add_argument("key", help="e.g. enter, ctrl+s")
     sp.set_defaults(fn=cmd_key)
+
+    sp = sub.add_parser("hotkey", help="press keys together, e.g. hotkey ctrl shift s")
+    sp.add_argument("keys", nargs="+", help="keys to press together")
+    sp.set_defaults(fn=cmd_hotkey)
+
+    sp = sub.add_parser("right-click", help="right-click at screen coordinates")
+    sp.add_argument("x", type=int)
+    sp.add_argument("y", type=int)
+    sp.set_defaults(fn=cmd_right_click)
+
+    sp = sub.add_parser(
+        "element",
+        help=("act on a located element (click/value/set/toggle/select/expand/collapse/children)"),
+    )
+    sp.add_argument("title", help="window title substring")
+    sp.add_argument(
+        "action",
+        choices=[
+            "click",
+            "value",
+            "set",
+            "toggle",
+            "select",
+            "expand",
+            "collapse",
+            "children",
+        ],
+    )
+    sp.add_argument("--role")
+    sp.add_argument("--name")
+    sp.add_argument("--aid", dest="aid")
+    sp.add_argument("--set", dest="set", help="value for the set action")
+    sp.set_defaults(fn=cmd_element)
+
+    sp = sub.add_parser("wait", help="wait for an element to appear")
+    sp.add_argument("title", help="window title substring")
+    sp.add_argument("--role")
+    sp.add_argument("--name")
+    sp.add_argument("--aid", dest="aid")
+    sp.add_argument("--timeout", type=float, default=10.0)
+    sp.set_defaults(fn=cmd_wait)
+
+    sp = sub.add_parser("verify", help="verify an element's value/state/visibility")
+    sp.add_argument("title", help="window title substring")
+    sp.add_argument("check", choices=["value", "state", "visible"])
+    sp.add_argument("--role")
+    sp.add_argument("--name")
+    sp.add_argument("--aid", dest="aid")
+    sp.add_argument("--expected", help="expected value or state")
+    sp.set_defaults(fn=cmd_verify)
 
     sub.add_parser("mcp", help="run the MCP server on stdio").set_defaults(fn=cmd_mcp)
 

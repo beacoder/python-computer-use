@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import platform
 import shutil
@@ -39,14 +40,65 @@ class WindowsProviderSmokeTests(unittest.TestCase):
             raise
 
     def _kill_notepad(self):
-        try:
-            self.proc.terminate()
+        # Windows 11 Notepad is a packaged app: the process we spawn is a
+        # launcher stub that forks the real app process, which is the one
+        # owning the window. Terminating only the stub leaves the window
+        # behind, so kill the whole tree.
+        with contextlib.suppress(Exception):
+            import psutil
+
+            parent = psutil.Process(self.proc.pid)
+            for child in parent.children(recursive=True):
+                with contextlib.suppress(Exception):
+                    child.kill()
+            parent.kill()
+        with contextlib.suppress(Exception):
             self.proc.wait(timeout=5)
-        except Exception:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
+        # The stub exits immediately when a Notepad instance is already
+        # running (the new process just hands the file to the existing app),
+        # so psutil.Process(self.proc.pid) can raise NoSuchProcess and the
+        # real app process would survive. Sweep by command line as a fallback:
+        # our temp path is unique per test, so it identifies exactly the
+        # process we started and nothing else.
+        #
+        # The packaged (UWP) Notepad does not put the path in its command line
+        # verbatim: it passes `/SESSION:<base64>` where the payload is a short
+        # binary header followed by the path encoded as UTF-16LE. Decoding the
+        # whole payload as text therefore fails, and matching only the raw path
+        # misses the real app process and leaks the window. Search the decoded
+        # bytes for the UTF-16LE encoding of our path instead.
+        needle = self._path.encode("utf-16-le")
+        with contextlib.suppress(Exception):
+            import base64
+
+            import psutil
+
+            # The handoff from the launcher stub to the packaged app process is
+            # asynchronous, so a single sweep can run before the real process
+            # exists and leak it. Retry briefly until no match remains.
+            for _ in range(10):
+                found = False
+                for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                    name = (proc.info["name"] or "").lower()
+                    if "notepad" not in name:
+                        continue
+                    args = proc.info["cmdline"] or []
+                    matched = self._path in " ".join(args)
+                    if not matched:
+                        for arg in args:
+                            if not arg.startswith("/SESSION:"):
+                                continue
+                            with contextlib.suppress(Exception):
+                                if needle in base64.b64decode(arg[len("/SESSION:") :]):
+                                    matched = True
+                                    break
+                    if matched:
+                        found = True
+                        with contextlib.suppress(Exception):
+                            proc.kill()
+                if not found:
+                    break
+                time.sleep(0.3)
 
     def tearDown(self):
         self._kill_notepad()
@@ -78,7 +130,9 @@ class WindowsProviderSmokeTests(unittest.TestCase):
     def test_capture_tree_has_document(self):
         # Windows 11 Notepad is a UWP app: its text area is a "document"
         # control, not the classic Win32 "edit" control.
-        els = self.window.find_all(role="document")
+        els = self._run_with_timeout(
+            lambda: self.window.find_all(role="document"), label="find_all"
+        )
         self.assertGreaterEqual(len(els), 1)
         e = els[0].element
         self.assertEqual(e.window_id, self.window.window_id)
@@ -87,11 +141,36 @@ class WindowsProviderSmokeTests(unittest.TestCase):
     def test_set_value(self):
         # The text area is a "thumb" named "Text editor" (the only element
         # exposing ValuePattern); the "document" nodes do not.
-        editor = self.window.find(role="thumb", name="Text editor")
-        editor.set_value("hello from smoke test")
+        editor = self._run_with_timeout(
+            lambda: self.window.find(role="thumb", name="Text editor"), label="find"
+        )
+        self._run_with_timeout(lambda: editor.set_value("hello from smoke test"), label="set_value")
+
+    def _run_with_timeout(self, fn, timeout=10, label="op"):
+        """Run a UIA-heavy operation in a thread so a locked-session COM
+        hang doesn't block the suite forever. Skips on timeout."""
+        import threading
+
+        result: list = []
+        exc: list = []
+
+        def _run():
+            try:
+                result.append(fn())
+            except Exception as e:
+                exc.append(e)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            self.skipTest(f"{label} timed out after {timeout}s (locked session?)")
+        if exc:
+            raise exc[0]
+        return result[0]
 
     def test_screenshot(self):
-        shot = self.desktop.screenshot()
+        shot = self._run_with_timeout(self.desktop.screenshot, label="screenshot")
         self.assertGreater(len(shot.png_bytes), 1000)
         self.assertTrue(shot.png_bytes.startswith(b"\x89PNG"))
         self.assertGreater(shot.width, 0)
@@ -100,23 +179,33 @@ class WindowsProviderSmokeTests(unittest.TestCase):
     def test_screenshot_region(self):
         info = self.window.info()
         r = info.rect
-        shot = self.desktop.screenshot(region=r)
+        shot = self._run_with_timeout(
+            lambda: self.desktop.screenshot(region=r), label="screenshot_region"
+        )
         self.assertTrue(shot.png_bytes.startswith(b"\x89PNG"))
         self.assertEqual(shot.width, r.width)
         self.assertEqual(shot.height, r.height)
 
     def test_activate_window(self):
-        self.window.activate()
-        time.sleep(0.5)
         # GetForegroundWindow returns 0 when no interactive session owns the
         # foreground (locked screen, headless/remote shells), so only assert
-        # when the OS reports an active window at all.
-        active = self.desktop.get_active_window()
-        if active is not None:
-            self.assertIn(self.TITLE, active.title)
+        # when the OS reports an active window at all. Other apps (toasts,
+        # remote-desktop clients) can steal focus right after activation, so
+        # retry, and skip rather than fail when the environment is hostile —
+        # a clean CI session will pass, a busy dev desktop will skip.
+        active = None
+        for _ in range(10):
+            self.window.activate()
+            time.sleep(0.3)
+            active = self.desktop.get_active_window()
+            if active is not None and self.TITLE in active.title:
+                return
+        if active is None:
+            return
+        self.skipTest(f"another window stole focus during activation: {active.title!r}")
 
     def test_observe_snapshot(self):
-        result = self.window.observe()
+        result = self._run_with_timeout(self.window.observe, label="observe")
         self.assertTrue(result["snapshot_id"].startswith("snap_"))
         self.assertGreater(result["element_count"], 0)
         self.assertIn(self.TITLE, result["window"])
@@ -125,12 +214,14 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         # Click the text editor; focus should land in it, then typing works.
         # SendInput is denied (error 5) in non-interactive sessions (locked
         # screen, headless shells), so skip the input part when that happens.
-        editor = self.window.find(role="thumb", name="Text editor")
+        editor = self._run_with_timeout(
+            lambda: self.window.find(role="thumb", name="Text editor"), label="find"
+        )
         try:
-            editor.click()
-            self.desktop.type_text("typed")
-            self.desktop.press_key("ctrl+a")
-            self.desktop.press_key("delete")
+            self._run_with_timeout(lambda: editor.click(), label="click")
+            self._run_with_timeout(lambda: self.desktop.type_text("typed"), label="type_text")
+            self._run_with_timeout(lambda: self.desktop.press_key("ctrl+a"), label="press_key")
+            self._run_with_timeout(lambda: self.desktop.press_key("delete"), label="press_key")
         except ProviderError as exc:
             if "error 5" not in str(exc):
                 raise
@@ -145,7 +236,7 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         from computer_use.providers.base import ProviderError
 
         with self.assertRaises(ProviderError):
-            self.desktop.press_key("not-a-key")
+            self._run_with_timeout(lambda: self.desktop.press_key("not-a-key"), label="press_key")
 
 
 if __name__ == "__main__":

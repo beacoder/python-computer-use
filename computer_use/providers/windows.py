@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import os
@@ -46,6 +47,12 @@ MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_HWHEEL = 0x0040, 0x0100
 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
+# Bounds for _locate's identity search.  A stale ref must fail fast rather
+# than walk an unbounded tree; these are generous enough for real apps
+# (Notepad ~100 nodes, Excel a few thousand) while capping worst-case cost.
+_LOCATE_MAX_ELEMENTS = 5000
+_LOCATE_MAX_DEPTH = 40
+
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0204, 0x0205, 0x0207, 0x0208
 WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x020A, 0x020E
@@ -257,6 +264,15 @@ UIA_CONTROL_TYPE_NAMES = {
 }
 
 UIA_INVOKE, UIA_VALUE = 10000, 10002
+UIA_TOGGLE, UIA_SELECTION_ITEM, UIA_EXPAND_COLLAPSE = 10015, 10010, 10005
+
+PATTERN_NAMES = {
+    UIA_INVOKE: "invoke",
+    UIA_VALUE: "value",
+    UIA_TOGGLE: "toggle",
+    UIA_SELECTION_ITEM: "selection_item",
+    UIA_EXPAND_COLLAPSE: "expand_collapse",
+}
 
 
 @dataclass
@@ -287,7 +303,7 @@ def _get_uia() -> _Uia:
     return _Uia(mod=mod, auto=auto, walker=auto.ControlViewWalker)
 
 
-def _element_props(el: Any) -> tuple[str, str, str, bool, Rect] | None:
+def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
     # UIA nodes go stale mid-walk (windows open/close, controls detach);
     # property access on a dead node raises "NULL COM pointer access".
     # Skip such nodes rather than failing the whole capture.
@@ -301,7 +317,56 @@ def _element_props(el: Any) -> tuple[str, str, str, bool, Rect] | None:
     except Exception:
         return None
     rect = Rect(int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
-    return role, name, aid, enabled, rect
+    offscreen = bool(el.CurrentIsOffscreen)
+    # Empty names are common (icons, unlabeled controls); LabeledBy gives the
+    # associated label text, which is what a human would read.
+    if not name:
+        with contextlib.suppress(Exception):
+            name = el.CurrentLabeledBy.CurrentName or ""
+    patterns: list[str] = []
+    states: list[str] = []
+    value: str | None = None
+    help_text = ""
+    for pid, pname in PATTERN_NAMES.items():
+        try:
+            pat = el.GetCurrentPattern(pid)
+        except Exception:
+            continue
+        if pat is None or not pat:
+            continue
+        patterns.append(pname)
+        try:
+            if pname == "value":
+                value = pat.QueryInterface(mod.IUIAutomationValuePattern).CurrentValue or ""
+            elif pname == "toggle":
+                st = pat.QueryInterface(mod.IUIAutomationTogglePattern).ToggleState
+                states.append(
+                    {0: "unchecked", 1: "checked", 2: "indeterminate"}.get(int(st), "unknown")
+                )
+            elif pname == "selection_item":
+                if bool(pat.QueryInterface(mod.IUIAutomationSelectionItemPattern).IsSelected):
+                    states.append("selected")
+            elif pname == "expand_collapse":
+                st = pat.QueryInterface(mod.IUIAutomationExpandCollapsePattern).ExpandCollapseState
+                # leafnode (2) carries no actionable info; only report real states.
+                if int(st) in (0, 1):
+                    states.append({0: "collapsed", 1: "expanded"}[int(st)])
+        except Exception:
+            pass
+    with contextlib.suppress(Exception):
+        help_text = el.CurrentHelpText or ""
+    return {
+        "role": role,
+        "name": name,
+        "aid": aid,
+        "enabled": enabled,
+        "rect": rect,
+        "patterns": tuple(patterns),
+        "value": value,
+        "states": tuple(states),
+        "help_text": help_text,
+        "offscreen": offscreen,
+    }
 
 
 def _identity(role: str, name: str, aid: str) -> tuple[str, str, str]:
@@ -320,6 +385,8 @@ def _walk(
             return
         if not include_offscreen:
             try:
+                if bool(node.CurrentIsOffscreen):
+                    continue
                 r = node.CurrentBoundingRectangle
                 if r.right - r.left <= 0 or r.bottom - r.top <= 0:
                     continue
@@ -464,20 +531,24 @@ class WindowsProvider(DesktopProvider):
         elements: list[Element] = []
         el_by_node: dict[int, Element] = {}
         for node, parent in _walk(uia, root, max_depth, max_elements, include_offscreen):
-            props = _element_props(node)
+            props = _element_props(node, uia.mod)
             if props is None:
                 continue
-            role, name, aid, enabled, rect = props
             el = Element(
                 ref="",
-                role=role,
-                name=name,
-                automation_id=aid,
-                enabled=enabled,
-                rect=rect,
+                role=props["role"],
+                name=props["name"],
+                automation_id=props["aid"],
+                enabled=props["enabled"],
+                rect=props["rect"],
                 parent_ref=None,
                 window_id=window_id,
-                identity=_identity(role, name, aid),
+                identity=_identity(props["role"], props["name"], props["aid"]),
+                patterns=props["patterns"],
+                value=props["value"],
+                states=props["states"],
+                help_text=props["help_text"],
+                offscreen=props["offscreen"],
             )
             elements.append(el)
             el_by_node[id(node)] = el
@@ -488,23 +559,52 @@ class WindowsProvider(DesktopProvider):
         return elements
 
     def _locate(self, root: Any, element: Element):
-        """Find the live UIA node matching element's identity, depth-first."""
+        """Find the live UIA node matching element's identity, depth-first.
+
+        Bounded on purpose. ``_element_props`` costs several COM round-trips
+        per node, so an uncapped walk over a large app (a browser, an IDE)
+        can take minutes before it gives up. The caps keep a stale ref from
+        turning into a hang: past them we report the element as gone, which
+        is the same outcome the caller would eventually get anyway.
+
+        The cheap ``CurrentName``/``CurrentAutomationId``/``CurrentControlType``
+        pre-check runs before the expensive property extraction, so the
+        common case (walking past unrelated nodes) stays cheap.
+        """
         uia = self._get_uia()
-        stack = [root]
+        want_role, want_name, want_aid = element.identity
+        stack: list[tuple[Any, int]] = [(root, 0)]
+        visited = 0
         while stack:
-            node = stack.pop()
-            props = _element_props(node)
-            if props is None:
+            node, depth = stack.pop()
+            visited += 1
+            if visited > _LOCATE_MAX_ELEMENTS:
+                break
+            try:
+                if (node.CurrentName or "") == want_name and (
+                    node.CurrentAutomationId or ""
+                ) == want_aid:
+                    props = _element_props(node, uia.mod)
+                    if (
+                        props is not None
+                        and (
+                            props["role"],
+                            props["name"],
+                            props["aid"],
+                        )
+                        == element.identity
+                    ):
+                        return node
+            except Exception:
+                pass
+            if depth >= _LOCATE_MAX_DEPTH:
                 continue
-            role, name, aid, _, _ = props
-            if (role, name, aid) == element.identity:
-                return node
             try:
                 child = uia.walker.GetFirstChildElement(node)
             except Exception:
                 continue
             if child is not None:
-                stack.append(child)
+                stack.append((child, depth + 1))
                 sib = child
                 while True:
                     try:
@@ -513,23 +613,35 @@ class WindowsProvider(DesktopProvider):
                         break
                     if sib is None:
                         break
-                    stack.append(sib)
+                    stack.append((sib, depth + 1))
         raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
 
     def click_element(self, element: Element) -> None:
         uia = self._get_uia()
         root = self._root_element(element.window_id)
         node = self._locate(root, element)
-        try:
-            invoker = node.GetCurrentPattern(UIA_INVOKE)
-        except Exception:
-            invoker = None
-        if invoker:
+        # Try the most specific pattern first: Invoke (buttons), then Toggle
+        # (checkboxes/radios), then SelectionItem (list/tree items). Each
+        # QueryInterface can raise on a NULL pattern pointer, so guard all.
+        for pid, iface in (
+            (UIA_INVOKE, "IUIAutomationInvokePattern"),
+            (UIA_TOGGLE, "IUIAutomationTogglePattern"),
+            (UIA_SELECTION_ITEM, "IUIAutomationSelectionItemPattern"),
+        ):
             try:
-                invoker.QueryInterface(uia.mod.IUIAutomationInvokePattern).Invoke()
+                pat = node.GetCurrentPattern(pid)
+                if pat is None or not pat:
+                    continue
+                p = pat.QueryInterface(getattr(uia.mod, iface))
+                if pid == UIA_INVOKE:
+                    p.Invoke()
+                elif pid == UIA_TOGGLE:
+                    p.Toggle()
+                else:
+                    p.Select()
                 return
             except Exception:
-                pass
+                continue
         r = element.rect
         self.click(r.center.x, r.center.y)
 
@@ -547,13 +659,92 @@ class WindowsProvider(DesktopProvider):
             raise ProviderError(f"Element {element.name!r} does not support ValuePattern")
         val.QueryInterface(uia.mod.IUIAutomationValuePattern).SetValue(value)
 
+    def get_value(self, element: Element) -> str:
+        uia = self._get_uia()
+        root = self._root_element(element.window_id)
+        node = self._locate(root, element)
+        try:
+            val = node.GetCurrentPattern(UIA_VALUE)
+        except Exception:
+            val = None
+        if val is None or not val:
+            raise ProviderError(f"Element {element.name!r} does not support ValuePattern")
+        return val.QueryInterface(uia.mod.IUIAutomationValuePattern).CurrentValue or ""
+
+    def _pattern_node(self, element: Element, pattern_id: int, pattern_name: str):
+        uia = self._get_uia()
+        root = self._root_element(element.window_id)
+        node = self._locate(root, element)
+        try:
+            pat = node.GetCurrentPattern(pattern_id)
+        except Exception:
+            pat = None
+        if pat is None or not pat:
+            raise ProviderError(f"Element {element.name!r} does not support {pattern_name}")
+        return uia, pat
+
+    def toggle(self, element: Element) -> None:
+        uia, pat = self._pattern_node(element, UIA_TOGGLE, "TogglePattern")
+        pat.QueryInterface(uia.mod.IUIAutomationTogglePattern).Toggle()
+
+    def select(self, element: Element) -> None:
+        uia, pat = self._pattern_node(element, UIA_SELECTION_ITEM, "SelectionItemPattern")
+        pat.QueryInterface(uia.mod.IUIAutomationSelectionItemPattern).Select()
+
+    def get_children(self, element: Element) -> list[Element]:
+        uia = self._get_uia()
+        root = self._root_element(element.window_id)
+        node = self._locate(root, element)
+        children: list[Element] = []
+        try:
+            child = uia.walker.GetFirstChildElement(node)
+        except Exception:
+            return children
+        while child is not None:
+            props = _element_props(child, uia.mod)
+            if props is not None:
+                children.append(
+                    Element(
+                        ref="",
+                        role=props["role"],
+                        name=props["name"],
+                        automation_id=props["aid"],
+                        enabled=props["enabled"],
+                        rect=props["rect"],
+                        parent_ref=element.ref,
+                        window_id=element.window_id,
+                        identity=_identity(props["role"], props["name"], props["aid"]),
+                        patterns=props["patterns"],
+                        value=props["value"],
+                        states=props["states"],
+                        help_text=props["help_text"],
+                        offscreen=props["offscreen"],
+                    )
+                )
+            try:
+                child = uia.walker.GetNextSiblingElement(child)
+            except Exception:
+                break
+        return children
+
+    def expand(self, element: Element) -> None:
+        uia, pat = self._pattern_node(element, UIA_EXPAND_COLLAPSE, "ExpandCollapsePattern")
+        pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Expand()
+
+    def collapse(self, element: Element) -> None:
+        uia, pat = self._pattern_node(element, UIA_EXPAND_COLLAPSE, "ExpandCollapsePattern")
+        pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Collapse()
+
     # --- Vision ------------------------------------------------------------
 
     def screenshot(self, region: Rect | None = None) -> Screenshot:
         import mss
         import mss.tools
 
-        with mss.mss() as sct:
+        # mss.mss() is deprecated as of 10.2.0 in favour of the mss.MSS class;
+        # the factory shim is slated for removal, so use the class directly.
+        # pyproject pins mss>=10.2 for exactly this reason.
+        with mss.MSS() as sct:
             if region is None:
                 mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 shot = sct.grab(mon)
@@ -603,6 +794,16 @@ class WindowsProvider(DesktopProvider):
             return
         self.click(x, y)
         self.click(x, y)
+
+    def right_click(self, x: int, y: int) -> None:
+        self.click(x, y, button="right")
+
+    def hotkey(self, *keys: str) -> None:
+        # press_key already parses "ctrl+s"; joining keeps one code path for
+        # modifier ordering and release order.
+        if not keys:
+            raise ProviderError("hotkey() requires at least one key")
+        self.press_key("+".join(keys))
 
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
         hwnd = _hwnd_at(start.x, start.y)

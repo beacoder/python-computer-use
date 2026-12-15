@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+import time
+from collections.abc import Callable
 from typing import Any
 
 from computer_use.core.types import (
@@ -22,6 +24,40 @@ class ElementNotFoundError(ProviderError):
 
 class StaleRefError(ProviderError):
     pass
+
+
+class WaitTimeout(ProviderError):
+    """Raised when a wait_until/poll condition is not met within the deadline."""
+
+    pass
+
+
+def retry(
+    fn: Callable[[], Any],
+    *,
+    attempts: int = 3,
+    delay: float = 0.1,
+    backoff: float = 2.0,
+    exceptions: type[Exception] | tuple[type[Exception], ...] = Exception,
+) -> Any:
+    """Retry *fn* on transient failures.
+
+    UIA COM calls can fail spuriously (element detaches mid-call, RPC timeout).
+    This wrapper retries with exponential backoff.  The last exception is
+    re-raised if all attempts are exhausted.
+    """
+    last_exc: Exception | None = None
+    wait = delay
+    for i in range(attempts):
+        try:
+            return fn()
+        except exceptions as exc:
+            last_exc = exc
+            if i < attempts - 1:
+                time.sleep(wait)
+                wait *= backoff
+    assert last_exc is not None
+    raise last_exc
 
 
 class DesktopProvider(abc.ABC):
@@ -64,6 +100,30 @@ class DesktopProvider(abc.ABC):
     @abc.abstractmethod
     def set_value(self, element: Element, value: str) -> None: ...
 
+    @abc.abstractmethod
+    def get_value(self, element: Element) -> str: ...
+
+    @abc.abstractmethod
+    def toggle(self, element: Element) -> None: ...
+
+    @abc.abstractmethod
+    def select(self, element: Element) -> None: ...
+
+    @abc.abstractmethod
+    def expand(self, element: Element) -> None: ...
+
+    @abc.abstractmethod
+    def collapse(self, element: Element) -> None: ...
+
+    @abc.abstractmethod
+    def get_children(self, element: Element) -> list[Element]:
+        """Return the direct children of *element* as a flat list.
+
+        Unlike ``capture_tree`` this is a targeted query: it re-resolves the
+        element by identity and walks only one level down, so it stays cheap
+        on deep trees (menus, list views) where a full capture is wasteful.
+        """
+
     # --- Vision ------------------------------------------------------------
 
     @abc.abstractmethod
@@ -76,6 +136,23 @@ class DesktopProvider(abc.ABC):
 
     @abc.abstractmethod
     def double_click(self, x: int, y: int) -> None: ...
+
+    @abc.abstractmethod
+    def right_click(self, x: int, y: int) -> None:
+        """Right-click at screen coordinates (context menus).
+
+        Separate from ``click(button="right")`` so the common case reads
+        clearly and providers can special-case context-menu timing.
+        """
+
+    @abc.abstractmethod
+    def hotkey(self, *keys: str) -> None:
+        """Press several keys together, e.g. ``hotkey("ctrl", "shift", "s")``.
+
+        ``press_key`` already accepts ``"ctrl+s"``; this is the variadic form
+        so callers can build combinations programmatically without string
+        concatenation.
+        """
 
     @abc.abstractmethod
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None: ...

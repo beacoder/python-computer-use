@@ -12,11 +12,7 @@ on:
 jobs:
   lint:
     name: Ruff (lint + format)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -37,11 +33,7 @@ jobs:
 
   typecheck:
     name: Pyright
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -53,25 +45,18 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            # The Windows provider imports comtypes/ctypes.WinDLL; type-check
-            # it with its extra installed.
-            pip install -e ".[dev,windows]"
-          else
-            pip install -e ".[dev]"
-          fi
+          pip install -e ".[dev,windows]"
 
       # Pyright is a blocking gate: any diagnostic fails the build.
       - name: Pyright
         run: pyright
 
   test:
-    name: Tests (py${{ matrix.python-version }} on ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Tests (py${{ matrix.python-version }})
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -102,17 +87,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-${{ matrix.os }}-${{ matrix.python-version }}
+          name: coverage-${{ matrix.python-version }}
           path: coverage.xml
           if-no-files-found: ignore
 
   package:
     name: Build wheel, install & CLI smoke test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -129,11 +110,7 @@ jobs:
         shell: bash
         run: |
           python -m venv wheeltest
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            VENV_PY=wheeltest/Scripts/python
-          else
-            VENV_PY=wheeltest/bin/python
-          fi
+          VENV_PY=wheeltest/Scripts/python
           "$VENV_PY" -m pip install --upgrade pip
           "$VENV_PY" -m pip install dist/*.whl
 
@@ -146,13 +123,8 @@ jobs:
           set -euxo pipefail
           NEUTRAL_DIR=$(mktemp -d)
           cd "$NEUTRAL_DIR"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/computer-use.exe"
-            PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
-          else
-            BIN="$GITHUB_WORKSPACE/wheeltest/bin/computer-use"
-            PY="$GITHUB_WORKSPACE/wheeltest/bin/python"
-          fi
+          BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/computer-use.exe"
+          PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
           # Console script is installed and importable
           "$BIN" --help
           # Module entry point works too
@@ -168,16 +140,12 @@ jobs:
       - name: Upload distributions
         uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.os }}
+          name: dist
           path: dist/*
 
   audit:
     name: pip-audit (dependency CVEs)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 
@@ -33,7 +34,7 @@ class McpServerTests(unittest.TestCase):
     def test_tool_count(self):
         srv = mcp_server.build_server()
         tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(tools), 15)
+        self.assertEqual(len(tools), 29)
 
     def test_list_windows(self):
         result = self._call("list_windows")
@@ -105,6 +106,9 @@ class McpServerTests(unittest.TestCase):
     def test_input_tools(self):
         for name, args in [
             ("click", {"x": 1, "y": 2}),
+            ("right_click", {"x": 1, "y": 2}),
+            ("double_click", {"x": 1, "y": 2}),
+            ("hotkey", {"keys": ["ctrl", "shift", "s"]}),
             ("type_text", {"text": "hi"}),
             ("keypress", {"key": "ctrl+s"}),
             ("scroll", {"x": 0, "y": 0, "dy": -3}),
@@ -113,9 +117,94 @@ class McpServerTests(unittest.TestCase):
             result = self._call(name, **args)
             self.assertFalse(result.is_error, f"{name} failed")
 
+    def test_right_click_and_hotkey_forward_args(self):
+        self._call("right_click", x=5, y=6)
+        self.assertIn(("right_click", 5, 6), self.desktop.provider.calls)
+        self._call("hotkey", keys=["ctrl", "s"])
+        self.assertIn(("hotkey", ("ctrl", "s")), self.desktop.provider.calls)
+
+    def test_get_children(self):
+        found = self._call("find_elements", window_id="w2", role="window")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("get_children", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+        kids = json.loads(result.content[0].text)
+        self.assertTrue(any(k["name"] == "Save" for k in kids))
+        self.assertTrue(all(k["ref"] for k in kids))
+
     def test_unknown_window_errors(self):
         result = self._call("get_window_info", window_id="nope")
         self.assertTrue(result.is_error)
+
+    def test_get_value(self):
+        import json
+
+        find = self._call("find_elements", window_id="w1", role="edit")
+        el = json.loads(find.content[0].text)[0]
+        result = self._call("get_value", window_id="w1", ref=el["ref"])
+        self.assertFalse(result.is_error)
+        self.assertIn("fake-value", result.content[0].text)
+
+    def test_toggle_select_expand_collapse(self):
+        import json
+
+        find = self._call("find_elements", window_id="w2", role="checkbox")
+        el = json.loads(find.content[0].text)[0]
+        for tool in ("toggle_element", "select_element", "expand_element", "collapse_element"):
+            result = self._call(tool, window_id="w2", ref=el["ref"])
+            self.assertFalse(result.is_error, f"{tool} failed")
+        calls = self.desktop.provider.calls
+        for action in ("toggle", "select", "expand", "collapse"):
+            self.assertIn((action, ("checkbox", "Gridlines", "chkGrid")), calls)
+
+    def test_wait_for_element(self):
+        result = self._call("wait_for_element", window_id="w2", role="button", name="Save")
+        self.assertFalse(result.is_error)
+        self.assertIn("Save", result.content[0].text)
+
+    def test_verify_value(self):
+        import json
+
+        find = self._call("find_elements", window_id="w1", role="edit")
+        el = json.loads(find.content[0].text)[0]
+        result = self._call("verify_value", window_id="w1", ref=el["ref"], expected="fake-value")
+        self.assertFalse(result.is_error)
+        self.assertIn("true", result.content[0].text)
+
+    def test_verify_state(self):
+        import json
+
+        find = self._call("find_elements", window_id="w2", role="checkbox")
+        el = json.loads(find.content[0].text)[0]
+        result = self._call("verify_state", window_id="w2", ref=el["ref"], state="unchecked")
+        self.assertFalse(result.is_error)
+        self.assertIn("true", result.content[0].text)
+
+    def test_verify_visible(self):
+        import json
+
+        find = self._call("find_elements", window_id="w2", role="button", name="Save")
+        el = json.loads(find.content[0].text)[0]
+        result = self._call("verify_visible", window_id="w2", ref=el["ref"])
+        self.assertFalse(result.is_error)
+
+    def test_batch(self):
+        import json
+
+        find = self._call("find_elements", window_id="w1", role="edit")
+        el = json.loads(find.content[0].text)[0]
+        steps = json.dumps(
+            [
+                {"action": "set_value", "ref": el["ref"], "value": "batch test"},
+                {"action": "get_value", "ref": el["ref"]},
+            ]
+        )
+        result = self._call("batch", window_id="w1", steps=steps)
+        self.assertFalse(result.is_error)
+        parsed = json.loads(result.content[0].text)
+        self.assertTrue(parsed[0]["ok"])
+        self.assertTrue(parsed[1]["ok"])
+        self.assertEqual(parsed[1]["value"], "fake-value")
 
 
 if __name__ == "__main__":

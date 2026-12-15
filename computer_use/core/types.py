@@ -50,6 +50,14 @@ class Element:
     window_id: str = ""
     # Stable identity used to re-locate the element after UI changes.
     identity: tuple[str, str, str] = field(compare=False, default=("", "", ""))
+    # Phase 2: supported UIA pattern names (e.g. "invoke", "value", "toggle").
+    patterns: tuple[str, ...] = field(compare=False, default=())
+    # Phase 2: current ValuePattern text, when the element supports it.
+    value: str | None = field(compare=False, default=None)
+    # Phase 2: state flags (e.g. "checked", "expanded", "selected", "offscreen").
+    states: tuple[str, ...] = field(compare=False, default=())
+    help_text: str = field(compare=False, default="")
+    offscreen: bool = field(compare=False, default=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +73,11 @@ class Element:
                 "height": self.rect.height,
             },
             "parent_ref": self.parent_ref,
+            "patterns": list(self.patterns),
+            "value": self.value,
+            "states": list(self.states),
+            "help_text": self.help_text,
+            "offscreen": self.offscreen,
         }
 
 

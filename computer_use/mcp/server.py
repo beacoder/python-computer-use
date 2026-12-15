@@ -123,6 +123,114 @@ def build_server() -> MCPServer:
     def get_element_info(ref: str) -> list[TextContent]:
         return _text(_d().state.get_element(ref).to_dict())
 
+    @server.tool(description="Read the current value of an editable element by ref.")
+    def get_value(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        return _text({"ref": ref, "value": ElementHandle(_window(window_id), el).get_value()})
+
+    @server.tool(description="Toggle a checkbox/radio element by ref.")
+    def toggle_element(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ElementHandle(_window(window_id), el).toggle()
+        return _text({"ok": True, "ref": ref})
+
+    @server.tool(description="Select a list/tree item element by ref.")
+    def select_element(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ElementHandle(_window(window_id), el).select()
+        return _text({"ok": True, "ref": ref})
+
+    @server.tool(description="Expand a collapsible element (menu, tree node) by ref.")
+    def expand_element(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ElementHandle(_window(window_id), el).expand()
+        return _text({"ok": True, "ref": ref})
+
+    @server.tool(description="Collapse an expanded element by ref.")
+    def collapse_element(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ElementHandle(_window(window_id), el).collapse()
+        return _text({"ok": True, "ref": ref})
+
+    @server.tool(
+        description=(
+            "List the direct children of an element by ref. Cheaper than a full "
+            "observe() when you only need one level (menus, list views)."
+        )
+    )
+    def get_children(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        kids = ElementHandle(_window(window_id), el).children()
+        return _text([k.element.to_dict() for k in kids])
+
+    @server.tool(
+        description=(
+            "Wait until an element matching the locator appears in the window. "
+            "Returns the element, or raises if not found within timeout."
+        )
+    )
+    def wait_for_element(
+        window_id: str,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> list[TextContent]:
+        handle = _window(window_id).wait_for_element(
+            role=role, name=name, automation_id=automation_id, timeout=timeout
+        )
+        return _text(handle.element.to_dict())
+
+    @server.tool(description="Verify that an element's value equals the expected string.")
+    def verify_value(window_id: str, ref: str, expected: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).verify_value(ElementHandle(_window(window_id), el), expected)
+        return _text({"ref": ref, "verified": ok})
+
+    @server.tool(description="Verify that an element's states contain the given state.")
+    def verify_state(window_id: str, ref: str, state: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).verify_state(ElementHandle(_window(window_id), el), state)
+        return _text({"ref": ref, "verified": ok})
+
+    @server.tool(description="Verify that an element is visible (not offscreen).")
+    def verify_visible(window_id: str, ref: str) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).verify_visible(ElementHandle(_window(window_id), el))
+        return _text({"ref": ref, "verified": ok})
+
+    @server.tool(
+        description=(
+            "Execute multiple element actions in one call. Each step is a dict "
+            "with 'action' (click/set_value/toggle/select/expand/collapse/get_value), "
+            "'ref', optional 'value', and optional 'verify' (value/state/visible) "
+            "with 'expected'. Returns per-step results. Step failures don't abort."
+        )
+    )
+    def batch(window_id: str, steps: str) -> list[TextContent]:
+        import json as _json
+
+        parsed = _json.loads(steps)
+        return _text(_window(window_id).batch(parsed))
+
     @server.tool(
         description=(
             "Take a screenshot (full virtual screen or a region) and return it as an image."
@@ -142,6 +250,26 @@ def build_server() -> MCPServer:
     @server.tool(description="Click at absolute screen coordinates.")
     def click(x: int, y: int, button: str = "left") -> list[TextContent]:
         _d().click(x, y, button=button)
+        return _text({"ok": True})
+
+    @server.tool(description="Right-click at absolute screen coordinates (context menu).")
+    def right_click(x: int, y: int) -> list[TextContent]:
+        _d().right_click(x, y)
+        return _text({"ok": True})
+
+    @server.tool(description="Double-click at absolute screen coordinates.")
+    def double_click(x: int, y: int) -> list[TextContent]:
+        _d().double_click(x, y)
+        return _text({"ok": True})
+
+    @server.tool(
+        description=(
+            'Press several keys together, e.g. keys=["ctrl", "shift", "s"]. '
+            'Equivalent to keypress("ctrl+shift+s") but takes a list.'
+        )
+    )
+    def hotkey(keys: list[str]) -> list[TextContent]:
+        _d().hotkey(*keys)
         return _text({"ok": True})
 
     @server.tool(description="Type text into the focused control.")

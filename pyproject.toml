@@ -16,16 +16,18 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "Operating System :: MacOS",
+    # Windows is the only implemented provider today; macOS (AX) and Linux
+    # (AT-SPI) are Phase 5.  Do not advertise them until they exist.
     "Operating System :: Microsoft :: Windows",
-    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14"
 ]
 dependencies = [
-    "mss>=9",
+    # mss>=10.2 is required for the mss.MSS class; the older mss.mss()
+    # factory is deprecated and slated for removal.
+    "mss>=10.2",
     "Pillow>=10",
     "mcp>=2.0,<3",
     "psutil>=5",

@@ -8,6 +8,9 @@ from computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
 from computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
+    ProviderError,
+    StaleRefError,
+    WaitTimeout,
 )
 
 
@@ -34,6 +37,31 @@ class ElementHandle:
 
     def set_value(self, value: str) -> None:
         self._window._provider.set_value(self._resolved(), value)
+
+    def get_value(self) -> str:
+        return self._window._provider.get_value(self._resolved())
+
+    def toggle(self) -> None:
+        self._window._provider.toggle(self._resolved())
+
+    def select(self) -> None:
+        self._window._provider.select(self._resolved())
+
+    def expand(self) -> None:
+        self._window._provider.expand(self._resolved())
+
+    def collapse(self) -> None:
+        self._window._provider.collapse(self._resolved())
+
+    def children(self) -> list[ElementHandle]:
+        """Direct children of this element, as handles bound to the same window.
+
+        The returned handles carry fresh refs registered with the window's
+        state manager, so they can be acted on immediately.
+        """
+        resolved = self._resolved()
+        kids = self._window._provider.get_children(resolved)
+        return self._window._handles(kids)
 
     def __repr__(self) -> str:
         e = self._element
@@ -130,6 +158,22 @@ class Window:
         el = self._state.get_element(ref)
         ElementHandle(self, el).click()
 
+    def _handles(self, elements: list[Element]) -> list[ElementHandle]:
+        """Register a batch of elements in ONE snapshot and bind handles.
+
+        Elements returned by targeted provider queries (``get_children``) have
+        no ref yet; registering them in a snapshot gives them one so the
+        normal resolve-before-act lifecycle applies.
+
+        One snapshot per batch rather than per element: ``StateManager``
+        resolves refs by scanning snapshots linearly, so a snapshot per child
+        would make later ref lookups progressively slower.
+        """
+        if not elements:
+            return []
+        snap = self._state.new_snapshot(self.window_id, elements)
+        return [ElementHandle(self, e) for e in snap.elements]
+
     def screenshot(self, region: Rect | None = None) -> Screenshot:
         return self._provider.screenshot(region)
 
@@ -146,6 +190,155 @@ class Window:
                 return True
             time.sleep(interval)
         return predicate(self)
+
+    def wait_for_element(
+        self,
+        *,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        parent_ref: str | None = None,
+        enabled: bool | None = None,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> ElementHandle:
+        """Poll until an element matching the locator appears.
+
+        Raises WaitTimeout if the element doesn't appear within *timeout*.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.find(
+                    role=role,
+                    name=name,
+                    automation_id=automation_id,
+                    parent_ref=parent_ref,
+                    enabled=enabled,
+                )
+            except LookupError:
+                if time.monotonic() >= deadline:
+                    raise WaitTimeout(
+                        f"Element role={role!r} name={name!r} aid={automation_id!r} "
+                        f"not found within {timeout}s"
+                    ) from None
+                time.sleep(interval)
+
+    def wait_for_value(
+        self,
+        element: ElementHandle,
+        expected: str,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the element's value equals *expected*."""
+
+        def _check(w: Window) -> bool:
+            try:
+                return element.get_value() == expected
+            except (ProviderError, StaleRefError):
+                return False
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
+
+    def wait_for_state(
+        self,
+        element: ElementHandle,
+        state: str,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the element's states contain *state*."""
+
+        def _check(w: Window) -> bool:
+            try:
+                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+                return state in resolved.states
+            except (ProviderError, StaleRefError):
+                return False
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
+
+    def verify_value(self, element: ElementHandle, expected: str) -> bool:
+        """Check (once, no retry) that the element's value equals *expected*."""
+        try:
+            return element.get_value() == expected
+        except (ProviderError, StaleRefError):
+            return False
+
+    def verify_state(self, element: ElementHandle, state: str) -> bool:
+        """Check (once, no retry) that *state* is in the element's states."""
+        try:
+            resolved = self._state.resolve(
+                element.element.ref, self.window_id, lambda: self._capture()
+            )
+            return state in resolved.states
+        except (ProviderError, StaleRefError):
+            return False
+
+    def verify_visible(self, element: ElementHandle) -> bool:
+        """Check (once, no retry) that the element is onscreen."""
+        try:
+            resolved = self._state.resolve(
+                element.element.ref, self.window_id, lambda: self._capture()
+            )
+            return not resolved.offscreen
+        except (ProviderError, StaleRefError):
+            return False
+
+    def batch(self, steps: list[dict]) -> list[dict]:
+        """Execute multiple element actions in one call.
+
+        Each step is a dict with keys:
+          - ``action``: one of click, set_value, toggle, select, expand, collapse, get_value
+          - ``ref``: element ref (from a prior observe/find)
+          - ``value``: required for set_value
+          - ``verify``: optional — if set, verify_value/verify_state/verify_visible
+            after the action and include the result in the output
+
+        Returns a list of per-step result dicts.  A step failure does not
+        abort the batch; the error is captured in the result.
+        """
+        results: list[dict] = []
+        for i, step in enumerate(steps):
+            action = step.get("action", "")
+            ref = step.get("ref", "")
+            result: dict = {"step": i, "action": action, "ref": ref}
+            try:
+                el = self._state.get_element(ref)
+                handle = ElementHandle(self, el)
+                if action == "click":
+                    handle.click()
+                elif action == "set_value":
+                    handle.set_value(step["value"])
+                elif action == "toggle":
+                    handle.toggle()
+                elif action == "select":
+                    handle.select()
+                elif action == "expand":
+                    handle.expand()
+                elif action == "collapse":
+                    handle.collapse()
+                elif action == "get_value":
+                    result["value"] = handle.get_value()
+                else:
+                    raise ProviderError(f"Unknown batch action: {action!r}")
+                result["ok"] = True
+                verify = step.get("verify")
+                if verify:
+                    if verify == "value":
+                        result["verified"] = self.verify_value(handle, step["expected"])
+                    elif verify == "state":
+                        result["verified"] = self.verify_state(handle, step["expected"])
+                    elif verify == "visible":
+                        result["verified"] = self.verify_visible(handle)
+            except Exception as exc:
+                result["ok"] = False
+                result["error"] = str(exc)
+            results.append(result)
+        return results
 
 
 class Desktop:
@@ -188,6 +381,12 @@ class Desktop:
 
     def double_click(self, x: int, y: int) -> None:
         self._provider.double_click(x, y)
+
+    def right_click(self, x: int, y: int) -> None:
+        self._provider.right_click(x, y)
+
+    def hotkey(self, *keys: str) -> None:
+        self._provider.hotkey(*keys)
 
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
         self._provider.drag(start, end, button=button)

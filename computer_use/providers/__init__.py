@@ -3,6 +3,8 @@ from computer_use.providers.base import (
     ElementNotFoundError,
     ProviderError,
     StaleRefError,
+    WaitTimeout,
+    retry,
 )
 
 __all__ = [
@@ -10,6 +12,8 @@ __all__ = [
     "ElementNotFoundError",
     "ProviderError",
     "StaleRefError",
+    "WaitTimeout",
+    "retry",
 ]
 
 
