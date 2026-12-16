@@ -1164,6 +1164,46 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         self.assertIn("observe", out.stdout)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_walk_deadline_truncates_and_cached_path_reads_cache(self):
+        from python_computer_use.providers.windows import _element_props, _walk
+
+        rect = type("R", (), {"left": 0, "top": 0, "right": 10, "bottom": 10})()
+
+        class Node:
+            # Only Cached* exist: a live Current* read would AttributeError,
+            # proving the cached path never round-trips.
+            CachedControlType = 50000
+            CachedName = "n"
+            CachedAutomationId = "a"
+            CachedIsEnabled = True
+            CachedIsOffscreen = False
+            CachedBoundingRectangle = rect
+            CachedHelpText = ""
+
+            def GetCachedPattern(self, _pid):
+                return None
+
+        props = _element_props(Node(), None, cached=True)
+        assert props is not None
+        self.assertEqual((props["role"], props["name"], props["aid"]), ("button", "n", "a"))
+
+        class Walker:
+            def GetFirstChildElement(self, node):
+                return Node()
+
+            def GetNextSiblingElement(self, node):
+                return None
+
+        class Uia:
+            walker = Walker()
+
+        truncated = [False]
+        # Deadline already in the past: nothing is yielded, truncated is set.
+        out = list(_walk(Uia(), Node(), 8, 500, True, truncated, True, deadline=-1.0))  # type: ignore[arg-type]
+        self.assertEqual(out, [])
+        self.assertTrue(truncated[0])
+
 
 if __name__ == "__main__":
     unittest.main()
