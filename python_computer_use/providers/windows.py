@@ -15,6 +15,7 @@ from python_computer_use.core.types import (
     Point,
     Rect,
     Screenshot,
+    TreeCapture,
     WindowInfo,
 )
 from python_computer_use.providers.base import (
@@ -211,14 +212,28 @@ def _hwnd_at(x: int, y: int) -> int:
     return user32.WindowFromPoint(pt)
 
 
+user32.PostMessageW.restype = wt.BOOL  # type: ignore[attr-defined]
+
+
+def _post(hwnd: int, msg: int, wparam: int, lparam: int) -> None:
+    """PostMessageW that raises on rejection.
+
+    PostMessageW returns FALSE when the message queue is full or the window
+    is gone; ignoring it would report a click as successful when Windows
+    dropped it.
+    """
+    if not user32.PostMessageW(hwnd, msg, wparam, lparam):
+        raise ProviderError(f"PostMessageW 0x{msg:04X} to hwnd {hwnd} rejected")
+
+
 def _post_click(hwnd: int, x: int, y: int, button: str) -> None:
     ox, oy = _client_origin(hwnd)
     lx, ly = x - ox, y - oy
     lparam = (ly << 16) | (lx & 0xFFFF)
     pdown, pup, mk = POSTED_BUTTONS[button]
-    user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam)
-    user32.PostMessageW(hwnd, pdown, mk, lparam)
-    user32.PostMessageW(hwnd, pup, 0, lparam)
+    _post(hwnd, WM_MOUSEMOVE, 0, lparam)
+    _post(hwnd, pdown, mk, lparam)
+    _post(hwnd, pup, 0, lparam)
 
 
 # --- UIA ---------------------------------------------------------------------
@@ -355,6 +370,10 @@ def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
             pass
     with contextlib.suppress(Exception):
         help_text = el.CurrentHelpText or ""
+    runtime_id: tuple[int, ...] = ()
+    with contextlib.suppress(Exception):
+        rid = el.CurrentRuntimeId
+        runtime_id = tuple(int(v) for v in rid)
     return {
         "role": role,
         "name": name,
@@ -366,6 +385,7 @@ def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
         "states": tuple(states),
         "help_text": help_text,
         "offscreen": offscreen,
+        "runtime_id": runtime_id,
     }
 
 
@@ -374,14 +394,25 @@ def _identity(role: str, name: str, aid: str) -> tuple[str, str, str]:
 
 
 def _walk(
-    uia: _Uia, root, max_depth: int, max_elements: int, include_offscreen: bool
+    uia: _Uia,
+    root,
+    max_depth: int,
+    max_elements: int,
+    include_offscreen: bool,
+    truncated: list[bool],
 ) -> Iterator[tuple[object, object | None]]:
-    """Yield (uia_element, parent_element) in control view, depth-first."""
+    """Yield (uia_element, parent_element) in control view, depth-first.
+
+    Sets ``truncated[0]`` when the walk stopped at ``max_elements`` or
+    ``max_depth`` with nodes still remaining, so the caller can report a
+    partial tree instead of presenting it as complete.
+    """
     stack: list[tuple[Any, Any, int]] = [(root, None, 0)]
     count = 0
     while stack:
         node, parent, depth = stack.pop()
         if count >= max_elements:
+            truncated[0] = True
             return
         if not include_offscreen:
             try:
@@ -395,6 +426,13 @@ def _walk(
         count += 1
         yield node, parent
         if depth >= max_depth:
+            # Depth cap hit: only report truncation if this node actually
+            # has children we refused to descend into.
+            try:
+                if uia.walker.GetFirstChildElement(node) is not None:
+                    truncated[0] = True
+            except Exception:
+                pass
             continue
         try:
             child = uia.walker.GetFirstChildElement(node)
@@ -525,12 +563,13 @@ class WindowsProvider(DesktopProvider):
         max_depth: int = 8,
         max_elements: int = 500,
         include_offscreen: bool = False,
-    ) -> list[Element]:
+    ) -> TreeCapture:
         uia = self._get_uia()
         root = self._root_element(window_id)
         elements: list[Element] = []
         el_by_node: dict[int, Element] = {}
-        for node, parent in _walk(uia, root, max_depth, max_elements, include_offscreen):
+        truncated: list[bool] = [False]
+        for node, parent in _walk(uia, root, max_depth, max_elements, include_offscreen, truncated):
             props = _element_props(node, uia.mod)
             if props is None:
                 continue
@@ -544,6 +583,7 @@ class WindowsProvider(DesktopProvider):
                 parent_ref=None,
                 window_id=window_id,
                 identity=_identity(props["role"], props["name"], props["aid"]),
+                runtime_id=props["runtime_id"],
                 patterns=props["patterns"],
                 value=props["value"],
                 states=props["states"],
@@ -553,32 +593,48 @@ class WindowsProvider(DesktopProvider):
             elements.append(el)
             el_by_node[id(node)] = el
             if parent is not None:
+                # Refs don't exist yet (StateManager assigns them after the
+                # walk), so link the parent object directly; new_snapshot
+                # resolves _parent into parent_ref in a second pass.
                 parent_el = el_by_node.get(id(parent))
                 if parent_el is not None:
-                    el.parent_ref = parent_el.ref
-        return elements
+                    el._parent = parent_el
+        return TreeCapture(elements=elements, truncated=truncated[0])
 
     def _locate(self, root: Any, element: Element):
-        """Find the live UIA node matching element's identity, depth-first.
+        """Re-locate a snapshot element against the live UIA tree.
+
+        Two-stage matching:
+        1. Identity (role, name, automation_id) — the stored, stable key.
+        2. RuntimeId — a fast disambiguator. It is unique within the app's
+           process lifetime, so when several nodes share an identity (two
+           "OK" buttons, identical list rows) the one whose RuntimeId still
+           matches is the same control the snapshot saw.
+
+        Failing on ambiguity instead of returning the first match matters:
+        a stale ref silently resolving to a different control is worse than
+        an error — the agent would click the wrong button.
 
         Bounded on purpose. ``_element_props`` costs several COM round-trips
         per node, so an uncapped walk over a large app (a browser, an IDE)
         can take minutes before it gives up. The caps keep a stale ref from
         turning into a hang: past them we report the element as gone, which
         is the same outcome the caller would eventually get anyway.
-
-        The cheap ``CurrentName``/``CurrentAutomationId``/``CurrentControlType``
-        pre-check runs before the expensive property extraction, so the
-        common case (walking past unrelated nodes) stays cheap.
         """
+        from python_computer_use.providers.base import AmbiguousElementError
+
         uia = self._get_uia()
         want_role, want_name, want_aid = element.identity
+        want_rid = element.runtime_id
+        matches: list[Any] = []
         stack: list[tuple[Any, int]] = [(root, 0)]
         visited = 0
-        while stack:
+        hit_cap = False
+        while stack and len(matches) < 2:
             node, depth = stack.pop()
             visited += 1
             if visited > _LOCATE_MAX_ELEMENTS:
+                hit_cap = True
                 break
             try:
                 if (node.CurrentName or "") == want_name and (
@@ -594,7 +650,11 @@ class WindowsProvider(DesktopProvider):
                         )
                         == element.identity
                     ):
-                        return node
+                        matches.append(node)
+                        # A matching RuntimeId proves this is the same
+                        # control the snapshot saw — return immediately.
+                        if want_rid and props["runtime_id"] == want_rid:
+                            return node
             except Exception:
                 pass
             if depth >= _LOCATE_MAX_DEPTH:
@@ -614,6 +674,23 @@ class WindowsProvider(DesktopProvider):
                     if sib is None:
                         break
                     stack.append((sib, depth + 1))
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise AmbiguousElementError(
+                f"{len(matches)}+ live elements match {element.role}/{element.name!r} "
+                f"(aid={element.automation_id!r}) and none carries the original "
+                f"RuntimeId; refusing to guess which one was meant"
+            )
+        if hit_cap:
+            # The walk stopped at the element/depth cap before exhausting the
+            # tree, so "not found" is not proven — say so, because the
+            # element may exist beyond the cap.
+            raise ElementNotFoundError(
+                f"Element {element.role}/{element.name!r} not found within the "
+                f"search cap ({_LOCATE_MAX_ELEMENTS} nodes); it may exist "
+                "deeper in the tree"
+            )
         raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
 
     def click_element(self, element: Element) -> None:
@@ -642,8 +719,15 @@ class WindowsProvider(DesktopProvider):
                 return
             except Exception:
                 continue
-        r = element.rect
-        self.click(r.center.x, r.center.y)
+        # No actionable pattern: fall back to a coordinate click. Use the
+        # LIVE node's bounding rect, not the snapshot's — the window may
+        # have moved or the control re-laid-out since the capture.
+        try:
+            r = node.CurrentBoundingRectangle
+            live = Rect(int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+        except Exception:
+            live = element.rect
+        self.click(live.center.x, live.center.y)
 
     def set_value(self, element: Element, value: str) -> None:
         uia = self._get_uia()
@@ -714,6 +798,7 @@ class WindowsProvider(DesktopProvider):
                         parent_ref=element.ref,
                         window_id=element.window_id,
                         identity=_identity(props["role"], props["name"], props["aid"]),
+                        runtime_id=props["runtime_id"],
                         patterns=props["patterns"],
                         value=props["value"],
                         states=props["states"],
@@ -738,6 +823,24 @@ class WindowsProvider(DesktopProvider):
     # --- Vision ------------------------------------------------------------
 
     def screenshot(self, region: Rect | None = None) -> Screenshot:
+        """Capture the screen.
+
+        Coordinate conventions (all Rects in this library follow them):
+        - Screen coordinates are in the VIRTUAL DESKTOP space: the origin
+          (0, 0) is the top-left of the PRIMARY monitor. Monitors to the
+          left of the primary have NEGATIVE left/top values; monitors below
+          have larger top values.
+        - The process is Per-Monitor-V2 DPI aware (set at module import), so
+          all coordinates are PHYSICAL pixels, not scaled ones. A window at
+          150% scaling reports its true pixel rect; no conversion is needed
+          to pass it to screenshot_region or click.
+        - ``region=None`` captures the ENTIRE virtual desktop (all monitors,
+          including negative-coordinate areas). mss's monitors[0] is exactly
+          that bounding box; monitors[1] is only the primary monitor and
+          must NOT be used for the "whole screen" case.
+        - ``region`` is any arbitrary rect in virtual-desktop coordinates;
+          it may span monitors and may have negative left/top.
+        """
         import mss
         import mss.tools
 
@@ -746,7 +849,7 @@ class WindowsProvider(DesktopProvider):
         # pyproject pins mss>=10.2 for exactly this reason.
         with mss.MSS() as sct:
             if region is None:
-                mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                mon = sct.monitors[0]
                 shot = sct.grab(mon)
                 rect = Rect(mon["left"], mon["top"], mon["width"], mon["height"])
             else:
@@ -763,13 +866,18 @@ class WindowsProvider(DesktopProvider):
         # PostMessage targets one window instead of hijacking the global
         # cursor, so the user's mouse/keyboard stay free. Coordinates are
         # window-relative in lParam; the caller passes screen coords.
-        # Caveat: HWND-less UIA elements (UWP/WPF) may drop the message,
-        # so this is best-effort; callers needing guaranteed delivery
-        # should use the UIA pattern path (click_element) instead.
+        # If the message is rejected (window gone, queue full) we fall back
+        # to SendInput so a click never silently no-ops. Caveat: some apps
+        # ignore posted mouse messages entirely (no error is raised);
+        # callers needing guaranteed activation should use the UIA pattern
+        # path (click_element) instead.
         hwnd = _hwnd_at(x, y)
         if hwnd:
-            _post_click(hwnd, x, y, button)
-            return
+            try:
+                _post_click(hwnd, x, y, button)
+                return
+            except ProviderError:
+                pass  # window gone or queue full; fall through to SendInput
         down, up = MOUSE_BUTTONS[button]
         ax, ay = _to_absolute(Point(x, y))
         _send(
@@ -783,15 +891,18 @@ class WindowsProvider(DesktopProvider):
     def double_click(self, x: int, y: int) -> None:
         hwnd = _hwnd_at(x, y)
         if hwnd:
-            ox, oy = _client_origin(hwnd)
-            lx, ly = x - ox, y - oy
-            lparam = (ly << 16) | (lx & 0xFFFF)
-            user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam)
-            user32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
-            user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
-            user32.PostMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam)
-            user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
-            return
+            try:
+                ox, oy = _client_origin(hwnd)
+                lx, ly = x - ox, y - oy
+                lparam = (ly << 16) | (lx & 0xFFFF)
+                _post(hwnd, WM_MOUSEMOVE, 0, lparam)
+                _post(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
+                _post(hwnd, WM_LBUTTONUP, 0, lparam)
+                _post(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam)
+                _post(hwnd, WM_LBUTTONUP, 0, lparam)
+                return
+            except ProviderError:
+                pass  # fall through to SendInput
         self.click(x, y)
         self.click(x, y)
 
@@ -808,22 +919,30 @@ class WindowsProvider(DesktopProvider):
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
         hwnd = _hwnd_at(start.x, start.y)
         if hwnd:
-            pdown, pup, mk = POSTED_BUTTONS[button]
-            ox, oy = _client_origin(hwnd)
-            sx, sy = start.x - ox, start.y - oy
-            ex, ey = end.x - ox, end.y - oy
-            user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, (sy << 16) | (sx & 0xFFFF))
-            user32.PostMessageW(hwnd, pdown, mk, (sy << 16) | (sx & 0xFFFF))
-            time.sleep(0.05)
-            steps = max(abs(ex - sx), abs(ey - sy))
-            for i in range(1, steps + 1):
-                ix = sx + (ex - sx) * i // steps
-                iy = sy + (ey - sy) * i // steps
-                user32.PostMessageW(hwnd, WM_MOUSEMOVE, mk, (iy << 16) | (ix & 0xFFFF))
-                time.sleep(0.01)
-            user32.PostMessageW(hwnd, WM_MOUSEMOVE, mk, (ey << 16) | (ex & 0xFFFF))
-            user32.PostMessageW(hwnd, pup, 0, (ey << 16) | (ex & 0xFFFF))
-            return
+            try:
+                pdown, pup, mk = POSTED_BUTTONS[button]
+                ox, oy = _client_origin(hwnd)
+                sx, sy = start.x - ox, start.y - oy
+                ex, ey = end.x - ox, end.y - oy
+                _post(hwnd, WM_MOUSEMOVE, 0, (sy << 16) | (sx & 0xFFFF))
+                _post(hwnd, pdown, mk, (sy << 16) | (sx & 0xFFFF))
+                time.sleep(0.05)
+                steps = max(abs(ex - sx), abs(ey - sy))
+                for i in range(1, steps + 1):
+                    ix = sx + (ex - sx) * i // steps
+                    iy = sy + (ey - sy) * i // steps
+                    _post(hwnd, WM_MOUSEMOVE, mk, (iy << 16) | (ix & 0xFFFF))
+                    time.sleep(0.01)
+                _post(hwnd, WM_MOUSEMOVE, mk, (ey << 16) | (ex & 0xFFFF))
+                _post(hwnd, pup, 0, (ey << 16) | (ex & 0xFFFF))
+                return
+            except ProviderError:
+                # A mid-drag rejection leaves the button "pressed" in the
+                # app's state. Release it via SendInput, then report the
+                # failure — a partial drag must not be reported as success.
+                with contextlib.suppress(Exception):
+                    _send([_mouse_input(MOUSE_BUTTONS[button][1])])
+                raise
         down, up = MOUSE_BUTTONS[button]
         ax, ay = _to_absolute(start)
         _send(
@@ -866,14 +985,17 @@ class WindowsProvider(DesktopProvider):
         # PostMessage keeps the physical cursor still (SendInput's MOVE would move it).
         hwnd = _hwnd_at(x, y)
         if hwnd:
-            lparam = (y << 16) | (x & 0xFFFF)
-            if dy:
-                wparam = ((dy * 120) & 0xFFFF) << 16
-                user32.PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam)
-            if dx:
-                wparam = ((dx * 120) & 0xFFFF) << 16
-                user32.PostMessageW(hwnd, WM_MOUSEHWHEEL, wparam, lparam)
-            return
+            try:
+                lparam = (y << 16) | (x & 0xFFFF)
+                if dy:
+                    wparam = ((dy * 120) & 0xFFFF) << 16
+                    _post(hwnd, WM_MOUSEWHEEL, wparam, lparam)
+                if dx:
+                    wparam = ((dx * 120) & 0xFFFF) << 16
+                    _post(hwnd, WM_MOUSEHWHEEL, wparam, lparam)
+                return
+            except ProviderError:
+                pass  # fall through to SendInput
         ax, ay = _to_absolute(Point(x, y))
         inputs = [_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay)]
         if dy:

@@ -1,4 +1,5 @@
 from python_computer_use.providers.base import (
+    AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
@@ -8,6 +9,7 @@ from python_computer_use.providers.base import (
 )
 
 __all__ = [
+    "AmbiguousElementError",
     "DesktopProvider",
     "ElementNotFoundError",
     "ProviderError",

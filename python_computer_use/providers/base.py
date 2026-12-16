@@ -10,6 +10,7 @@ from python_computer_use.core.types import (
     Point,
     Rect,
     Screenshot,
+    TreeCapture,
     WindowInfo,
 )
 
@@ -23,6 +24,16 @@ class ElementNotFoundError(ProviderError):
 
 
 class StaleRefError(ProviderError):
+    pass
+
+
+class AmbiguousElementError(ProviderError):
+    """Raised when a re-locate matches multiple live elements.
+
+    Silently picking the first match would let a stale ref act on the wrong
+    control (e.g. two buttons both named "OK"); failing loudly is safer.
+    """
+
     pass
 
 
@@ -91,8 +102,12 @@ class DesktopProvider(abc.ABC):
         max_depth: int = 8,
         max_elements: int = 500,
         include_offscreen: bool = False,
-    ) -> list[Element]:
-        """Return a flat list of elements (parent_ref links the tree)."""
+    ) -> TreeCapture:
+        """Return the window's element tree (parent_ref links the hierarchy).
+
+        ``TreeCapture.truncated`` is True when the walk hit ``max_elements``
+        or ``max_depth`` before the tree was exhausted.
+        """
 
     @abc.abstractmethod
     def click_element(self, element: Element) -> None: ...
@@ -127,7 +142,20 @@ class DesktopProvider(abc.ABC):
     # --- Vision ------------------------------------------------------------
 
     @abc.abstractmethod
-    def screenshot(self, region: Rect | None = None) -> Screenshot: ...
+    def screenshot(self, region: Rect | None = None) -> Screenshot:
+        """Capture the screen.
+
+        ``region=None`` captures the ENTIRE virtual desktop (all monitors).
+        ``region`` is an arbitrary rect in virtual-desktop coordinates.
+
+        Coordinate conventions (all providers must follow these):
+        - Screen coordinates live in the VIRTUAL DESKTOP space: (0, 0) is
+          the top-left of the PRIMARY monitor. Monitors left of the primary
+          have negative left/top; monitors below have larger top.
+        - Coordinates are PHYSICAL pixels (providers set per-monitor DPI
+          awareness), so window rects from ``get_window_info`` can be passed
+          straight to ``screenshot`` without scaling conversion.
+        """
 
     # --- Input -------------------------------------------------------------
 

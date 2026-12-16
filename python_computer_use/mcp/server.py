@@ -256,6 +256,109 @@ def build_server() -> MCPServer:
         return _text(handle.element.to_dict())
 
     @server.tool(
+        description=(
+            "Wait until an element disappears from the window (or goes "
+            "offscreen). Returns true when hidden, false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_hidden(window_id: str, ref: str, timeout: float = 10.0) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from python_computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).wait_for_hidden(
+            ElementHandle(_window(window_id), el), timeout=timeout
+        )
+        return _text({"ref": ref, "hidden": ok})
+
+    @server.tool(
+        description=(
+            "Wait until an element becomes enabled. Returns true when enabled, false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_enabled(window_id: str, ref: str, timeout: float = 10.0) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from python_computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).wait_for_enabled(
+            ElementHandle(_window(window_id), el), timeout=timeout
+        )
+        return _text({"ref": ref, "enabled": ok})
+
+    @server.tool(
+        description=(
+            "Wait until an element transitions from one state to another "
+            "(e.g. 'unchecked' -> 'checked'). Unlike wait_for_state it "
+            "requires seeing the from-state first. Returns true on "
+            "transition, false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_state_change(
+        window_id: str, ref: str, from_state: str, to_state: str, timeout: float = 10.0
+    ) -> list[TextContent]:
+        el = _d().state.get_element(ref)
+        from python_computer_use.core.desktop import ElementHandle
+
+        ok = _window(window_id).wait_for_state_change(
+            ElementHandle(_window(window_id), el), from_state, to_state, timeout=timeout
+        )
+        return _text({"ref": ref, "transitioned": ok})
+
+    @server.tool(
+        description=(
+            "Wait until the window's UI stops changing for `settle` seconds "
+            "(two captures `settle` apart agree). Returns true when stable, "
+            "false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_stable(
+        window_id: str, timeout: float = 10.0, settle: float = 0.5
+    ) -> list[TextContent]:
+        ok = _window(window_id).wait_for_stable(timeout=timeout, settle=settle)
+        return _text({"window_id": window_id, "stable": ok})
+
+    @server.tool(
+        description=(
+            "Wait until the window becomes the foreground (active) window. "
+            "Returns true when active, false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_active(window_id: str, timeout: float = 10.0) -> list[TextContent]:
+        ok = _window(window_id).wait_for_active(timeout=timeout)
+        return _text({"window_id": window_id, "active": ok})
+
+    @server.tool(
+        description=(
+            "Wait until a window whose title contains the given substring "
+            "appears. Returns the window info, or raises on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_window(title: str, timeout: float = 10.0) -> list[TextContent]:
+        from python_computer_use.providers.base import WaitTimeout
+
+        try:
+            w = _d().wait_for_window(title, timeout=timeout)
+        except WaitTimeout as exc:
+            return _text({"error": str(exc)})
+        return _text(_win_dict(w))
+
+    @server.tool(
+        description=(
+            "Wait until a window is closed (gone or hidden). Returns true "
+            "when closed, false on timeout."
+        ),
+        annotations=_RO,
+    )
+    def wait_for_window_closed(window_id: str, timeout: float = 10.0) -> list[TextContent]:
+        ok = _d().wait_for_window_closed(window_id, timeout=timeout)
+        return _text({"window_id": window_id, "closed": ok})
+
+    @server.tool(
         description="Verify that an element's value equals the expected string.",
         annotations=_RO,
     )
@@ -305,20 +408,35 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Take a screenshot (full virtual screen or a region) and return it as an image."
+            "Screenshot of the ENTIRE virtual desktop (all monitors). "
+            "Coordinates in the returned rect use the virtual-desktop space: "
+            "(0,0) is the top-left of the primary monitor, monitors to the "
+            "left have negative coordinates. Pixels are physical (DPI-aware)."
         ),
         annotations=_RO,
     )
-    def screenshot(
-        left: int | None = None,
-        top: int | None = None,
-        width: int | None = None,
-        height: int | None = None,
-    ) -> list[ImageContent]:
-        region = None
-        if left is not None and top is not None and width and height:
-            region = Rect(left, top, width, height)
-        return _image(_d().screenshot(region))
+    def screenshot() -> list[ImageContent]:
+        return _image(_d().screenshot())
+
+    @server.tool(
+        description=(
+            "Screenshot of a specific window (its current on-screen rect, "
+            "read live so moved/resized windows are captured correctly)."
+        ),
+        annotations=_RO,
+    )
+    def screenshot_window(window_id: str) -> list[ImageContent]:
+        return _image(_window(window_id).screenshot())
+
+    @server.tool(
+        description=(
+            "Screenshot of an arbitrary screen region in virtual-desktop "
+            "coordinates (may span monitors; left/top may be negative)."
+        ),
+        annotations=_RO,
+    )
+    def screenshot_region(left: int, top: int, width: int, height: int) -> list[ImageContent]:
+        return _image(_d().screenshot(Rect(left, top, width, height)))
 
     @server.tool(
         description="Click at absolute screen coordinates.",
@@ -412,10 +530,12 @@ def main() -> None:
     import asyncio
 
     print(
+        "\n"
         "[python-computer-use] This server exposes control of the local Windows "
         "desktop (window focus, UI-tree reads, click/type) to the MCP client. "
         "Avoid sharing sensitive or personal information you do not want the "
-        "client to see or act on.",
+        "client to see or act on."
+        "\n",
         file=sys.stderr,
     )
     asyncio.run(build_server().run_stdio_async())

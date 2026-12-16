@@ -46,7 +46,16 @@ def cmd_find(args) -> int:
 
 
 def cmd_screenshot(args) -> int:
-    shot = _desktop().screenshot()
+    d = _desktop()
+    if args.window:
+        shot = d.connect(args.window).screenshot()
+    elif args.region:
+        left, top, width, height = (int(v) for v in args.region.split(","))
+        from python_computer_use.core.types import Rect
+
+        shot = d.screenshot(Rect(left, top, width, height))
+    else:
+        shot = d.screenshot()
     out = args.output or "screenshot.png"
     with open(out, "wb") as f:
         f.write(shot.png_bytes)
@@ -112,16 +121,37 @@ def cmd_element(args) -> int:
 
 def cmd_wait(args) -> int:
     d = _desktop()
+    if args.mode == "window":
+        try:
+            w = d.wait_for_window(args.title, timeout=args.timeout)
+        except WaitTimeout as exc:
+            print(f"timeout: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(_info_dict(w.info()), indent=2))
+        return 0
     w = d.connect(args.title)
-    try:
-        handle = w.wait_for_element(
-            role=args.role, name=args.name, automation_id=args.aid, timeout=args.timeout
-        )
-    except WaitTimeout as exc:
-        print(f"timeout: {exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(handle.element.to_dict(), indent=2))
-    return 0
+    if args.mode == "hidden":
+        handle = w.find(role=args.role, name=args.name, automation_id=args.aid)
+        ok = w.wait_for_hidden(handle, timeout=args.timeout)
+    elif args.mode == "enabled":
+        handle = w.find(role=args.role, name=args.name, automation_id=args.aid)
+        ok = w.wait_for_enabled(handle, timeout=args.timeout)
+    elif args.mode == "active":
+        ok = w.wait_for_active(timeout=args.timeout)
+    elif args.mode == "stable":
+        ok = w.wait_for_stable(timeout=args.timeout)
+    else:
+        try:
+            handle = w.wait_for_element(
+                role=args.role, name=args.name, automation_id=args.aid, timeout=args.timeout
+            )
+        except WaitTimeout as exc:
+            print(f"timeout: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(handle.element.to_dict(), indent=2))
+        return 0
+    print(json.dumps({"ok": ok}))
+    return 0 if ok else 1
 
 
 def cmd_verify(args) -> int:
@@ -183,8 +213,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--aid", dest="aid")
     sp.set_defaults(fn=cmd_find)
 
-    sp = sub.add_parser("screenshot")
+    sp = sub.add_parser(
+        "screenshot",
+        help="capture the virtual desktop, a window (--window), or a region (--region L,T,W,H)",
+    )
     sp.add_argument("-o", "--output")
+    sp.add_argument("--window", help="window title substring to capture")
+    sp.add_argument("--region", help="left,top,width,height in virtual-desktop coordinates")
     sp.set_defaults(fn=cmd_screenshot)
 
     sp = sub.add_parser("click")
@@ -234,8 +269,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--set", dest="set", help="value for the set action")
     sp.set_defaults(fn=cmd_element)
 
-    sp = sub.add_parser("wait", help="wait for an element to appear")
+    sp = sub.add_parser(
+        "wait",
+        help="wait for an element/window: appear (default), hidden, enabled, active, stable, window",
+    )
     sp.add_argument("title", help="window title substring")
+    sp.add_argument(
+        "--mode",
+        default="appear",
+        choices=["appear", "hidden", "enabled", "active", "stable", "window"],
+    )
     sp.add_argument("--role")
     sp.add_argument("--name")
     sp.add_argument("--aid", dest="aid")

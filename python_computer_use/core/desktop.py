@@ -14,6 +14,13 @@ from python_computer_use.providers.base import (
 )
 
 
+def _validate_wait_args(timeout: float, interval: float) -> None:
+    if timeout < 0:
+        raise ValueError(f"timeout must be >= 0, got {timeout}")
+    if interval <= 0:
+        raise ValueError(f"interval must be > 0, got {interval}")
+
+
 class ElementHandle:
     """A located element bound to a window. Actions re-resolve before acting."""
 
@@ -90,7 +97,7 @@ class Window:
         self._provider.activate_window(self.window_id)
 
     def _capture(self) -> list[Element]:
-        return self._provider.capture_tree(self.window_id)
+        return self._provider.capture_tree(self.window_id).elements
 
     def observe(
         self,
@@ -99,18 +106,21 @@ class Window:
         max_elements: int = 500,
         include_offscreen: bool = False,
     ) -> dict:
-        raw = self._provider.capture_tree(
+        cap = self._provider.capture_tree(
             self.window_id,
             max_depth=max_depth,
             max_elements=max_elements,
             include_offscreen=include_offscreen,
         )
-        snap = self._state.new_snapshot(self.window_id, raw)
+        snap = self._state.new_snapshot(self.window_id, cap.elements)
         return {
             "window": self._info.title,
             "window_id": self.window_id,
             "snapshot_id": snap.snapshot_id,
             "element_count": len(snap.elements),
+            # True when the walk hit max_elements/max_depth before the tree
+            # was exhausted — the agent must not treat this as the full UI.
+            "truncated": cap.truncated,
             "elements": [e.to_dict() for e in snap.elements],
         }
 
@@ -165,17 +175,23 @@ class Window:
         no ref yet; registering them in a snapshot gives them one so the
         normal resolve-before-act lifecycle applies.
 
-        One snapshot per batch rather than per element: ``StateManager``
-        resolves refs by scanning snapshots linearly, so a snapshot per child
-        would make later ref lookups progressively slower.
+        One snapshot per batch rather than per element: the state manager
+        keeps a bounded snapshot history, so a snapshot per child would
+        evict useful history much faster.
         """
         if not elements:
             return []
         snap = self._state.new_snapshot(self.window_id, elements)
         return [ElementHandle(self, e) for e in snap.elements]
 
-    def screenshot(self, region: Rect | None = None) -> Screenshot:
-        return self._provider.screenshot(region)
+    def screenshot(self) -> Screenshot:
+        """Capture this window's current on-screen rectangle.
+
+        The rect is read live (the window may have moved or been resized
+        since the Window object was created). Coordinates follow the
+        virtual-desktop convention documented on ``DesktopProvider.screenshot``.
+        """
+        return self._provider.screenshot(self.info().rect)
 
     def wait_until(
         self,
@@ -184,6 +200,7 @@ class Window:
         timeout: float = 10.0,
         interval: float = 0.25,
     ) -> bool:
+        _validate_wait_args(timeout, interval)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate(self):
@@ -204,25 +221,176 @@ class Window:
     ) -> ElementHandle:
         """Poll until an element matching the locator appears.
 
-        Raises WaitTimeout if the element doesn't appear within *timeout*.
+        Transient provider failures (UIA COM errors mid-poll) are treated as
+        "not yet" and retried; only a deadline expiry raises WaitTimeout.
+        The element is registered in ONE snapshot when found, not one per
+        poll, so a long wait does not bloat the state manager.
         """
+        _validate_wait_args(timeout, interval)
         deadline = time.monotonic() + timeout
         while True:
+            raw: list[Element] = []
             try:
-                return self.find(
+                raw = self._capture()
+                els = Locator(raw).find(
                     role=role,
                     name=name,
                     automation_id=automation_id,
                     parent_ref=parent_ref,
                     enabled=enabled,
                 )
-            except LookupError:
-                if time.monotonic() >= deadline:
-                    raise WaitTimeout(
-                        f"Element role={role!r} name={name!r} aid={automation_id!r} "
-                        f"not found within {timeout}s"
-                    ) from None
-                time.sleep(interval)
+            except ProviderError:
+                els = []
+            if len(els) == 1:
+                # Register the whole capture in ONE snapshot (same as find):
+                # a snapshot holding only the match would break parent_ref
+                # links and sibling lookups. new_snapshot assigns refs in
+                # place, so the matched object carries its ref afterwards.
+                match = els[0]
+                self._state.new_snapshot(self.window_id, raw)
+                return ElementHandle(self, match)
+            if len(els) > 1:
+                raise LookupError(
+                    f"Ambiguous locator: {len(els)} elements match "
+                    f"role={role!r} name={name!r} automation_id={automation_id!r}"
+                )
+            if time.monotonic() >= deadline:
+                raise WaitTimeout(
+                    f"Element role={role!r} name={name!r} aid={automation_id!r} "
+                    f"not found within {timeout}s"
+                ) from None
+            time.sleep(interval)
+
+    def wait_for_hidden(
+        self,
+        element: ElementHandle,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the element disappears from the window (or goes offscreen).
+
+        The inverse of wait_for_element: for "wait until the progress
+        indicator is gone" style checks. Returns True when the element is
+        no longer found; False on timeout.
+        """
+        _validate_wait_args(timeout, interval)
+
+        def _check(w: Window) -> bool:
+            try:
+                els = Locator(w._capture()).find(
+                    role=element.element.role,
+                    name=element.element.name,
+                    automation_id=element.element.automation_id,
+                )
+            except ProviderError:
+                return False
+            if not els:
+                return True
+            # Still present: hidden only if every match is offscreen.
+            return all(e.offscreen for e in els)
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
+
+    def wait_for_enabled(
+        self,
+        element: ElementHandle,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the element becomes enabled (e.g. a Save button after input)."""
+        _validate_wait_args(timeout, interval)
+
+        def _check(w: Window) -> bool:
+            try:
+                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+                return resolved.enabled
+            except (ProviderError, StaleRefError):
+                return False
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
+
+    def wait_for_state_change(
+        self,
+        element: ElementHandle,
+        from_state: str,
+        to_state: str,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the element transitions from *from_state* to *to_state*.
+
+        Unlike wait_for_state (which only checks for the target state), this
+        first confirms the element is in *from_state*, so it cannot be
+        satisfied by an element that was already in *to_state* before the
+        action that should trigger the transition.
+        """
+        _validate_wait_args(timeout, interval)
+        seen_from = False
+
+        def _check(w: Window) -> bool:
+            nonlocal seen_from
+            try:
+                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+            except (ProviderError, StaleRefError):
+                return False
+            if from_state in resolved.states:
+                seen_from = True
+            return seen_from and to_state in resolved.states
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
+
+    def wait_for_stable(
+        self,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+        settle: float = 0.5,
+    ) -> bool:
+        """Poll until the window's UI stops changing for *settle* seconds.
+
+        "Stable" means two captures *settle* apart agree on the set of
+        (identity, enabled, offscreen) tuples — layout shifts that don't
+        change element identity are ignored. Useful after a bulk action
+        (open document, refresh) before asserting on the final state.
+        """
+        _validate_wait_args(timeout, interval)
+        if settle <= 0:
+            raise ValueError(f"settle must be > 0, got {settle}")
+
+        def _fingerprint(w: Window) -> frozenset:
+            return frozenset((e.identity, e.enabled, e.offscreen) for e in w._capture())
+
+        deadline = time.monotonic() + timeout
+        last = _fingerprint(self)
+        last_changed = time.monotonic()
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            now = time.monotonic()
+            try:
+                cur = _fingerprint(self)
+            except ProviderError:
+                continue
+            if cur != last:
+                last = cur
+                last_changed = now
+            elif now - last_changed >= settle:
+                return True
+        return False
+
+    def wait_for_active(self, *, timeout: float = 10.0, interval: float = 0.25) -> bool:
+        """Poll until this window becomes the foreground window."""
+        _validate_wait_args(timeout, interval)
+
+        def _check(w: Window) -> bool:
+            try:
+                return w.info().is_active
+            except ProviderError:
+                return False
+
+        return self.wait_until(_check, timeout=timeout, interval=interval)
 
     def wait_for_value(
         self,
@@ -233,6 +401,7 @@ class Window:
         interval: float = 0.25,
     ) -> bool:
         """Poll until the element's value equals *expected*."""
+        _validate_wait_args(timeout, interval)
 
         def _check(w: Window) -> bool:
             try:
@@ -251,6 +420,7 @@ class Window:
         interval: float = 0.25,
     ) -> bool:
         """Poll until the element's states contain *state*."""
+        _validate_wait_args(timeout, interval)
 
         def _check(w: Window) -> bool:
             try:
@@ -370,6 +540,56 @@ class Desktop:
             if title_substring.lower() in w.title.lower():
                 return w
         raise ElementNotFoundError(f"No window with title containing {title_substring!r}")
+
+    def wait_for_window(
+        self,
+        title_substring: str,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> Window:
+        """Poll until a window whose title contains *title_substring* appears.
+
+        Raises WaitTimeout if it does not appear within *timeout*.
+        """
+        _validate_wait_args(timeout, interval)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.connect(title_substring)
+            except (ElementNotFoundError, ProviderError):
+                if time.monotonic() >= deadline:
+                    raise WaitTimeout(
+                        f"No window with title containing {title_substring!r} within {timeout}s"
+                    ) from None
+                time.sleep(interval)
+
+    def wait_for_window_closed(
+        self,
+        window_id: str,
+        *,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+    ) -> bool:
+        """Poll until the window with *window_id* is gone (closed or hidden).
+
+        Returns True when the window no longer exists, False on timeout.
+        """
+        _validate_wait_args(timeout, interval)
+
+        def _check() -> bool:
+            try:
+                self._provider.get_window_info(window_id)
+                return False
+            except (ElementNotFoundError, ProviderError):
+                return True
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _check():
+                return True
+            time.sleep(interval)
+        return _check()
 
     # --- Raw input / vision (desktop-level) --------------------------------
 

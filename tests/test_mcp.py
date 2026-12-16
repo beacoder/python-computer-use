@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.types import Rect
 from python_computer_use.mcp import server as mcp_server
 from tests.test_core import FakeProvider
 
@@ -34,7 +35,7 @@ class McpServerTests(unittest.TestCase):
     def test_tool_count(self):
         srv = mcp_server.build_server()
         tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(tools), 29)
+        self.assertEqual(len(tools), 38)
 
     def test_list_windows(self):
         result = self._call("list_windows")
@@ -99,9 +100,51 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(block.mime_type, "image/png")
 
     def test_screenshot_region(self):
-        result = self._call("screenshot", left=10, top=20, width=100, height=50)
+        result = self._call("screenshot_region", left=10, top=20, width=100, height=50)
         self.assertFalse(result.is_error)
         self.assertEqual(result.content[0].type, "image")
+
+    def test_screenshot_window(self):
+        result = self._call("screenshot_window", window_id="w2")
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.content[0].type, "image")
+        self.assertIn(("screenshot", Rect(100, 100, 1000, 700)), self.desktop.provider.calls)
+
+    def test_wait_tools(self):
+        import json
+
+        find = self._call("find_elements", window_id="w2", role="checkbox")
+        ref = json.loads(find.content[0].text)[0]["ref"]
+        result = self._call("wait_for_hidden", window_id="w2", ref=ref, timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"hidden": false', result.content[0].text)
+        result = self._call("wait_for_enabled", window_id="w2", ref=ref, timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"enabled": true', result.content[0].text)
+        result = self._call(
+            "wait_for_state_change",
+            window_id="w2",
+            ref=ref,
+            from_state="unchecked",
+            to_state="checked",
+            timeout=0.2,
+        )
+        self.assertFalse(result.is_error)
+        result = self._call("wait_for_stable", window_id="w2", timeout=0.5, settle=0.1)
+        self.assertFalse(result.is_error)
+        self.assertIn('"stable": true', result.content[0].text)
+        result = self._call("wait_for_active", window_id="w2", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"active": false', result.content[0].text)
+        result = self._call("wait_for_window", title="excel", timeout=0.5)
+        self.assertFalse(result.is_error)
+        self.assertIn("Excel", result.content[0].text)
+        result = self._call("wait_for_window", title="nope", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn("error", result.content[0].text)
+        result = self._call("wait_for_window_closed", window_id="w2", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"closed": false', result.content[0].text)
 
     def test_input_tools(self):
         for name, args in [

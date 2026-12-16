@@ -50,6 +50,10 @@ class Element:
     window_id: str = ""
     # Stable identity used to re-locate the element after UI changes.
     identity: tuple[str, str, str] = field(compare=False, default=("", "", ""))
+    # UIA RuntimeId: unique within the provider's process lifetime, but NOT
+    # stable across app restarts or UI reconstruction. Used as a fast
+    # re-locate hint; identity remains the fallback when it no longer matches.
+    runtime_id: tuple[int, ...] = field(compare=False, default=())
     # Phase 2: supported UIA pattern names (e.g. "invoke", "value", "toggle").
     patterns: tuple[str, ...] = field(compare=False, default=())
     # Phase 2: current ValuePattern text, when the element supports it.
@@ -58,6 +62,9 @@ class Element:
     states: tuple[str, ...] = field(compare=False, default=())
     help_text: str = field(compare=False, default="")
     offscreen: bool = field(compare=False, default=False)
+    # Transient parent link set by the provider before refs exist.
+    # StateManager.new_snapshot resolves it into parent_ref, then clears it.
+    _parent: Element | None = field(compare=False, default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +86,21 @@ class Element:
             "help_text": self.help_text,
             "offscreen": self.offscreen,
         }
+
+
+@dataclass
+class TreeCapture:
+    """Result of a provider tree capture.
+
+    ``truncated`` is True when the walk stopped at ``max_elements``/
+    ``max_depth`` before the tree was exhausted. Callers must surface this
+    instead of silently presenting a partial tree as complete — an agent
+    that believes it saw the whole UI will miss controls that exist beyond
+    the cap.
+    """
+
+    elements: list[Element]
+    truncated: bool = False
 
 
 @dataclass

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import os
 import platform
@@ -12,6 +13,74 @@ import unittest
 from python_computer_use.providers.base import ProviderError
 
 IS_WINDOWS = platform.system() == "Windows"
+
+# Safety net for hard-killed runs (Ctrl-C, `timeout`): addCleanup never
+# executes then, so a module-level atexit sweep removes any temp dirs the
+# tests created. Normal runs remove them in _remove_tmpdir first.
+_PENDING_TMPDIRS: list[str] = []
+
+
+def _sweep_tmpdirs() -> None:
+    for d in _PENDING_TMPDIRS:
+        _kill_by_path(os.path.join(d, "cu-smoke-test.txt"))
+        shutil.rmtree(d, ignore_errors=True)
+    _PENDING_TMPDIRS.clear()
+
+
+atexit.register(_sweep_tmpdirs)
+# NB: on Windows, SIGTERM maps to TerminateProcess, which kills the process
+# without running any Python handler — so a signal-based cleanup is impossible
+# for hard kills. The atexit net covers normal exit and Ctrl-C (KeyboardInterrupt
+# unwinds and atexit still runs). A hard-killed run (e.g. `timeout`) will leak
+# its Notepad/temp dir; re-run the suite or delete cu-smoke-* manually.
+
+
+def _kill_by_path(path: str) -> None:
+    """Kill any Notepad process whose command line references *path*.
+
+    The packaged (UWP) Notepad does not put the path in its command line
+    verbatim: it passes ``/SESSION:<base64>`` where the payload is a short
+    binary header followed by the path encoded as UTF-16LE. Decoding the
+    whole payload as text therefore fails, and matching only the raw path
+    misses the real app process. Search the decoded bytes for the UTF-16LE
+    encoding of the path instead.
+    """
+    needle = path.encode("utf-16-le")
+    with contextlib.suppress(Exception):
+        import base64
+
+        import psutil
+
+        for _ in range(10):
+            found = False
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                name = (proc.info["name"] or "").lower()
+                if "notepad" not in name:
+                    continue
+                args = proc.info["cmdline"] or []
+                cmdline = " ".join(args)
+                # Normalize separators: psutil may report the path with
+                # backslashes while *path* uses forward slashes.
+                matched = path in cmdline or path.replace("/", "\\") in cmdline
+                if not matched:
+                    for arg in args:
+                        if not arg.startswith("/SESSION:"):
+                            continue
+                        with contextlib.suppress(Exception):
+                            # Strip whitespace: long /SESSION payloads can be
+                            # line-wrapped in the command line.
+                            payload = "".join(arg[len("/SESSION:") :].split())
+                            if needle in base64.b64decode(payload):
+                                matched = True
+                                break
+                if matched:
+                    found = True
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+            if not found:
+                break
+            time.sleep(0.3)
+
 
 try:
     import comtypes  # noqa: F401
@@ -35,7 +104,8 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self._path = os.path.join(self._tmpdir, f"{self.TITLE}.txt")
         with open(self._path, "w", encoding="utf-8") as f:
             f.write("")
-        self.addCleanup(shutil.rmtree, self._tmpdir, ignore_errors=True)
+        _PENDING_TMPDIRS.append(self._tmpdir)
+        self.addCleanup(self._remove_tmpdir)
         self.proc = subprocess.Popen(["notepad.exe", self._path])
         self.desktop = Desktop(WindowsProvider())
         try:
@@ -45,6 +115,21 @@ class WindowsProviderSmokeTests(unittest.TestCase):
             # kill the Notepad we just spawned to avoid an orphan window.
             self._kill_notepad()
             raise
+
+    def _remove_tmpdir(self):
+        # The Notepad kill in tearDown is asynchronous; the file handle can
+        # outlive the process exit, so a single rmtree can fail with the dir
+        # still locked. Retry briefly before giving up.
+        for _ in range(20):
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            if not os.path.exists(self._tmpdir):
+                with contextlib.suppress(ValueError):
+                    _PENDING_TMPDIRS.remove(self._tmpdir)
+                return
+            # The packaged app's handoff can outlive the initial sweep,
+            # leaving a process that holds the file open. Re-sweep.
+            self._kill_notepad()
+            time.sleep(0.5)
 
     def _kill_notepad(self):
         # Windows 11 Notepad is a packaged app: the process we spawn is a
@@ -67,45 +152,7 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         # real app process would survive. Sweep by command line as a fallback:
         # our temp path is unique per test, so it identifies exactly the
         # process we started and nothing else.
-        #
-        # The packaged (UWP) Notepad does not put the path in its command line
-        # verbatim: it passes `/SESSION:<base64>` where the payload is a short
-        # binary header followed by the path encoded as UTF-16LE. Decoding the
-        # whole payload as text therefore fails, and matching only the raw path
-        # misses the real app process and leaks the window. Search the decoded
-        # bytes for the UTF-16LE encoding of our path instead.
-        needle = self._path.encode("utf-16-le")
-        with contextlib.suppress(Exception):
-            import base64
-
-            import psutil
-
-            # The handoff from the launcher stub to the packaged app process is
-            # asynchronous, so a single sweep can run before the real process
-            # exists and leak it. Retry briefly until no match remains.
-            for _ in range(10):
-                found = False
-                for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-                    name = (proc.info["name"] or "").lower()
-                    if "notepad" not in name:
-                        continue
-                    args = proc.info["cmdline"] or []
-                    matched = self._path in " ".join(args)
-                    if not matched:
-                        for arg in args:
-                            if not arg.startswith("/SESSION:"):
-                                continue
-                            with contextlib.suppress(Exception):
-                                if needle in base64.b64decode(arg[len("/SESSION:") :]):
-                                    matched = True
-                                    break
-                    if matched:
-                        found = True
-                        with contextlib.suppress(Exception):
-                            proc.kill()
-                if not found:
-                    break
-                time.sleep(0.3)
+        _kill_by_path(self._path)
 
     def tearDown(self):
         self._kill_notepad()

@@ -40,7 +40,7 @@ venv must exist at `./venv` or it cannot resolve imports.
   comtypes + SendInput). Imports `ctypes.WinDLL` at module scope, so it
   raises `AttributeError` on import on non-Windows hosts — never import it
   unconditionally; go through `create_provider()`.
-- `python_computer_use/mcp/server.py` — stdio MCP server, 29 tools, one lazily
+- `python_computer_use/mcp/server.py` — stdio MCP server, 38 tools, one lazily
   created global `Desktop`.
 - `python_computer_use/cli.py` — argparse CLI, entry point `python-computer-use`.
 
@@ -58,11 +58,20 @@ venv must exist at `./venv` or it cannot resolve imports.
   v1 `mcp.server.Server` API). Constraint is `mcp>=2.0,<3`.
 - **mss>=10.2** is required for the `mss.MSS` class; the old `mss.mss()`
   factory is deprecated.
+- **Screenshot semantics**: `screenshot()` = entire virtual desktop (mss
+  `monitors[0]`, NOT `monitors[1]` which is only the primary monitor),
+  `Window.screenshot()` = the window's live rect, `screenshot_region(rect)`
+  = arbitrary region. All coordinates are virtual-desktop space (0,0 =
+  primary monitor top-left; negative for left monitors) in physical pixels
+  (process is Per-Monitor-V2 DPI aware). See the docstring on
+  `DesktopProvider.screenshot` for the canonical convention.
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
   against a fresh tree and raises `StaleRefError` if gone. Batched elements
   (e.g. from `get_children`) must be registered in ONE snapshot, not one per
-  element (linear ref lookup).
+  element (the snapshot history is bounded, so per-element snapshots evict
+  useful history fast). Ref lookup is O(1) via a ref index; snapshots expire
+  automatically (age + count) on every `new_snapshot`.
 - **CI runs on `windows-latest`** for all jobs (lint, typecheck, tests,
   wheel build, pip-audit). The wheel smoke test installs the built wheel in a
   clean venv and runs from a neutral directory so the source tree doesn't

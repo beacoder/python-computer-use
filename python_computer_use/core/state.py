@@ -6,6 +6,11 @@ from collections.abc import Callable
 
 from python_computer_use.core.types import Element, Snapshot
 
+# Bounded in-memory history: a long-running MCP server must not accumulate
+# snapshots forever. Both limits are enforced on every new_snapshot.
+DEFAULT_MAX_SNAPSHOTS = 32
+DEFAULT_MAX_AGE = 300.0
+
 
 class StateManager:
     """Assigns refs, tracks snapshots, and detects stale refs.
@@ -13,19 +18,49 @@ class StateManager:
     A ref is only valid within the snapshot that created it. Before acting,
     callers must resolve the ref through `resolve`, which re-locates the
     element by identity against a fresh tree capture.
+
+    Snapshots are bounded: at most ``max_snapshots`` are kept, and any
+    snapshot older than ``max_age`` seconds is expired automatically on
+    every ``new_snapshot`` call (no external prune() needed). Ref lookups
+    are O(1) via a direct ref -> (snapshot, element) index instead of a
+    linear scan over all snapshots and their elements.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_snapshots: int = DEFAULT_MAX_SNAPSHOTS,
+        max_age: float = DEFAULT_MAX_AGE,
+    ) -> None:
+        if max_snapshots < 1:
+            raise ValueError(f"max_snapshots must be >= 1, got {max_snapshots}")
+        if max_age <= 0:
+            raise ValueError(f"max_age must be > 0, got {max_age}")
+        self._max_snapshots = max_snapshots
+        self._max_age = max_age
         self._snapshots: dict[str, Snapshot] = {}
+        self._ref_index: dict[str, tuple[str, Element]] = {}
         self._snapshot_counter = itertools.count(1)
         self._ref_counter = itertools.count(1)
 
     def new_snapshot(self, window_id: str, elements: list[Element]) -> Snapshot:
+        self._expire()
         snapshot_id = f"snap_{next(self._snapshot_counter):04d}"
         for e in elements:
             e.ref = f"e{next(self._ref_counter)}"
+        # Second pass: resolve the provider's transient parent links now that
+        # every element in this batch has a real ref. Without this, parent_ref
+        # would be empty and hierarchical navigation (Locator parent_ref
+        # filter, get_children) would be broken.
+        for e in elements:
+            if e._parent is not None:
+                e.parent_ref = e._parent.ref
+            e._parent = None
         snap = Snapshot(snapshot_id=snapshot_id, window_id=window_id, elements=elements)
         self._snapshots[snapshot_id] = snap
+        for e in elements:
+            self._ref_index[e.ref] = (snapshot_id, e)
+        self._evict_oldest()
         return snap
 
     def get_snapshot(self, snapshot_id: str) -> Snapshot:
@@ -35,11 +70,21 @@ class StateManager:
             raise KeyError(f"Unknown snapshot: {snapshot_id}") from None
 
     def get_element(self, ref: str) -> Element:
-        for snap in self._snapshots.values():
-            el = snap.get(ref)
-            if el is not None:
-                return el
-        raise KeyError(f"Unknown ref: {ref}")
+        from python_computer_use.providers.base import StaleRefError
+
+        hit = self._ref_index.get(ref)
+        if hit is None:
+            # A pruned or unknown ref is a stale ref, not a programming error:
+            # callers (ElementHandle, MCP) expect StaleRefError to decide
+            # whether to re-observe. A raw KeyError would surface as a crash.
+            raise StaleRefError(f"Ref {ref} is unknown or its snapshot was pruned")
+        snapshot_id, el = hit
+        if snapshot_id not in self._snapshots:
+            # Index entry outlived its snapshot (should not happen: eviction
+            # removes both together) — treat as expired, not a crash.
+            self._ref_index.pop(ref, None)
+            raise StaleRefError(f"Ref {ref} expired: its snapshot was evicted")
+        return el
 
     def resolve(
         self,
@@ -55,17 +100,46 @@ class StateManager:
         from python_computer_use.providers.base import StaleRefError
 
         original = self.get_element(ref)
+        if original.window_id and original.window_id != window_id:
+            raise StaleRefError(
+                f"Ref {ref} belongs to window {original.window_id!r}, not {window_id!r}"
+            )
         fresh = capture()
         for el in fresh:
             if el.identity and el.identity == original.identity:
+                # Carry the original ref onto the live element: callers use
+                # the resolved element's ref (e.g. get_children sets it as
+                # the children's parent_ref), and a ref="" here would
+                # silently break those links.
+                el.ref = original.ref
                 return el
         raise StaleRefError(
             f"Ref {ref} ({original.role}/{original.name!r}) is stale: "
             "element no longer found in the window"
         )
 
-    def prune(self, max_age: float = 300.0) -> None:
+    def prune(self, max_age: float | None = None) -> None:
+        """Drop snapshots older than *max_age* (default: the manager's max_age).
+
+        Expiry also happens automatically in new_snapshot; this exists for
+        explicit cleanup (tests, shutdown).
+        """
+        self._expire(max_age)
+
+    def _expire(self, max_age: float | None = None) -> None:
+        limit = self._max_age if max_age is None else max_age
         now = time.time()
-        expired = [sid for sid, snap in self._snapshots.items() if now - snap.created_at > max_age]
+        expired = [sid for sid, snap in self._snapshots.items() if now - snap.created_at > limit]
         for sid in expired:
-            del self._snapshots[sid]
+            self._drop(sid)
+
+    def _evict_oldest(self) -> None:
+        while len(self._snapshots) > self._max_snapshots:
+            oldest = min(self._snapshots, key=lambda sid: self._snapshots[sid].created_at)
+            self._drop(oldest)
+
+    def _drop(self, snapshot_id: str) -> None:
+        snap = self._snapshots.pop(snapshot_id, None)
+        if snap is not None:
+            for e in snap.elements:
+                self._ref_index.pop(e.ref, None)

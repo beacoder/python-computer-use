@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import sys
 import unittest
+from unittest.mock import patch
 
 from python_computer_use.core.desktop import Desktop
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.state import StateManager
-from python_computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
+from python_computer_use.core.types import (
+    Element,
+    Point,
+    Rect,
+    Screenshot,
+    TreeCapture,
+    WindowInfo,
+)
 from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
@@ -94,6 +103,11 @@ class FakeProvider(DesktopProvider):
             ],
         }
         self.calls: list[tuple] = []
+        self.truncated = False
+        self.save_enabled = True
+        self.chk_states = None  # None -> fixture default; else used verbatim
+        self.w2_active = False
+        self.window_gone = False
 
     @property
     def platform_name(self) -> str:
@@ -109,32 +123,57 @@ class FakeProvider(DesktopProvider):
         return None
 
     def get_window_info(self, window_id):
-        return self.windows[window_id]
+        if self.window_gone and window_id == "w2":
+            raise ElementNotFoundError(f"Window {window_id} not found or hidden")
+        info = self.windows[window_id]
+        if window_id == "w2":
+            info = WindowInfo(
+                info.window_id,
+                info.title,
+                info.process_name,
+                info.rect,
+                self.w2_active,
+                info.is_visible,
+            )
+        return info
 
     def activate_window(self, window_id):
         self.calls.append(("activate", window_id))
 
     def capture_tree(self, window_id, **_kw):
         # return fresh copies so ref assignment doesn't mutate the fixture
-        return [
-            Element(
-                "",
-                e.role,
-                e.name,
-                e.automation_id,
-                e.enabled,
-                e.rect,
-                None,
-                window_id,
-                e.identity,
-                patterns=e.patterns,
-                value=e.value,
-                states=e.states,
-                help_text=e.help_text,
-                offscreen=e.offscreen,
+        copies = []
+        for e in self.tree[window_id]:
+            enabled = e.enabled
+            states = e.states
+            if e.identity == ("button", "Save", "FileSave"):
+                enabled = self.save_enabled
+            if e.identity == ("checkbox", "Gridlines", "chkGrid") and self.chk_states is not None:
+                states = self.chk_states
+            copies.append(
+                Element(
+                    "",
+                    e.role,
+                    e.name,
+                    e.automation_id,
+                    enabled,
+                    e.rect,
+                    None,
+                    window_id,
+                    e.identity,
+                    patterns=e.patterns,
+                    value=e.value,
+                    states=states,
+                    help_text=e.help_text,
+                    offscreen=e.offscreen,
+                )
             )
-            for e in self.tree[window_id]
-        ]
+        # Mirror the real provider: link children to their parent object
+        # before refs exist; StateManager resolves _parent in a second pass.
+        for c in copies:
+            if c.role != "window":
+                c._parent = next(e for e in copies if e.role == "window")
+        return TreeCapture(elements=copies, truncated=self.truncated)
 
     def click_element(self, element):
         self.calls.append(("click_element", element.identity))
@@ -183,6 +222,7 @@ class FakeProvider(DesktopProvider):
         ]
 
     def screenshot(self, region=None):
+        self.calls.append(("screenshot", region))
         r = region or Rect(0, 0, 800, 600)
         return Screenshot(b"png", r)
 
@@ -235,6 +275,40 @@ class CoreTests(unittest.TestCase):
         chk = next(e for e in result["elements"] if e["role"] == "checkbox")
         self.assertEqual(chk["patterns"], ["toggle"])
         self.assertEqual(chk["states"], ["unchecked"])
+
+    def test_observe_parent_refs_resolved(self):
+        # P0-1: parent_ref must carry the parent's REAL ref, not "".
+        excel = self.desktop.connect("Excel")
+        result = excel.observe()
+        els = result["elements"]
+        win = next(e for e in els if e["role"] == "window")
+        children = [e for e in els if e["role"] != "window"]
+        self.assertTrue(children)
+        for c in children:
+            self.assertEqual(c["parent_ref"], win["ref"])
+
+    def test_cross_window_ref_rejected(self):
+        # P0-3: a ref from window A must not resolve against window B,
+        # even when B happens to contain an element with the same identity.
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        excel = self.desktop.connect("Excel")
+        # Give Excel an element with the same identity as Notepad's edit.
+        excel._provider.tree["w2"].append(
+            Element(
+                "x",
+                "edit",
+                "",
+                "15",
+                True,
+                Rect(0, 0, 10, 10),
+                None,
+                "w2",
+                ("edit", "", "15"),
+            )
+        )
+        with self.assertRaises(StaleRefError):
+            excel._state.resolve(handle.element.ref, "w2", lambda: excel._capture())
 
     def test_find_and_click_revalidates(self):
         excel = self.desktop.connect("Excel")
@@ -386,6 +460,13 @@ class CoreTests(unittest.TestCase):
         excel = self.desktop.connect("Excel")
         shot = excel.screenshot()
         self.assertEqual(shot.png_bytes, b"png")
+        # Window screenshot must capture the window's rect, not the whole screen.
+        self.assertEqual(shot.rect, Rect(100, 100, 1000, 700))
+        self.assertIn(("screenshot", Rect(100, 100, 1000, 700)), self.desktop.provider.calls)
+
+    def test_desktop_screenshot_region(self):
+        shot = self.desktop.screenshot(Rect(-50, 10, 200, 300))
+        self.assertEqual(shot.rect, Rect(-50, 10, 200, 300))
 
     def test_wait_for_value(self):
         notepad = self.desktop.connect("Notepad")
@@ -450,7 +531,7 @@ class CoreTests(unittest.TestCase):
         notepad = self.desktop.connect("Notepad")
         results = notepad.batch([{"action": "click", "ref": "nope"}])
         self.assertFalse(results[0]["ok"])
-        self.assertIn("Unknown ref", results[0]["error"])
+        self.assertIn("unknown or its snapshot was pruned", results[0]["error"])
 
     def test_locator_filters(self):
         excel = self.desktop.connect("Excel")
@@ -510,11 +591,290 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(excel.wait_until(lambda w: True, timeout=1))
         self.assertFalse(excel.wait_until(lambda w: False, timeout=0.3, interval=0.1))
 
+    def test_wait_until_validates_args(self):
+        excel = self.desktop.connect("Excel")
+        with self.assertRaises(ValueError):
+            excel.wait_until(lambda w: True, timeout=-1)
+        with self.assertRaises(ValueError):
+            excel.wait_until(lambda w: True, interval=0)
+        with self.assertRaises(ValueError):
+            excel.wait_until(lambda w: True, interval=-0.1)
+
+    def test_wait_for_element_survives_transient_provider_error(self):
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        real_capture = provider.capture_tree
+        state = {"n": 0}
+
+        def flaky(window_id, **kw):
+            state["n"] += 1
+            if state["n"] == 1:
+                from python_computer_use.providers.base import ProviderError
+
+                raise ProviderError("transient UIA failure")
+            return real_capture(window_id, **kw)
+
+        provider.capture_tree = flaky
+        try:
+            handle = excel.wait_for_element(role="button", name="Save", timeout=2.0)
+        finally:
+            provider.capture_tree = real_capture
+        self.assertEqual(handle.element.name, "Save")
+
+    def test_wait_for_element_ambiguous_raises(self):
+        excel = self.desktop.connect("Excel")
+        with self.assertRaises(LookupError):
+            excel.wait_for_element(role="button", timeout=0.5)
+
+    def test_wait_for_hidden(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        # Still present -> times out.
+        self.assertFalse(excel.wait_for_hidden(handle, timeout=0.2, interval=0.05))
+        # Element disappears -> hidden.
+        self.desktop.provider.tree["w2"] = [
+            e for e in self.desktop.provider.tree["w2"] if e.name != "Save"
+        ]
+        self.assertTrue(excel.wait_for_hidden(handle, timeout=1.0, interval=0.05))
+
+    def test_wait_for_enabled(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        self.desktop.provider.save_enabled = False
+        self.assertFalse(excel.wait_for_enabled(handle, timeout=0.2, interval=0.05))
+        self.desktop.provider.save_enabled = True
+        self.assertTrue(excel.wait_for_enabled(handle, timeout=1.0, interval=0.05))
+
+    def test_wait_for_state_change(self):
+        import threading
+
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="checkbox", name="Gridlines")
+        # Already in target state without seeing from-state -> must not pass.
+        self.desktop.provider.chk_states = ("checked",)
+        self.assertFalse(
+            excel.wait_for_state_change(handle, "unchecked", "checked", timeout=0.2, interval=0.05)
+        )
+        # from -> to transition passes.
+        self.desktop.provider.chk_states = ("unchecked",)
+        threading.Timer(
+            0.1, lambda: setattr(self.desktop.provider, "chk_states", ("checked",))
+        ).start()
+        self.assertTrue(
+            excel.wait_for_state_change(handle, "unchecked", "checked", timeout=1.0, interval=0.05)
+        )
+
+    def test_wait_for_stable(self):
+        excel = self.desktop.connect("Excel")
+        self.assertTrue(excel.wait_for_stable(timeout=1.0, interval=0.05, settle=0.1))
+        with self.assertRaises(ValueError):
+            excel.wait_for_stable(timeout=1.0, settle=0)
+
+    def test_wait_for_active(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.w2_active = True
+        self.assertTrue(excel.wait_for_active(timeout=1.0, interval=0.05))
+        self.desktop.provider.w2_active = False
+        self.assertFalse(excel.wait_for_active(timeout=0.2, interval=0.05))
+
+    def test_wait_for_window(self):
+        from python_computer_use.providers.base import WaitTimeout
+
+        self.desktop.provider.windows["w3"] = WindowInfo(
+            "w3", "Word", "winword.exe", Rect(0, 0, 100, 100), False, True
+        )
+        w = self.desktop.wait_for_window("word", timeout=1.0, interval=0.05)
+        self.assertEqual(w.window_id, "w3")
+        with self.assertRaises(WaitTimeout):
+            self.desktop.wait_for_window("nope", timeout=0.2, interval=0.05)
+
+    def test_wait_for_window_closed(self):
+        # Window still open -> times out.
+        self.assertFalse(self.desktop.wait_for_window_closed("w2", timeout=0.2, interval=0.05))
+        # Window gone -> returns True.
+        self.desktop.provider.window_gone = True
+        self.assertTrue(self.desktop.wait_for_window_closed("w2", timeout=1.0, interval=0.05))
+
+    def test_state_bounded_history(self):
+        sm = StateManager(max_snapshots=3)
+        for i in range(10):
+            sm.new_snapshot(
+                "w1", [Element("", "button", f"b{i}", "", True, Rect(0, 0, 1, 1), None, "w1")]
+            )
+        self.assertLessEqual(len(sm._snapshots), 3)
+        # Evicted refs raise StaleRefError, not KeyError.
+        with self.assertRaises(StaleRefError):
+            sm.get_element("e1")
+
+    def test_state_auto_expiry(self):
+        sm = StateManager(max_age=300.0)
+        snap = sm.new_snapshot(
+            "w1", [Element("", "button", "b", "", True, Rect(0, 0, 1, 1), None, "w1")]
+        )
+        ref = snap.elements[0].ref
+        snap.created_at -= 1000
+        sm.new_snapshot("w1", [])  # triggers automatic expiry
+        self.assertNotIn(snap.snapshot_id, sm._snapshots)
+        with self.assertRaises(StaleRefError):
+            sm.get_element(ref)
+
+    def test_state_ref_index_o1(self):
+        sm = StateManager()
+        snap = sm.new_snapshot(
+            "w1",
+            [
+                Element("", "button", f"b{i}", "", True, Rect(0, 0, 1, 1), None, "w1")
+                for i in range(50)
+            ],
+        )
+        last = snap.elements[-1]
+        self.assertIs(sm.get_element(last.ref), last)
+        # Unknown ref -> explicit stale error.
+        with self.assertRaises(StaleRefError):
+            sm.get_element("e9999")
+
+    def test_state_manager_validates_limits(self):
+        with self.assertRaises(ValueError):
+            StateManager(max_snapshots=0)
+        with self.assertRaises(ValueError):
+            StateManager(max_age=0)
+
     def test_get_element_unknown(self):
-        with self.assertRaises(KeyError):
+        # P0 fix: a pruned/unknown ref is a stale ref, not a programming
+        # error — callers expect StaleRefError to decide on re-observe.
+        with self.assertRaises(StaleRefError):
             self.desktop.state.get_element("nope")
         with self.assertRaises(KeyError):
             self.desktop.state.get_snapshot("nope")
+
+    def test_observe_reports_truncation(self):
+        # P0 fix: a partial tree must be flagged, not presented as complete.
+        excel = self.desktop.connect("Excel")
+        result = excel.observe()
+        self.assertFalse(result["truncated"])
+        excel._provider.truncated = True
+        result = excel.observe()
+        self.assertTrue(result["truncated"])
+
+    def test_resolve_carries_original_ref(self):
+        # P0 fix: the resolved (live) element keeps the original ref so
+        # downstream links (get_children parent_ref) stay valid.
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        resolved = excel._state.resolve(
+            handle.element.ref, excel.window_id, lambda: excel._capture()
+        )
+        self.assertEqual(resolved.ref, handle.element.ref)
+        self.assertNotEqual(resolved.ref, "")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_locate_uses_runtime_id_and_fails_on_ambiguity(self):
+        # P0-2: duplicate identities must not silently resolve to the first
+        # match. RuntimeId disambiguates; without it, raise.
+        from python_computer_use.providers.base import AmbiguousElementError
+        from python_computer_use.providers.windows import WindowsProvider, _element_props
+
+        class FakeNode:
+            def __init__(self, name, aid, rid, ctype=50000):
+                self.CurrentName = name
+                self.CurrentAutomationId = aid
+                self.CurrentRuntimeId = rid
+                self.CurrentControlType = ctype
+                self.CurrentIsEnabled = True
+                self.CurrentIsOffscreen = False
+                self.CurrentBoundingRectangle = type(
+                    "R", (), {"left": 0, "top": 0, "right": 10, "bottom": 10}
+                )()
+                self.CurrentLabeledBy = None
+                self.CurrentHelpText = ""
+                self._children = []
+
+            def GetCurrentPattern(self, _pid):
+                return None
+
+        class FakeWalker:
+            def __init__(self, root):
+                self._root = root
+
+            def GetFirstChildElement(self, node):
+                return node._children[0] if node._children else None
+
+            def GetNextSiblingElement(self, node):
+                parent = node._parent
+                idx = parent._children.index(node)
+                return parent._children[idx + 1] if idx + 1 < len(parent._children) else None
+
+        def make_tree(rids):
+            root = FakeNode("Root", "", (1, 2))
+            for rid in rids:
+                child = FakeNode("OK", "", rid)
+                child._parent = root
+                root._children.append(child)
+            return root
+
+        prov = WindowsProvider()
+        mod = type("M", (), {})()
+        uia = type("U", (), {"mod": mod, "walker": None})()
+        prov._uia = uia
+
+        el = Element(
+            "e1",
+            "button",
+            "OK",
+            "",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("button", "OK", ""),
+            runtime_id=(1, 2, 7),
+        )
+
+        # 1. RuntimeId match wins over the first duplicate.
+        root = make_tree([(1, 2, 9), (1, 2, 7)])
+        uia.walker = FakeWalker(root)
+        node = prov._locate(root, el)
+        self.assertEqual(node.CurrentRuntimeId, (1, 2, 7))
+
+        # 2. No RuntimeId stored + two matches -> refuse to guess.
+        el2 = Element(
+            "e2",
+            "button",
+            "OK",
+            "",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("button", "OK", ""),
+        )
+        root = make_tree([(1, 2, 9), (1, 2, 7)])
+        uia.walker = FakeWalker(root)
+        with self.assertRaises(AmbiguousElementError):
+            prov._locate(root, el2)
+
+        # 3. Single match resolves even without RuntimeId.
+        root = make_tree([(1, 2, 9)])
+        uia.walker = FakeWalker(root)
+        node = prov._locate(root, el2)
+        self.assertEqual(node.CurrentRuntimeId, (1, 2, 9))
+
+        # 4. _element_props extracts runtime_id.
+        props = _element_props(root._children[0], mod)
+        self.assertEqual(props["runtime_id"], (1, 2, 9))
+
+        # 5. Hitting the search cap must say "may exist deeper", not
+        # "no longer in tree" — the element's absence is not proven.
+        import python_computer_use.providers.windows as winmod
+
+        root = make_tree([(1, 2, 9)])
+        uia.walker = FakeWalker(root)
+        with (
+            patch.object(winmod, "_LOCATE_MAX_ELEMENTS", 1),
+            self.assertRaises(ElementNotFoundError) as ctx,
+        ):
+            prov._locate(root, el2)
+        self.assertIn("search cap", str(ctx.exception))
 
     def test_create_provider(self):
         import platform
