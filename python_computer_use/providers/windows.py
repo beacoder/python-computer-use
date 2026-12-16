@@ -295,6 +295,50 @@ class _Uia:
     mod: Any
     auto: Any
     walker: Any
+    # IUIAutomationCacheRequest: lets UIA ship all properties/patterns for a
+    # node in the same cross-process call that fetches the node, instead of
+    # one round-trip per property.  None disables caching (fallback path).
+    cache: Any = None
+
+
+# UIA property ids fetched by the cache request (see _build_cache_request).
+_CACHED_PROPERTY_IDS = (
+    30000,  # RuntimeId
+    30001,  # BoundingRectangle
+    30003,  # ControlType
+    30005,  # Name
+    30010,  # IsEnabled
+    30011,  # AutomationId
+    30013,  # HelpText
+    30022,  # IsOffscreen
+    30045,  # Value.Value
+    30070,  # ExpandCollapse.ExpandCollapseState
+    30079,  # SelectionItem.IsSelected
+    30086,  # Toggle.ToggleState
+)
+
+# Wall-clock budgets.  Large apps (Chrome) can have tens of thousands of UIA
+# nodes; a walk that outlives the MCP tool timeout surfaces as an opaque
+# "Error executing tool".  Stopping early and reporting ``truncated`` is
+# strictly more useful.
+_TREE_TIMEOUT_S = 20.0
+_LOCATE_TIMEOUT_S = 10.0
+
+
+def _build_cache_request(auto: Any) -> Any:
+    """Cache request covering everything ``_element_props`` reads.
+
+    Returns None if the platform refuses (caller falls back to live reads).
+    """
+    try:
+        cr = auto.CreateCacheRequest()
+        for pid in _CACHED_PROPERTY_IDS:
+            cr.AddProperty(pid)
+        for pid in PATTERN_NAMES:
+            cr.AddPattern(pid)
+        return cr
+    except Exception:
+        return None
 
 
 def _get_uia() -> _Uia:
@@ -315,27 +359,80 @@ def _get_uia() -> _Uia:
     finally:
         os.chdir(cwd)
     auto = comtypes.client.CreateObject(mod.CUIAutomation, interface=mod.IUIAutomation)
-    return _Uia(mod=mod, auto=auto, walker=auto.ControlViewWalker)
+    return _Uia(
+        mod=mod,
+        auto=auto,
+        walker=auto.ControlViewWalker,
+        cache=_build_cache_request(auto),
+    )
 
 
-def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
+def _first_child(uia: _Uia, node: Any) -> Any:
+    if uia.cache is not None:
+        return uia.walker.GetFirstChildElementBuildCache(node, uia.cache)
+    return uia.walker.GetFirstChildElement(node)
+
+
+def _next_sibling(uia: _Uia, node: Any) -> Any:
+    if uia.cache is not None:
+        return uia.walker.GetNextSiblingElementBuildCache(node, uia.cache)
+    return uia.walker.GetNextSiblingElement(node)
+
+
+def _cached_root(uia: _Uia, root: Any) -> tuple[Any, bool]:
+    """Return (root, is_cached); root is upgraded to carry cached data."""
+    if uia.cache is not None:
+        try:
+            return root.BuildUpdatedCache(uia.cache), True
+        except Exception:
+            pass
+    return root, False
+
+
+_LABELED_BY_ROLES = frozenset(
+    {"edit", "combobox", "checkbox", "radiobutton", "slider", "spinner", "list", "document"}
+)
+
+
+def _pat_prop(pat: Any, name: str, cached: bool) -> Any:
+    """Read a pattern property, preferring the cache when requested.
+
+    Falls back to the live ``Current*`` accessor (and finally the bare name)
+    because a pattern's properties are only cached if the matching property
+    id was added to the request.
+    """
+    if cached:
+        with contextlib.suppress(Exception):
+            return getattr(pat, "Cached" + name)
+    try:
+        return getattr(pat, "Current" + name)
+    except AttributeError:
+        return getattr(pat, name)
+
+
+def _element_props(el: Any, mod: Any, cached: bool = False) -> dict[str, Any] | None:
+    # ``cached=True`` reads the Cached* accessors, which are served from the
+    # element's local cache (populated by a CacheRequest) with no COM
+    # round-trip to the target process.  Only valid for elements obtained
+    # via *BuildCache calls.
+    pre = "Cached" if cached else "Current"
     # UIA nodes go stale mid-walk (windows open/close, controls detach);
     # property access on a dead node raises "NULL COM pointer access".
     # Skip such nodes rather than failing the whole capture.
     try:
-        ctype = el.CurrentControlType
+        ctype = getattr(el, pre + "ControlType")
         role = UIA_CONTROL_TYPE_NAMES.get(ctype, f"control_{ctype}")
-        name = el.CurrentName or ""
-        aid = el.CurrentAutomationId or ""
-        enabled = bool(el.CurrentIsEnabled)
-        r = el.CurrentBoundingRectangle
+        name = getattr(el, pre + "Name") or ""
+        aid = getattr(el, pre + "AutomationId") or ""
+        enabled = bool(getattr(el, pre + "IsEnabled"))
+        r = getattr(el, pre + "BoundingRectangle")
     except Exception:
         return None
     rect = Rect(int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
-    offscreen = bool(el.CurrentIsOffscreen)
+    offscreen = bool(getattr(el, pre + "IsOffscreen"))
     # Empty names are common (icons, unlabeled controls); LabeledBy gives the
     # associated label text, which is what a human would read.
-    if not name:
+    if not name and (not cached or role in _LABELED_BY_ROLES):
         with contextlib.suppress(Exception):
             name = el.CurrentLabeledBy.CurrentName or ""
     patterns: list[str] = []
@@ -344,7 +441,7 @@ def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
     help_text = ""
     for pid, pname in PATTERN_NAMES.items():
         try:
-            pat = el.GetCurrentPattern(pid)
+            pat = el.GetCachedPattern(pid) if cached else el.GetCurrentPattern(pid)
         except Exception:
             continue
         if pat is None or not pat:
@@ -352,27 +449,31 @@ def _element_props(el: Any, mod: Any) -> dict[str, Any] | None:
         patterns.append(pname)
         try:
             if pname == "value":
-                value = pat.QueryInterface(mod.IUIAutomationValuePattern).CurrentValue or ""
+                p = pat.QueryInterface(mod.IUIAutomationValuePattern)
+                value = _pat_prop(p, "Value", cached) or ""
             elif pname == "toggle":
-                st = pat.QueryInterface(mod.IUIAutomationTogglePattern).ToggleState
+                p = pat.QueryInterface(mod.IUIAutomationTogglePattern)
+                st = _pat_prop(p, "ToggleState", cached)
                 states.append(
                     {0: "unchecked", 1: "checked", 2: "indeterminate"}.get(int(st), "unknown")
                 )
             elif pname == "selection_item":
-                if bool(pat.QueryInterface(mod.IUIAutomationSelectionItemPattern).IsSelected):
+                p = pat.QueryInterface(mod.IUIAutomationSelectionItemPattern)
+                if bool(_pat_prop(p, "IsSelected", cached)):
                     states.append("selected")
             elif pname == "expand_collapse":
-                st = pat.QueryInterface(mod.IUIAutomationExpandCollapsePattern).ExpandCollapseState
+                p = pat.QueryInterface(mod.IUIAutomationExpandCollapsePattern)
+                st = _pat_prop(p, "ExpandCollapseState", cached)
                 # leafnode (2) carries no actionable info; only report real states.
                 if int(st) in (0, 1):
                     states.append({0: "collapsed", 1: "expanded"}[int(st)])
         except Exception:
             pass
     with contextlib.suppress(Exception):
-        help_text = el.CurrentHelpText or ""
+        help_text = getattr(el, pre + "HelpText") or ""
     runtime_id: tuple[int, ...] = ()
     with contextlib.suppress(Exception):
-        rid = el.CurrentRuntimeId
+        rid = el.GetCachedPropertyValue(30000) if cached else el.CurrentRuntimeId
         runtime_id = tuple(int(v) for v in rid)
     return {
         "role": role,
@@ -400,25 +501,30 @@ def _walk(
     max_elements: int,
     include_offscreen: bool,
     truncated: list[bool],
+    cached: bool = False,
+    deadline: float | None = None,
 ) -> Iterator[tuple[object, object | None]]:
     """Yield (uia_element, parent_element) in control view, depth-first.
 
-    Sets ``truncated[0]`` when the walk stopped at ``max_elements`` or
-    ``max_depth`` with nodes still remaining, so the caller can report a
-    partial tree instead of presenting it as complete.
+    Sets ``truncated[0]`` when the walk stopped at ``max_elements``,
+    ``max_depth`` or the wall-clock ``deadline`` (a ``time.monotonic()``
+    value) with nodes still remaining, so the caller can report a partial
+    tree instead of presenting it as complete.  ``cached=True`` means
+    ``root`` carries a UIA cache and children are fetched with it.
     """
+    pre = "Cached" if cached else "Current"
     stack: list[tuple[Any, Any, int]] = [(root, None, 0)]
     count = 0
     while stack:
         node, parent, depth = stack.pop()
-        if count >= max_elements:
+        if count >= max_elements or (deadline is not None and time.monotonic() > deadline):
             truncated[0] = True
             return
         if not include_offscreen:
             try:
-                if bool(node.CurrentIsOffscreen):
+                if bool(getattr(node, pre + "IsOffscreen")):
                     continue
-                r = node.CurrentBoundingRectangle
+                r = getattr(node, pre + "BoundingRectangle")
                 if r.right - r.left <= 0 or r.bottom - r.top <= 0:
                     continue
             except Exception:
@@ -435,7 +541,7 @@ def _walk(
                 pass
             continue
         try:
-            child = uia.walker.GetFirstChildElement(node)
+            child = _first_child(uia, node) if cached else uia.walker.GetFirstChildElement(node)
         except Exception:
             continue
         if child is None:
@@ -444,8 +550,11 @@ def _walk(
         children = [child]
         sib = child
         while True:
+            if deadline is not None and time.monotonic() > deadline:
+                truncated[0] = True
+                break
             try:
-                sib = uia.walker.GetNextSiblingElement(sib)
+                sib = _next_sibling(uia, sib) if cached else uia.walker.GetNextSiblingElement(sib)
             except Exception:
                 break
             if sib is None:
@@ -565,12 +674,15 @@ class WindowsProvider(DesktopProvider):
         include_offscreen: bool = False,
     ) -> TreeCapture:
         uia = self._get_uia()
-        root = self._root_element(window_id)
+        root, cached = _cached_root(uia, self._root_element(window_id))
         elements: list[Element] = []
         el_by_node: dict[int, Element] = {}
         truncated: list[bool] = [False]
-        for node, parent in _walk(uia, root, max_depth, max_elements, include_offscreen, truncated):
-            props = _element_props(node, uia.mod)
+        deadline = time.monotonic() + _TREE_TIMEOUT_S
+        for node, parent in _walk(
+            uia, root, max_depth, max_elements, include_offscreen, truncated, cached, deadline
+        ):
+            props = _element_props(node, uia.mod, cached)
             if props is None:
                 continue
             el = Element(
@@ -624,23 +736,26 @@ class WindowsProvider(DesktopProvider):
         from python_computer_use.providers.base import AmbiguousElementError
 
         uia = self._get_uia()
+        root, cached = _cached_root(uia, root)
+        pre = "Cached" if cached else "Current"
         want_role, want_name, want_aid = element.identity
         want_rid = element.runtime_id
         matches: list[Any] = []
         stack: list[tuple[Any, int]] = [(root, 0)]
         visited = 0
         hit_cap = False
+        deadline = time.monotonic() + _LOCATE_TIMEOUT_S
         while stack and len(matches) < 2:
             node, depth = stack.pop()
             visited += 1
-            if visited > _LOCATE_MAX_ELEMENTS:
+            if visited > _LOCATE_MAX_ELEMENTS or time.monotonic() > deadline:
                 hit_cap = True
                 break
             try:
-                if (node.CurrentName or "") == want_name and (
-                    node.CurrentAutomationId or ""
+                if (getattr(node, pre + "Name") or "") == want_name and (
+                    getattr(node, pre + "AutomationId") or ""
                 ) == want_aid:
-                    props = _element_props(node, uia.mod)
+                    props = _element_props(node, uia.mod, cached)
                     if (
                         props is not None
                         and (
@@ -660,7 +775,7 @@ class WindowsProvider(DesktopProvider):
             if depth >= _LOCATE_MAX_DEPTH:
                 continue
             try:
-                child = uia.walker.GetFirstChildElement(node)
+                child = _first_child(uia, node) if cached else uia.walker.GetFirstChildElement(node)
             except Exception:
                 continue
             if child is not None:
@@ -668,7 +783,11 @@ class WindowsProvider(DesktopProvider):
                 sib = child
                 while True:
                     try:
-                        sib = uia.walker.GetNextSiblingElement(sib)
+                        sib = (
+                            _next_sibling(uia, sib)
+                            if cached
+                            else (uia.walker.GetNextSiblingElement(sib))
+                        )
                     except Exception:
                         break
                     if sib is None:
@@ -688,8 +807,8 @@ class WindowsProvider(DesktopProvider):
             # element may exist beyond the cap.
             raise ElementNotFoundError(
                 f"Element {element.role}/{element.name!r} not found within the "
-                f"search cap ({_LOCATE_MAX_ELEMENTS} nodes); it may exist "
-                "deeper in the tree"
+                f"search cap ({_LOCATE_MAX_ELEMENTS} nodes / {_LOCATE_TIMEOUT_S:.0f}s); "
+                "it may exist deeper in the tree"
             )
         raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
 
