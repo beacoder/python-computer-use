@@ -218,11 +218,6 @@ class McpServerTests(unittest.TestCase):
         self._call("act", action="hotkey", keys=["ctrl", "s"])
         self.assertIn(("hotkey", ("ctrl", "s")), self.desktop.provider.calls)
 
-    def test_act_paste_text(self):
-        result = self._call("act", action="paste_text", text="https://github.com/a-b/c")
-        self.assertFalse(result.is_error)
-        self.assertIn(("paste_text", "https://github.com/a-b/c"), self.desktop.provider.calls)
-
     # ── act self-verification ────────────────────────────────────────
 
     def test_activate_window_reports_verified_focus(self):

@@ -338,9 +338,6 @@ class FakeProvider(DesktopProvider):
     def press_key(self, key):
         self.calls.append(("press_key", key))
 
-    def paste_text(self, text):
-        self.calls.append(("paste_text", text))
-
     def scroll(self, x, y, *, dx=0, dy=0):
         self.calls.append(("scroll", x, y, dx, dy))
 
@@ -1248,13 +1245,6 @@ class CoreTests(unittest.TestCase):
             {"max_width": 400, "image_format": "jpeg", "quality": 60},
         )
 
-    def test_batch_paste_text(self):
-        notepad = self.desktop.connect("Notepad")
-        result = notepad.batch([{"action": "paste_text", "text": "https://a-b.example/x"}])
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w1")
-        self.assertIn(("paste_text", "https://a-b.example/x"), self.desktop.provider.calls)
-
     def test_retry(self):
         from python_computer_use.providers.base import retry
 
@@ -1316,12 +1306,6 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(shot.image_height, 100)
         self.assertEqual(shot.rect, Rect(0, 0, 400, 200))
         self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 200)
-
-    def test_paste_text_passthrough(self):
-        self.desktop.paste_text("https://github.com/a-b/c?x=1&y=2")
-        self.assertIn(
-            ("paste_text", "https://github.com/a-b/c?x=1&y=2"), self.desktop.provider.calls
-        )
 
     def test_wait_for_value(self):
         notepad = self.desktop.connect("Notepad")

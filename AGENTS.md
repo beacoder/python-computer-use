@@ -71,10 +71,6 @@ venv must exist at `./venv` or it cannot resolve imports.
   and `Screenshot.rect` stays in virtual-desktop space. The MCP `observe`
   tool caps full-desktop/window captures at 1600px wide by default and
   leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
-- **IME-safe text input**: `paste_text()` puts the string on the clipboard
-  (saving/restoring the previous text) and sends Ctrl+V; `type_text()` uses
-  per-character `KEYEVENTF_UNICODE` events which an active CJK IME can drop
-  or rewrite (e.g. `-` vanishing from a URL).
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
   against a fresh tree and raises `StaleRefError` if gone. Batched elements

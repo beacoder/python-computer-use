@@ -48,16 +48,14 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
   where you need to verify each step. Actions:
   - Element: `click_element`, `set_value`, `get_value`, `toggle`,
     `select`, `expand`, `collapse` (require `window_id` + `ref`).
-  - Input: `type_text`, `paste_text`, `keypress`, `hotkey`, `click`,
-    `double_click`, `right_click`, `scroll`, `drag` (operate on focused
-    window). Use `paste_text` for URLs/paths/punctuation: `type_text` sends
-    per-character key events that an active CJK IME can drop or rewrite.
+  - Input: `type_text`, `keypress`, `hotkey`, `click`, `double_click`,
+    `right_click`, `scroll`, `drag` (operate on focused window).
 - `batch`: Execute a sequence of known UI actions in one call. Use when
   the target elements and action sequence are already understood. Do not
   use it to explore an unfamiliar UI. Features:
   - Actions: element (`click_element`, `set_value`, `get_value`, `toggle`,
     `select`, `expand`, `collapse` — require `ref` or `locator`), input
-    (`type_text`, `paste_text`, `keypress`, `hotkey`, `click`, `double_click`,
+    (`type_text`, `keypress`, `hotkey`, `click`, `double_click`,
     `right_click`, `scroll`, `drag`), inline `wait_for_*` steps
     (self-verifying: on timeout the step is marked `failed`), plus
     `screenshot`, `observe`, and `verify_value`/`verify_state`/
@@ -218,9 +216,7 @@ DOM changes stale refs fast. Prefer the keyboard path:
 
 ```markdown
 1. `act` action='hotkey' (ctrl+t / ctrl+l) to reach the address bar.
-2. `act` action='paste_text' the URL, then action='keypress' enter.
-   (paste_text, not type_text — an active IME swallows characters like `-`
-   and silently corrupts URLs.)
+2. `act` action='type_text' the URL, then action='keypress' enter.
 3. `wait` condition='stable', then use screenshots for visual state.
 ```
 
@@ -248,6 +244,3 @@ possible.
 - **Respect the user's desktop**: this drives the REAL machine. Never close
   apps, discard documents, or click destructive buttons without the user's
   explicit instruction.
-- **Text with punctuation → `paste_text`**: URLs, file paths, code snippets
-  and anything containing `-`, `_`, `?`, `&` should be pasted, not typed by
-  key events, when a CJK IME may be active.

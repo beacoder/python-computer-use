@@ -332,11 +332,6 @@ def build_server() -> MCPServer:
             "Input actions (operate on focused window; optional window_id "
             "verifies the target):\n"
             "- action='type_text': Type text into focused control (param: text)\n"
-            "- action='paste_text': Paste text via the clipboard (param: text). "
-            "Use this instead of type_text for URLs, paths, or any string "
-            "with punctuation when an IME may be active — type_text injects "
-            "per-character key events that CJK IMEs can drop or rewrite, "
-            "while paste_text delivers the exact string.\n"
             "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
             "(param: key)\n"
             "- action='hotkey': Press keys together (param: keys list, e.g. "
@@ -386,7 +381,6 @@ def build_server() -> MCPServer:
             return _text({"ok": True, "ref": ref, "value": val})
         elif action in (
             "type_text",
-            "paste_text",
             "keypress",
             "hotkey",
             "click",
@@ -419,9 +413,6 @@ def build_server() -> MCPServer:
             if action == "type_text":
                 assert text is not None
                 d.type_text(text)
-            elif action == "paste_text":
-                assert text is not None
-                d.paste_text(text)
             elif action == "keypress":
                 assert key is not None
                 d.press_key(key)
@@ -464,7 +455,7 @@ def build_server() -> MCPServer:
             "first, then batch only when you know the full sequence.\n\n"
             "Each step is a JSON object with 'action' and action-specific "
             "params. Supported actions: click_element, set_value, get_value, "
-            "toggle, select, expand, collapse, type_text, paste_text, keypress, hotkey, "
+            "toggle, select, expand, collapse, type_text, keypress, hotkey, "
             "click, double_click, right_click, scroll, drag, wait_for_element, "
             "wait_for_hidden, wait_for_enabled, wait_for_state, "
             "wait_for_state_change, wait_for_value, wait_for_stable, "

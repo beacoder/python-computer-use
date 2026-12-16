@@ -268,22 +268,6 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             self.desktop.screenshot(max_width=-1)
 
-    def test_paste_text(self):
-        try:
-            editor = self._run_with_timeout(
-                lambda: self.window.find(role="thumb", name="Text editor"), label="find"
-            )
-        except Exception as exc:
-            self.skipTest(f"Notepad text editor control not found: {exc}")
-        try:
-            self._run_with_timeout(lambda: editor.click(), label="click")
-            self._run_with_timeout(lambda: self.desktop.paste_text("paste-a-b"), label="paste_text")
-            self._run_with_timeout(lambda: self.desktop.press_key("ctrl+a"), label="press_key")
-            self._run_with_timeout(lambda: self.desktop.press_key("delete"), label="press_key")
-        except ProviderError as exc:
-            if "error 5" not in str(exc):
-                raise
-
     def test_activate_window(self):
         # GetForegroundWindow returns 0 when no interactive session owns the
         # foreground (locked screen, headless/remote shells), so only assert

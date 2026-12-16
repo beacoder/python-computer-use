@@ -108,11 +108,11 @@ def _ensure_dpi_awareness() -> None:
 _ensure_dpi_awareness()
 _verify_dpi_awareness()
 
-# --- Window focus / clipboard APIs -------------------------------------------
+# --- Window focus APIs -------------------------------------------------------
 
 # Explicit prototypes: without a restype, ctypes defaults to c_int and
-# truncates 64-bit HWND/HANDLE values (silently breaking focus and clipboard
-# comparisons on 64-bit Windows).
+# truncates 64-bit HWND values (silently breaking focus comparisons on
+# 64-bit Windows).
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
@@ -128,23 +128,6 @@ user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wt.BOOL
 kernel32.GetCurrentThreadId.restype = wt.DWORD
 
-user32.OpenClipboard.argtypes = [wt.HWND]
-user32.OpenClipboard.restype = wt.BOOL
-user32.CloseClipboard.restype = wt.BOOL
-user32.EmptyClipboard.restype = wt.BOOL
-user32.GetClipboardData.argtypes = [wt.UINT]
-user32.GetClipboardData.restype = wt.HANDLE
-user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
-user32.SetClipboardData.restype = wt.HANDLE
-kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
-kernel32.GlobalAlloc.restype = wt.HGLOBAL
-kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
-kernel32.GlobalLock.restype = ctypes.c_void_p
-kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
-kernel32.GlobalUnlock.restype = wt.BOOL
-
-CF_UNICODETEXT = 13
-GMEM_MOVEABLE = 0x0002
 ASFW_ANY = 0xFFFFFFFF
 
 # --- SendInput structures ----------------------------------------------------
@@ -672,57 +655,6 @@ def _walk(
             children.append(sib)
         for c in reversed(children):
             stack.append((c, node, depth + 1))
-
-
-def _open_clipboard(attempts: int = 5, delay: float = 0.05) -> bool:
-    """Open the clipboard, retrying briefly — other apps hold it transiently."""
-    for _ in range(attempts):
-        if user32.OpenClipboard(None):
-            return True
-        time.sleep(delay)
-    return False
-
-
-def _read_clipboard_text() -> str | None:
-    """Current clipboard text (CF_UNICODETEXT), or None if unreadable/not text."""
-    if not _open_clipboard():
-        return None
-    try:
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        if not handle:
-            return None
-        ptr = kernel32.GlobalLock(handle)
-        if not ptr:
-            return None
-        try:
-            return ctypes.wstring_at(ptr)
-        finally:
-            kernel32.GlobalUnlock(handle)
-    finally:
-        user32.CloseClipboard()
-
-
-def _write_clipboard_text(text: str) -> bool:
-    """Replace the clipboard with *text*. Returns False on failure."""
-    if not _open_clipboard():
-        return False
-    try:
-        user32.EmptyClipboard()
-        data = text.encode("utf-16-le") + b"\x00\x00"
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-        if not handle:
-            return False
-        ptr = kernel32.GlobalLock(handle)
-        if not ptr:
-            return False
-        try:
-            ctypes.memmove(ptr, data, len(data))
-        finally:
-            kernel32.GlobalUnlock(handle)
-        # On success the clipboard owns the handle; do not free it.
-        return bool(user32.SetClipboardData(CF_UNICODETEXT, handle))
-    finally:
-        user32.CloseClipboard()
 
 
 # --- Provider ------------------------------------------------------------------
@@ -1322,26 +1254,6 @@ class WindowsProvider(DesktopProvider):
             inputs.append(_unicode_input(ch, up=True))
         for i in range(0, len(inputs), 50):
             _send(inputs[i : i + 50])
-
-    def paste_text(self, text: str) -> None:
-        """Paste *text* via the clipboard, bypassing any active IME.
-
-        The previous clipboard text is restored afterwards (when the
-        clipboard did not hold text, the pasted text stays).
-        """
-        if not text:
-            return
-        previous = _read_clipboard_text()
-        if not _write_clipboard_text(text):
-            raise ProviderError("could not write the clipboard to paste text")
-        try:
-            self.press_key("ctrl+v")
-            # Let the target consume the clipboard before restoring it;
-            # scale the delay with the payload so large pastes are not cut off.
-            time.sleep(min(0.3, 0.05 + len(text) * 0.0005))
-        finally:
-            if previous is not None:
-                _write_clipboard_text(previous)
 
     def press_key(self, key: str) -> None:
         parts = key.lower().split("+")

@@ -206,17 +206,6 @@ class DesktopProvider(abc.ABC):
     def type_text(self, text: str) -> None: ...
 
     @abc.abstractmethod
-    def paste_text(self, text: str) -> None:
-        """Type *text* by putting it on the clipboard and sending Ctrl+V.
-
-        ``type_text`` injects per-character Unicode key events, which an
-        active input method can intercept and rewrite (a CJK IME dropping
-        ``-`` or turning punctuation into full-width glyphs is the classic
-        failure). The clipboard route delivers the exact string. Providers
-        must restore the previous clipboard text when it was text.
-        """
-
-    @abc.abstractmethod
     def press_key(self, key: str) -> None: ...
 
     @abc.abstractmethod

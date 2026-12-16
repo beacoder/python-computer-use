@@ -79,11 +79,6 @@ def cmd_type(args) -> int:
     return 0
 
 
-def cmd_paste(args) -> int:
-    _desktop().paste_text(args.text)
-    return 0
-
-
 def cmd_key(args) -> int:
     _desktop().press_key(args.key)
     return 0
@@ -249,10 +244,6 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("type")
     sp.add_argument("text")
     sp.set_defaults(fn=cmd_type)
-
-    sp = sub.add_parser("paste", help="paste text via the clipboard (IME-safe)")
-    sp.add_argument("text")
-    sp.set_defaults(fn=cmd_paste)
 
     sp = sub.add_parser("key")
     sp.add_argument("key", help="e.g. enter, ctrl+s")

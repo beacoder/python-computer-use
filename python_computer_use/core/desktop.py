@@ -37,7 +37,6 @@ _BATCH_ELEMENT_ACTIONS = frozenset(
 _BATCH_INPUT_ACTIONS = frozenset(
     {
         "type_text",
-        "paste_text",
         "keypress",
         "hotkey",
         "click",
@@ -71,7 +70,6 @@ _BATCH_ALL_ACTIONS = (
 _BATCH_REQUIRED: dict[str, frozenset[str]] = {
     "set_value": frozenset({"value"}),
     "type_text": frozenset({"text"}),
-    "paste_text": frozenset({"text"}),
     "keypress": frozenset({"key"}),
     "hotkey": frozenset({"keys"}),
     "click": frozenset({"x", "y"}),
@@ -834,8 +832,7 @@ class Window:
         expand, collapse
 
         **Input actions** (desktop-level, no ref):
-        type_text (``text``), paste_text (``text`` — clipboard paste, IME
-        safe), keypress (``key``), hotkey (``keys`` list),
+        type_text (``text``), keypress (``key``), hotkey (``keys`` list),
         click (``x``, ``y``), double_click (``x``, ``y``),
         right_click (``x``, ``y``), scroll (``x``, ``y``, ``dx``, ``dy``),
         drag (``start_x``, ``start_y``, ``end_x``, ``end_y``)
@@ -1224,8 +1221,6 @@ class Window:
                 result["delivered_to"] = {"window_id": active.window_id, "title": active.title}
             if action == "type_text":
                 desktop.type_text(step["text"])
-            elif action == "paste_text":
-                desktop.paste_text(step["text"])
             elif action == "keypress":
                 desktop.press_key(step["key"])
             elif action == "hotkey":
@@ -1449,9 +1444,6 @@ class Desktop:
 
     def type_text(self, text: str) -> None:
         self._provider.type_text(text)
-
-    def paste_text(self, text: str) -> None:
-        self._provider.paste_text(text)
 
     def press_key(self, key: str) -> None:
         self._provider.press_key(key)

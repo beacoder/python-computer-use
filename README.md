@@ -107,7 +107,6 @@ Tool groups: **windows** (`list_windows`, `get_active_window`, `activate_window`
 - **Verify, don't assume**: `verify_value` / `verify_state` / `verify_visible` confirm your action landed.
 - **Provider-independent core**: `Desktop`/`Window`/`ElementHandle` never touch OS APIs; new platforms implement `DesktopProvider`.
 - **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native).
-- **IME-safe paste**: `paste_text()` puts the text on the clipboard (restoring the previous contents) and sends Ctrl+V, so URLs and punctuation survive an active input method that `type_text()` key events would go through.
 
 ## Roadmap
 
