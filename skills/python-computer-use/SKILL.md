@@ -1,6 +1,6 @@
 ---
 name: python-computer-use
-description: 'Expert-level Windows desktop automation using the python-computer-use MCP server. Use for driving native apps and desktop UIs: listing and focusing windows, reading accessibility trees, locating and acting on UI elements, typing and hotkeys, taking screenshots, and verifying UI state.'
+description: 'Expert-level Windows desktop automation using the python-computer-use MCP server. Use for driving native apps and desktop UIs: inspecting accessibility trees, acting on UI elements, executing multi-step action sequences, waiting for UI conditions, and verifying results.'
 license: MIT
 ---
 
@@ -12,72 +12,89 @@ A specialized skill for controlling a live Windows desktop through the
 `python-computer-use` MCP server. It can discover apps, read their UI
 accessibility (UIA) trees, locate controls, act on them, and verify the
 result — a "Playwright for Desktop" workflow. Prefer element-based tools
-(refs from `observe`/`find_elements`) over raw coordinate input whenever
-possible.
+(refs from `observe`) over raw coordinate input whenever possible.
 
-## When to Use
+## Tool Surface (8 tools)
 
-Use this skill when:
-
-- **App Discovery**: Listing visible windows, finding the foreground app,
-  focusing a window by id.
-- **UI Inspection**: Dumping an app's accessibility tree or locating
-  controls by role/name/automation_id.
-- **UI Interaction**: Clicking buttons, filling text fields, toggling
-  checkboxes, selecting list items, expanding menus — by element ref.
-- **Raw Input**: Clicking at coordinates, typing text, pressing keys or
-  chords, scrolling, dragging (for self-drawn UIs with no useful tree).
-- **Verification**: Checking an element's value, state, or visibility after
-  acting on it.
-
-## Tool Categories
-
-### 1. Window Management
+### Window Management (3 tools)
 
 - `list_windows`: See every visible top-level window (ids, titles, process).
 - `get_active_window`: The current foreground window.
 - `activate_window`: Focus a window by `window_id` — do this before
   element work so the app can settle.
-- `get_window_info`: Rect/title/process details for one window.
 
-### 2. Discovery & Inspection (refs come from here)
+### Agent-Facing Tools (5 tools)
 
-- `observe`: Pruned accessibility tree of a window. Returns a
-  `snapshot_id` and elements, each with a **ref** used by action tools.
-- `find_elements`: Locate elements by `role` / `name` /
-  `automation_id` without dumping the whole tree.
-- `get_children`: One level of an element's children — cheaper than a full
-  `observe` for menus and list views.
-- `get_element_info`: Details for a single ref.
+- `observe`: Inspect the current UI. The primary observation tool.
+  Modes:
+  - `mode='tree'` (default): Pruned accessibility tree. Returns
+    `snapshot_id` and elements with **refs**.
+  - `mode='find'`: Find elements by `role`/`name`/`automation_id`.
+  - `mode='children'`: Direct children of an element by ref.
+  - `mode='info'`: Details for a single ref.
+  - `mode='screenshot'`: Full virtual desktop (all monitors).
+  - `mode='screenshot_window'`: A specific window's on-screen rect.
+  - `mode='screenshot_region'`: Arbitrary screen region.
+- `act`: Perform a single atomic action. Use for uncertain interactions
+  where you need to verify each step. Actions:
+  - Element: `click_element`, `set_value`, `get_value`, `toggle`,
+    `select`, `expand`, `collapse` (require `window_id` + `ref`).
+  - Input: `type_text`, `keypress`, `hotkey`, `click`, `double_click`,
+    `right_click`, `scroll`, `drag` (operate on focused window).
+- `batch`: Execute a sequence of known UI actions in one call. Use when
+  the target elements and action sequence are already understood. Do not
+  use it to explore an unfamiliar UI. Supports `on_error` strategy
+  (stop/continue/abort) and per-step `verify`.
+- `wait`: Wait for a UI condition. Conditions: `element`, `hidden`,
+  `enabled`, `state`, `state_change`, `value`, `stable`, `active`,
+  `window`, `window_closed`. All accept `timeout` and `interval`.
+- `verify`: Check expected UI state. Checks: `value`, `state`, `visible`.
+  Returns `{verified: bool}`.
 
-### 3. Element Actions (all take a `ref`)
+## Operating Protocol
 
-- `click_element`: Click a located element.
-- `set_value`: Set an editable element's value.
-- `get_value`: Read an editable element's current value.
-- `toggle_element`: Flip a checkbox/radio.
-- `select_element`: Pick a list/tree item.
-- `expand_element` / `collapse_element`: Menus, tree nodes, combos.
-- `batch`: Several element steps in one call, with optional per-step
-  verify. Step failures don't abort the batch.
+Follow this loop for every task:
 
-### 4. Wait & Verify
+### 1. Observe
 
-- `wait_for_element`: Block until a locator appears (menus, dialogs,
-  slow-loading apps). Always prefer this to fixed sleeps.
-- `verify_value` / `verify_state` / `verify_visible`: Assert the result of
-  your action instead of assuming it worked.
+Use `observe` to inspect the current window, controls, and their state.
+Use `observe` with `mode='screenshot'` when you need to see visual layout
+that the accessibility tree doesn't capture.
 
-### 5. Raw Input & Vision (fallbacks, not defaults)
+### 2. Plan
 
-- `screenshot`: Full screen or region, returned as an image. Use it to see
-  what the user sees; use `observe` for logic.
-- `click` / `right_click` / `double_click`: Absolute screen coordinates.
-- `type_text`: Type into the focused control.
-- `keypress`: One key or chord, e.g. `"ctrl+s"`, `"alt+f4"`.
-- `hotkey`: Several keys together, e.g. `["ctrl", "shift", "s"]`.
-- `scroll`: Wheel at a position (`dy>0` scrolls up).
-- `drag`: Drag from one point to another.
+Decide which elements to interact with and what success looks like.
+Identify element refs from the observation.
+
+### 3. Act
+
+Use `act` for single atomic actions when the UI is uncertain or you need
+to verify each step. Use `batch` for predictable multi-step sequences
+where the target elements and action order are already known. Do not put
+speculative actions into a batch.
+
+### 4. Verify
+
+Use `verify` to check the actual UI state after an action, not just
+whether the tool returned successfully. For example, after clicking Save,
+verify the document title changed or a success indicator appeared.
+
+### 5. Recover
+
+If verification fails or the UI is unexpected, observe again and revise
+your plan. Do not blindly repeat failed actions.
+
+## When to Use Atomic vs Batch
+
+| Situation | Preferred approach |
+|---|---|
+| Exploring an unfamiliar application | `observe`, then `act` (one step at a time) |
+| Clicking an uncertain control | `act` (single action, then `verify`) |
+| Typing into a known focused field | `batch` (`type_text` + `keypress`) |
+| Repeating predictable operations | `batch` |
+| Waiting for a dynamic dialog | `wait` |
+| Checking whether an operation succeeded | `verify` |
+| Unexpected UI state | `observe` again |
 
 ## Workflow Patterns
 
@@ -87,9 +104,9 @@ Refs are the unit of interaction — always obtain them before acting.
 
 ```markdown
 1. `list_windows` to find the app; `activate_window` to focus it.
-2. `observe` (or `find_elements` when you know the locator) to get refs.
-3. Act with `click_element` / `set_value` / `toggle_element` / ... .
-4. `verify_value` / `verify_state` / `verify_visible` to confirm.
+2. `observe` (mode='tree' or mode='find') to get refs.
+3. `act` with click_element / set_value / toggle / ... .
+4. `verify` to confirm the result.
 ```
 
 ### Pattern B: App Changed Under You (stale refs)
@@ -99,7 +116,7 @@ re-rendered, they go stale (`StaleRefError`).
 
 ```markdown
 1. On a stale-ref error, do NOT retry the old ref.
-2. Re-run `observe` (or `find_elements`) to get fresh refs.
+2. Re-run `observe` to get fresh refs.
 3. Retry the action with the new ref.
 ```
 
@@ -108,8 +125,8 @@ re-rendered, they go stale (`StaleRefError`).
 Dialogs, file pickers, and loading screens appear after an action.
 
 ```markdown
-1. Trigger the action (e.g. `click_element` on "File > Open").
-2. `wait_for_element` for the expected dialog/control (with timeout).
+1. Trigger the action (e.g. `act` action='click_element' on "File > Open").
+2. `wait` condition='element' for the expected dialog (with timeout).
 3. Continue acting on the returned element's ref.
 ```
 
@@ -118,20 +135,31 @@ Dialogs, file pickers, and loading screens appear after an action.
 Owner-drawn controls may expose nothing useful in the tree.
 
 ```markdown
-1. `screenshot` to see the actual pixels.
+1. `observe` mode='screenshot' to see the actual pixels.
 2. Estimate coordinates from the window rect and screenshot.
-3. `click` / `type_text` / `keypress` at coordinates, then `screenshot`
-   again to verify the effect.
+3. `act` action='click' / 'type_text' / 'keypress' at coordinates.
+4. `observe` mode='screenshot' again to verify the effect.
+```
+
+### Pattern E: Multi-Step Sequence (batch)
+
+When the full sequence is known:
+
+```markdown
+1. `observe` to get refs for all target elements.
+2. `batch` with steps: set_value, keypress, click_element, etc.
+3. Check per-step `status` and `verification` in the result.
+4. If any step failed, `observe` and recover.
 ```
 
 ## Best Practices
 
 - **Window before element**: `activate_window` first; some apps only build
   their accessibility tree when focused.
-- **Observe > screenshot**: use `observe`/`find_elements` for logic;
-  `screenshot` for visual confirmation and coordinate work.
-- **Verify every write**: after `set_value`/`toggle_element`, confirm with
-  `verify_value`/`verify_state` rather than trusting `{"ok": true}`.
+- **Observe > screenshot**: use `observe` mode='tree' for logic;
+  `observe` mode='screenshot' for visual confirmation and coordinate work.
+- **Verify every write**: after `set_value`/`toggle`, confirm with
+  `verify` rather than trusting `{"ok": true}`.
 - **Batch related steps**: use `batch` for multi-step form filling — one
   round trip, per-step results.
 - **Fresh refs after navigation**: any UI transition can invalidate refs;

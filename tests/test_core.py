@@ -391,33 +391,324 @@ class CoreTests(unittest.TestCase):
         notepad = self.desktop.connect("Notepad")
         handle = notepad.find(role="edit", automation_id="15")
         ref = handle.element.ref
-        results = notepad.batch(
+        result = notepad.batch(
             [
                 {"action": "set_value", "ref": ref, "value": "batch1"},
                 {"action": "get_value", "ref": ref},
-                {"action": "click", "ref": ref},
+                {"action": "click_element", "ref": ref},
             ]
         )
-        self.assertTrue(results[0]["ok"])
-        self.assertTrue(results[1]["ok"])
-        self.assertEqual(results[1]["value"], "fake-value")
-        self.assertTrue(results[2]["ok"])
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["total_steps"], 3)
+        self.assertTrue(result["results"][0]["action_ok"])
+        self.assertTrue(result["results"][1]["action_ok"])
+        self.assertEqual(result["results"][1]["value"], "fake-value")
+        self.assertTrue(result["results"][2]["action_ok"])
 
     def test_batch_error_continues(self):
         notepad = self.desktop.connect("Notepad")
         handle = notepad.find(role="edit", automation_id="15")
         ref = handle.element.ref
-        results = notepad.batch(
+        result = notepad.batch(
             [
                 {"action": "set_value", "ref": ref, "value": "ok"},
-                {"action": "bogus", "ref": ref},
+                {"action": "click_element", "ref": "bad_ref"},
                 {"action": "get_value", "ref": ref},
+            ],
+            on_error="continue",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["results"][0]["action_ok"])
+        self.assertFalse(result["results"][1]["action_ok"])
+        self.assertTrue(result["results"][2]["action_ok"])
+
+    def test_batch_stop_on_error(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "set_value", "ref": ref, "value": "ok"},
+                {"action": "click_element", "ref": "bad_ref"},
+                {"action": "get_value", "ref": ref},
+            ],
+            on_error="stop",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["completed_steps"], 2)
+        self.assertEqual(len(result["results"]), 2)
+
+    def test_batch_abort_on_error(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "set_value", "ref": ref, "value": "ok"},
+                {"action": "click_element", "ref": "bad_ref"},
+                {"action": "get_value", "ref": ref},
+            ],
+            on_error="abort",
+        )
+        self.assertEqual(result["status"], "aborted")
+        self.assertEqual(result["results"][2]["status"], "skipped")
+
+    def test_batch_pre_validation(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(
+            [
+                {"action": "set_value", "ref": "e1"},
+                {"action": "unknown_action"},
+                {"action": "click_element"},
             ]
         )
-        self.assertTrue(results[0]["ok"])
-        self.assertFalse(results[1]["ok"])
-        self.assertIn("Unknown batch action", results[1]["error"])
-        self.assertTrue(results[2]["ok"])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["validation_errors"])
+        self.assertEqual(result["completed_steps"], 0)
+
+    def test_batch_non_dict_step_safe(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(["not a dict", {"action": "click_element", "ref": "e1"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["validation_errors"])
+
+    def test_batch_verify(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {
+                    "action": "set_value",
+                    "ref": ref,
+                    "value": "x",
+                    "verify": "value",
+                    "expected": "fake-value",
+                },
+                {"action": "click_element", "ref": ref, "verify": "visible"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["action_ok"])
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+        self.assertTrue(result["results"][1]["verification"]["passed"])
+
+    def test_batch_verify_failed(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {
+                    "action": "set_value",
+                    "ref": ref,
+                    "value": "x",
+                    "verify": "value",
+                    "expected": "wrong",
+                },
+            ]
+        )
+        self.assertEqual(result["results"][0]["status"], "verification_failed")
+        self.assertTrue(result["results"][0]["action_ok"])
+        self.assertFalse(result["results"][0]["verification"]["passed"])
+
+    def test_batch_verify_state(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        result = excel.batch(
+            [
+                {
+                    "action": "toggle",
+                    "ref": chk.element.ref,
+                    "verify": "state",
+                    "expected": "unchecked",
+                },
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+
+    def test_batch_unknown_verify_rejected(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch([{"action": "click_element", "ref": ref, "verify": "bogus"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["validation_errors"])
+
+    def test_batch_verify_missing_expected_rejected(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch([{"action": "click_element", "ref": ref, "verify": "value"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["validation_errors"])
+
+    def test_batch_unknown_ref(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "click_element", "ref": "nope"}])
+        self.assertFalse(result["results"][0]["action_ok"])
+        self.assertIn("unknown or its snapshot was pruned", result["results"][0]["error"])
+
+    def test_batch_input_actions(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(
+            [
+                {"action": "type_text", "text": "hello"},
+                {"action": "keypress", "key": "enter"},
+                {"action": "hotkey", "keys": ["ctrl", "s"]},
+                {"action": "click", "x": 10, "y": 20},
+                {"action": "double_click", "x": 10, "y": 20},
+                {"action": "right_click", "x": 10, "y": 20},
+                {"action": "scroll", "x": 0, "y": 0, "dy": -3},
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 9, "end_y": 9},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        calls = self.desktop.provider.calls
+        self.assertIn(("type_text", "hello"), calls)
+        self.assertIn(("press_key", "enter"), calls)
+        self.assertIn(("hotkey", ("ctrl", "s")), calls)
+        self.assertIn(("click", 10, 20, "left"), calls)
+        self.assertIn(("double_click", 10, 20), calls)
+        self.assertIn(("right_click", 10, 20), calls)
+        self.assertIn(("scroll", 0, 0, 0, -3), calls)
+
+    def test_batch_screenshot(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "screenshot"}])
+        self.assertEqual(result["status"], "success")
+        self.assertIn("image", result["results"][0])
+        self.assertEqual(result["results"][0]["image"], "cG5n")
+
+    def test_batch_observe(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "observe"}])
+        self.assertEqual(result["status"], "success")
+        self.assertIn("elements", result["results"][0])
+        self.assertIn("snapshot_id", result["results"][0])
+
+    def test_batch_wait_for_element(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [{"action": "wait_for_element", "role": "button", "name": "Save", "timeout": 2.0}]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertIn("element", result["results"][0])
+
+    def test_batch_wait_for_stable(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "wait_for_stable", "timeout": 1.0, "settle": 0.1}])
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["stable"])
+
+    def test_batch_verify_actions(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "verify_value", "ref": ref, "expected": "fake-value"},
+                {"action": "verify_value", "ref": ref, "expected": "wrong"},
+            ]
+        )
+        self.assertTrue(result["results"][0]["verified"])
+        self.assertFalse(result["results"][1]["verified"])
+
+    def test_batch_locator(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(
+            [
+                {
+                    "action": "click_element",
+                    "locator": {"role": "edit", "automation_id": "15"},
+                }
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertIn(("click_element", ("edit", "", "15")), self.desktop.provider.calls)
+
+    def test_batch_step_ids(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"id": "step1", "action": "set_value", "ref": ref, "value": "x"},
+                {"id": "step2", "action": "get_value", "ref": ref},
+            ]
+        )
+        self.assertEqual(result["results"][0]["id"], "step1")
+        self.assertEqual(result["results"][1]["id"], "step2")
+
+    def test_batch_wait_actions(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        ref = chk.element.ref
+        result = excel.batch(
+            [
+                {"action": "wait_for_hidden", "ref": ref, "timeout": 0.2},
+                {"action": "wait_for_enabled", "ref": ref, "timeout": 0.5},
+                {"action": "wait_for_state", "ref": ref, "state": "unchecked", "timeout": 0.5},
+                {"action": "wait_for_value", "ref": ref, "expected": "x", "timeout": 0.2},
+                {"action": "wait_for_active", "timeout": 0.2},
+            ],
+            on_error="continue",
+        )
+        self.assertFalse(result["results"][0]["hidden"])
+        self.assertTrue(result["results"][1]["enabled"])
+        self.assertTrue(result["results"][2]["has_state"])
+        self.assertFalse(result["results"][3]["value_matches"])
+        self.assertFalse(result["results"][4]["active"])
+
+    def test_batch_wait_for_state_change(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        result = excel.batch(
+            [
+                {
+                    "action": "wait_for_state_change",
+                    "ref": chk.element.ref,
+                    "from_state": "unchecked",
+                    "to_state": "checked",
+                    "timeout": 0.2,
+                }
+            ]
+        )
+        self.assertFalse(result["results"][0]["transitioned"])
+
+    def test_batch_verify_state_and_visible(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        save = excel.find(role="button", name="Save")
+        result = excel.batch(
+            [
+                {"action": "verify_state", "ref": chk.element.ref, "state": "unchecked"},
+                {"action": "verify_visible", "ref": save.element.ref},
+            ]
+        )
+        self.assertTrue(result["results"][0]["verified"])
+        self.assertTrue(result["results"][1]["verified"])
+
+    def test_batch_invalid_on_error(self):
+        notepad = self.desktop.connect("Notepad")
+        with self.assertRaises(ValueError):
+            notepad.batch([], on_error="bogus")
+
+    def test_batch_verify_with_no_handle(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [{"action": "get_value", "ref": ref, "verify": "value", "expected": "fake-value"}]
+        )
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+
+    def test_batch_screenshot_rect(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "screenshot"}])
+        self.assertIn("rect", result["results"][0])
+        self.assertEqual(result["results"][0]["rect"]["width"], 800)
 
     def test_retry(self):
         from python_computer_use.providers.base import retry
@@ -489,49 +780,6 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(excel.verify_value(handle, "anything"))
         self.assertFalse(excel.verify_state(handle, "selected"))
         self.assertFalse(excel.verify_visible(handle))
-
-    def test_batch_verify(self):
-        notepad = self.desktop.connect("Notepad")
-        handle = notepad.find(role="edit", automation_id="15")
-        ref = handle.element.ref
-        results = notepad.batch(
-            [
-                {
-                    "action": "set_value",
-                    "ref": ref,
-                    "value": "x",
-                    "verify": "value",
-                    "expected": "fake-value",
-                },
-                {"action": "click", "ref": ref, "verify": "visible"},
-            ]
-        )
-        self.assertTrue(results[0]["ok"])
-        self.assertTrue(results[0]["verified"])
-        self.assertTrue(results[1]["ok"])
-        self.assertTrue(results[1]["verified"])
-
-    def test_batch_verify_state(self):
-        excel = self.desktop.connect("Excel")
-        chk = excel.find(role="checkbox", name="Gridlines")
-        results = excel.batch(
-            [
-                {
-                    "action": "toggle",
-                    "ref": chk.element.ref,
-                    "verify": "state",
-                    "expected": "unchecked",
-                },
-            ]
-        )
-        self.assertTrue(results[0]["ok"])
-        self.assertTrue(results[0]["verified"])
-
-    def test_batch_unknown_ref(self):
-        notepad = self.desktop.connect("Notepad")
-        results = notepad.batch([{"action": "click", "ref": "nope"}])
-        self.assertFalse(results[0]["ok"])
-        self.assertIn("unknown or its snapshot was pruned", results[0]["error"])
 
     def test_locator_filters(self):
         excel = self.desktop.connect("Excel")

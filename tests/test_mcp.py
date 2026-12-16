@@ -28,14 +28,35 @@ class McpServerTests(unittest.TestCase):
         try:
             return asyncio.run(srv.call_tool(tool_name, args))
         except UnexpectedToolError as exc:
-            # SDK surfaces tool crashes as UnexpectedToolError; the wire
-            # result would be is_error=True with this message.
             return SimpleNamespace(is_error=True, content=[SimpleNamespace(text=str(exc))])
+
+    @property
+    def desktop(self):
+        return mcp_server._desktop
+
+    # ── Tool surface ─────────────────────────────────────────────────
 
     def test_tool_count(self):
         srv = mcp_server.build_server()
         tools = asyncio.run(srv.list_tools())
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(tools), 8)
+
+    def test_tool_names(self):
+        srv = mcp_server.build_server()
+        tools = {t.name for t in asyncio.run(srv.list_tools())}
+        expected = {
+            "list_windows",
+            "get_active_window",
+            "activate_window",
+            "observe",
+            "act",
+            "batch",
+            "wait",
+            "verify",
+        }
+        self.assertEqual(tools, expected)
+
+    # ── Window management ────────────────────────────────────────────
 
     def test_list_windows(self):
         result = self._call("list_windows")
@@ -54,100 +75,96 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertIn(("activate", "w2"), self.desktop.provider.calls)
 
-    @property
-    def desktop(self):
-        return mcp_server._desktop
+    def test_unknown_window_errors(self):
+        result = self._call("observe", window_id="nope", mode="tree")
+        self.assertTrue(result.is_error)
 
-    def test_observe(self):
+    # ── observe ──────────────────────────────────────────────────────
+
+    def test_observe_tree(self):
         result = self._call("observe", window_id="w2")
         self.assertFalse(result.is_error)
         self.assertIn("snapshot_id", result.content[0].text)
         self.assertIn("Save", result.content[0].text)
 
-    def test_find_elements(self):
-        result = self._call("find_elements", window_id="w2", role="button", name="Save")
+    def test_observe_find(self):
+        result = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
         self.assertFalse(result.is_error)
         self.assertIn("FileSave", result.content[0].text)
 
-    def test_click_element(self):
-        find = self._call("find_elements", window_id="w2", role="button", name="Save")
-        import json
-
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("click_element", window_id="w2", ref=el["ref"])
+    def test_observe_children(self):
+        found = self._call("observe", window_id="w2", mode="find", role="window")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("observe", window_id="w2", mode="children", ref=ref)
         self.assertFalse(result.is_error)
-        self.assertIn(
-            ("click_element", ("button", "Save", "FileSave")), self.desktop.provider.calls
-        )
+        kids = json.loads(result.content[0].text)
+        self.assertTrue(any(k["name"] == "Save" for k in kids))
+        self.assertTrue(all(k["ref"] for k in kids))
 
-    def test_set_value_and_element_info(self):
-        import json
-
-        find = self._call("find_elements", window_id="w1", role="edit")
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("set_value", window_id="w1", ref=el["ref"], value="hi")
+    def test_observe_info(self):
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("observe", mode="info", ref=ref)
         self.assertFalse(result.is_error)
-        self.assertIn(("set_value", ("edit", "", "15"), "hi"), self.desktop.provider.calls)
-        info = self._call("get_element_info", ref=el["ref"])
-        self.assertFalse(info.is_error)
-        self.assertIn("edit", info.content[0].text)
+        self.assertIn("edit", result.content[0].text)
 
-    def test_screenshot_returns_image(self):
-        result = self._call("screenshot")
+    def test_observe_screenshot(self):
+        result = self._call("observe", mode="screenshot")
         self.assertFalse(result.is_error)
         block = result.content[0]
         self.assertEqual(block.type, "image")
         self.assertEqual(block.mime_type, "image/png")
 
-    def test_screenshot_region(self):
-        result = self._call("screenshot_region", left=10, top=20, width=100, height=50)
-        self.assertFalse(result.is_error)
-        self.assertEqual(result.content[0].type, "image")
-
-    def test_screenshot_window(self):
-        result = self._call("screenshot_window", window_id="w2")
+    def test_observe_screenshot_window(self):
+        result = self._call("observe", window_id="w2", mode="screenshot_window")
         self.assertFalse(result.is_error)
         self.assertEqual(result.content[0].type, "image")
         self.assertIn(("screenshot", Rect(100, 100, 1000, 700)), self.desktop.provider.calls)
 
-    def test_wait_tools(self):
-        import json
-
-        find = self._call("find_elements", window_id="w2", role="checkbox")
-        ref = json.loads(find.content[0].text)[0]["ref"]
-        result = self._call("wait_for_hidden", window_id="w2", ref=ref, timeout=0.2)
-        self.assertFalse(result.is_error)
-        self.assertIn('"hidden": false', result.content[0].text)
-        result = self._call("wait_for_enabled", window_id="w2", ref=ref, timeout=0.2)
-        self.assertFalse(result.is_error)
-        self.assertIn('"enabled": true', result.content[0].text)
+    def test_observe_screenshot_region(self):
         result = self._call(
-            "wait_for_state_change",
-            window_id="w2",
-            ref=ref,
-            from_state="unchecked",
-            to_state="checked",
-            timeout=0.2,
+            "observe", mode="screenshot_region", left=10, top=20, width=100, height=50
         )
         self.assertFalse(result.is_error)
-        result = self._call("wait_for_stable", window_id="w2", timeout=0.5, settle=0.1)
-        self.assertFalse(result.is_error)
-        self.assertIn('"stable": true', result.content[0].text)
-        result = self._call("wait_for_active", window_id="w2", timeout=0.2)
-        self.assertFalse(result.is_error)
-        self.assertIn('"active": false', result.content[0].text)
-        result = self._call("wait_for_window", title="excel", timeout=0.5)
-        self.assertFalse(result.is_error)
-        self.assertIn("Excel", result.content[0].text)
-        result = self._call("wait_for_window", title="nope", timeout=0.2)
-        self.assertFalse(result.is_error)
-        self.assertIn("error", result.content[0].text)
-        result = self._call("wait_for_window_closed", window_id="w2", timeout=0.2)
-        self.assertFalse(result.is_error)
-        self.assertIn('"closed": false', result.content[0].text)
+        self.assertEqual(result.content[0].type, "image")
 
-    def test_input_tools(self):
-        for name, args in [
+    # ── act ──────────────────────────────────────────────────────────
+
+    def test_act_click_element(self):
+        found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("act", action="click_element", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+        self.assertIn(
+            ("click_element", ("button", "Save", "FileSave")), self.desktop.provider.calls
+        )
+
+    def test_act_set_value(self):
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("act", action="set_value", window_id="w1", ref=ref, value="hi")
+        self.assertFalse(result.is_error)
+        self.assertIn(("set_value", ("edit", "", "15"), "hi"), self.desktop.provider.calls)
+
+    def test_act_get_value(self):
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("act", action="get_value", window_id="w1", ref=ref)
+        self.assertFalse(result.is_error)
+        self.assertIn("fake-value", result.content[0].text)
+
+    def test_act_toggle_select_expand_collapse(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        for action in ("toggle", "select", "expand", "collapse"):
+            result = self._call("act", action=action, window_id="w2", ref=ref)
+            self.assertFalse(result.is_error, f"{action} failed")
+        calls = self.desktop.provider.calls
+        for action in ("toggle", "select", "expand", "collapse"):
+            self.assertIn((action, ("checkbox", "Gridlines", "chkGrid")), calls)
+
+    def test_act_input_actions(self):
+        for action, args in [
             ("click", {"x": 1, "y": 2}),
             ("right_click", {"x": 1, "y": 2}),
             ("double_click", {"x": 1, "y": 2}),
@@ -157,97 +174,127 @@ class McpServerTests(unittest.TestCase):
             ("scroll", {"x": 0, "y": 0, "dy": -3}),
             ("drag", {"start_x": 0, "start_y": 0, "end_x": 9, "end_y": 9}),
         ]:
-            result = self._call(name, **args)
-            self.assertFalse(result.is_error, f"{name} failed")
+            result = self._call("act", action=action, **args)
+            self.assertFalse(result.is_error, f"{action} failed")
 
-    def test_right_click_and_hotkey_forward_args(self):
-        self._call("right_click", x=5, y=6)
+    def test_act_right_click_and_hotkey_forward_args(self):
+        self._call("act", action="right_click", x=5, y=6)
         self.assertIn(("right_click", 5, 6), self.desktop.provider.calls)
-        self._call("hotkey", keys=["ctrl", "s"])
+        self._call("act", action="hotkey", keys=["ctrl", "s"])
         self.assertIn(("hotkey", ("ctrl", "s")), self.desktop.provider.calls)
 
-    def test_get_children(self):
-        found = self._call("find_elements", window_id="w2", role="window")
-        ref = json.loads(found.content[0].text)[0]["ref"]
-        result = self._call("get_children", window_id="w2", ref=ref)
-        self.assertFalse(result.is_error)
-        kids = json.loads(result.content[0].text)
-        self.assertTrue(any(k["name"] == "Save" for k in kids))
-        self.assertTrue(all(k["ref"] for k in kids))
-
-    def test_unknown_window_errors(self):
-        result = self._call("get_window_info", window_id="nope")
+    def test_act_unknown_action_errors(self):
+        result = self._call("act", action="bogus")
         self.assertTrue(result.is_error)
 
-    def test_get_value(self):
-        import json
-
-        find = self._call("find_elements", window_id="w1", role="edit")
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("get_value", window_id="w1", ref=el["ref"])
-        self.assertFalse(result.is_error)
-        self.assertIn("fake-value", result.content[0].text)
-
-    def test_toggle_select_expand_collapse(self):
-        import json
-
-        find = self._call("find_elements", window_id="w2", role="checkbox")
-        el = json.loads(find.content[0].text)[0]
-        for tool in ("toggle_element", "select_element", "expand_element", "collapse_element"):
-            result = self._call(tool, window_id="w2", ref=el["ref"])
-            self.assertFalse(result.is_error, f"{tool} failed")
-        calls = self.desktop.provider.calls
-        for action in ("toggle", "select", "expand", "collapse"):
-            self.assertIn((action, ("checkbox", "Gridlines", "chkGrid")), calls)
-
-    def test_wait_for_element(self):
-        result = self._call("wait_for_element", window_id="w2", role="button", name="Save")
-        self.assertFalse(result.is_error)
-        self.assertIn("Save", result.content[0].text)
-
-    def test_verify_value(self):
-        import json
-
-        find = self._call("find_elements", window_id="w1", role="edit")
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("verify_value", window_id="w1", ref=el["ref"], expected="fake-value")
-        self.assertFalse(result.is_error)
-        self.assertIn("true", result.content[0].text)
-
-    def test_verify_state(self):
-        import json
-
-        find = self._call("find_elements", window_id="w2", role="checkbox")
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("verify_state", window_id="w2", ref=el["ref"], state="unchecked")
-        self.assertFalse(result.is_error)
-        self.assertIn("true", result.content[0].text)
-
-    def test_verify_visible(self):
-        import json
-
-        find = self._call("find_elements", window_id="w2", role="button", name="Save")
-        el = json.loads(find.content[0].text)[0]
-        result = self._call("verify_visible", window_id="w2", ref=el["ref"])
-        self.assertFalse(result.is_error)
+    # ── batch ────────────────────────────────────────────────────────
 
     def test_batch(self):
-        import json
-
-        find = self._call("find_elements", window_id="w1", role="edit")
-        el = json.loads(find.content[0].text)[0]
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
         steps = json.dumps(
             [
-                {"action": "set_value", "ref": el["ref"], "value": "batch test"},
-                {"action": "get_value", "ref": el["ref"]},
+                {"action": "set_value", "ref": ref, "value": "batch test"},
+                {"action": "get_value", "ref": ref},
             ]
         )
         result = self._call("batch", window_id="w1", steps=steps)
         self.assertFalse(result.is_error)
         parsed = json.loads(result.content[0].text)
-        self.assertTrue(parsed[0]["ok"])
-        self.assertTrue(parsed[1]["ok"])
-        self.assertEqual(parsed[1]["value"], "fake-value")
+        self.assertEqual(parsed["status"], "success")
+        self.assertTrue(parsed["results"][0]["action_ok"])
+        self.assertTrue(parsed["results"][1]["action_ok"])
+        self.assertEqual(parsed["results"][1]["value"], "fake-value")
+
+    # ── wait ─────────────────────────────────────────────────────────
+
+    def test_wait_element(self):
+        result = self._call("wait", condition="element", window_id="w2", role="button", name="Save")
+        self.assertFalse(result.is_error)
+        self.assertIn("Save", result.content[0].text)
+
+    def test_wait_hidden(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("wait", condition="hidden", window_id="w2", ref=ref, timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"hidden": false', result.content[0].text)
+
+    def test_wait_enabled(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("wait", condition="enabled", window_id="w2", ref=ref, timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"enabled": true', result.content[0].text)
+
+    def test_wait_state_change(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call(
+            "wait",
+            condition="state_change",
+            window_id="w2",
+            ref=ref,
+            from_state="unchecked",
+            to_state="checked",
+            timeout=0.2,
+        )
+        self.assertFalse(result.is_error)
+
+    def test_wait_stable(self):
+        result = self._call("wait", condition="stable", window_id="w2", timeout=0.5, settle=0.1)
+        self.assertFalse(result.is_error)
+        self.assertIn('"stable": true', result.content[0].text)
+
+    def test_wait_active(self):
+        result = self._call("wait", condition="active", window_id="w2", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"active": false', result.content[0].text)
+
+    def test_wait_window(self):
+        result = self._call("wait", condition="window", title="excel", timeout=0.5)
+        self.assertFalse(result.is_error)
+        self.assertIn("Excel", result.content[0].text)
+
+    def test_wait_window_timeout(self):
+        result = self._call("wait", condition="window", title="nope", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn("error", result.content[0].text)
+
+    def test_wait_window_closed(self):
+        result = self._call("wait", condition="window_closed", window_id="w2", timeout=0.2)
+        self.assertFalse(result.is_error)
+        self.assertIn('"closed": false', result.content[0].text)
+
+    def test_wait_unknown_condition_errors(self):
+        result = self._call("wait", condition="bogus")
+        self.assertTrue(result.is_error)
+
+    # ── verify ───────────────────────────────────────────────────────
+
+    def test_verify_value(self):
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("verify", check="value", window_id="w1", ref=ref, expected="fake-value")
+        self.assertFalse(result.is_error)
+        self.assertIn("true", result.content[0].text)
+
+    def test_verify_state(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("verify", check="state", window_id="w2", ref=ref, state="unchecked")
+        self.assertFalse(result.is_error)
+        self.assertIn("true", result.content[0].text)
+
+    def test_verify_visible(self):
+        found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("verify", check="visible", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+
+    def test_verify_unknown_check_errors(self):
+        result = self._call("verify", check="bogus", window_id="w2", ref="x")
+        self.assertTrue(result.is_error)
 
 
 if __name__ == "__main__":

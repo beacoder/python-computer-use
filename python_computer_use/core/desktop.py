@@ -21,6 +21,79 @@ def _validate_wait_args(timeout: float, interval: float) -> None:
         raise ValueError(f"interval must be > 0, got {interval}")
 
 
+_BATCH_ELEMENT_ACTIONS = frozenset(
+    {
+        "click_element",
+        "set_value",
+        "get_value",
+        "toggle",
+        "select",
+        "expand",
+        "collapse",
+    }
+)
+_BATCH_INPUT_ACTIONS = frozenset(
+    {
+        "type_text",
+        "keypress",
+        "hotkey",
+        "click",
+        "double_click",
+        "right_click",
+        "scroll",
+        "drag",
+    }
+)
+_BATCH_WAIT_ACTIONS = frozenset(
+    {
+        "wait_for_element",
+        "wait_for_hidden",
+        "wait_for_enabled",
+        "wait_for_state",
+        "wait_for_state_change",
+        "wait_for_value",
+        "wait_for_stable",
+        "wait_for_active",
+    }
+)
+_BATCH_OBSERVE_ACTIONS = frozenset({"screenshot", "observe"})
+_BATCH_VERIFY_ACTIONS = frozenset({"verify_value", "verify_state", "verify_visible"})
+_BATCH_ALL_ACTIONS = (
+    _BATCH_ELEMENT_ACTIONS
+    | _BATCH_INPUT_ACTIONS
+    | _BATCH_WAIT_ACTIONS
+    | _BATCH_OBSERVE_ACTIONS
+    | _BATCH_VERIFY_ACTIONS
+)
+_BATCH_REQUIRED: dict[str, frozenset[str]] = {
+    "set_value": frozenset({"value"}),
+    "type_text": frozenset({"text"}),
+    "keypress": frozenset({"key"}),
+    "hotkey": frozenset({"keys"}),
+    "click": frozenset({"x", "y"}),
+    "double_click": frozenset({"x", "y"}),
+    "right_click": frozenset({"x", "y"}),
+    "scroll": frozenset({"x", "y"}),
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y"}),
+    "wait_for_state": frozenset({"state"}),
+    "wait_for_state_change": frozenset({"from_state", "to_state"}),
+    "wait_for_value": frozenset({"expected"}),
+    "verify_value": frozenset({"expected"}),
+    "verify_state": frozenset({"state"}),
+}
+_BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
+    {
+        "wait_for_hidden",
+        "wait_for_enabled",
+        "wait_for_state",
+        "wait_for_state_change",
+        "wait_for_value",
+    }
+)
+_VALID_VERIFY_TYPES = frozenset({"value", "state", "visible"})
+_VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
+
+
 class ElementHandle:
     """A located element bound to a window. Actions re-resolve before acting."""
 
@@ -458,57 +531,344 @@ class Window:
         except (ProviderError, StaleRefError):
             return False
 
-    def batch(self, steps: list[dict]) -> list[dict]:
-        """Execute multiple element actions in one call.
+    def batch(self, steps: list[dict], *, on_error: str = "stop") -> dict:
+        """Execute multiple actions in one call.
 
         Each step is a dict with keys:
-          - ``action``: one of click, set_value, toggle, select, expand, collapse, get_value
-          - ``ref``: element ref (from a prior observe/find)
-          - ``value``: required for set_value
-          - ``verify``: optional — if set, verify_value/verify_state/verify_visible
+          - ``action``: one of the supported batch actions (see below)
+          - ``ref``: element ref (for element actions/waits/verifies)
+          - ``locator``: optional dict with role/name/automation_id to
+            resolve an element at execution time instead of using a ref
+          - ``id``: optional step identifier echoed in results
+          - ``verify``: optional — verify_value/verify_state/verify_visible
             after the action and include the result in the output
 
-        Returns a list of per-step result dicts.  A step failure does not
-        abort the batch; the error is captured in the result.
+        Supported action categories:
+
+        **Element actions** (require ``ref`` or ``locator``):
+        click_element, set_value (``value``), get_value, toggle, select,
+        expand, collapse
+
+        **Input actions** (desktop-level, no ref):
+        type_text (``text``), keypress (``key``), hotkey (``keys`` list),
+        click (``x``, ``y``), double_click (``x``, ``y``),
+        right_click (``x``, ``y``), scroll (``x``, ``y``, ``dx``, ``dy``),
+        drag (``start_x``, ``start_y``, ``end_x``, ``end_y``)
+
+        **Wait actions**:
+        wait_for_element (``locator`` or role/name/automation_id, ``timeout``),
+        wait_for_hidden (``ref``, ``timeout``),
+        wait_for_enabled (``ref``, ``timeout``),
+        wait_for_state (``ref``, ``state``, ``timeout``),
+        wait_for_state_change (``ref``, ``from_state``, ``to_state``, ``timeout``),
+        wait_for_value (``ref``, ``expected``, ``timeout``),
+        wait_for_stable (``timeout``, ``settle``),
+        wait_for_active (``timeout``)
+
+        **Observe actions**:
+        screenshot (returns image data in the result),
+        observe (returns elements)
+
+        **Verify actions**:
+        verify_value (``ref``, ``expected``),
+        verify_state (``ref``, ``state``),
+        verify_visible (``ref``)
+
+        ``on_error`` controls what happens when a step fails:
+        - ``stop`` (default): stop executing, remaining steps are not run
+        - ``continue``: continue executing remaining steps
+        - ``abort``: stop and mark remaining steps as ``skipped``
+
+        Returns a dict with:
+        - ``status``: overall status (success, failed, aborted)
+        - ``total_steps``: number of steps in the input
+        - ``completed_steps``: steps that were executed (including failures)
+        - ``failed_steps``: count of failed steps
+        - ``results``: per-step result dicts
+
+        Each result dict has:
+        - ``step``: index, ``id``: step id if provided, ``action``: action name
+        - ``status``: success, failed, verification_failed, skipped
+        - ``action_ok``: whether the action itself succeeded
+        - ``verification``: ``{"performed": bool, "passed": bool}`` if verify was requested
+        - ``error``: error message if failed
+        - ``value``: for get_value
+        - ``image``: base64 PNG for screenshot
+        - ``elements``: for observe
         """
+        if on_error not in _VALID_ON_ERROR:
+            raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
+        errors = self._validate_batch_steps(steps)
+        if errors:
+            return {
+                "status": "failed",
+                "total_steps": len(steps),
+                "completed_steps": 0,
+                "failed_steps": 0,
+                "results": [],
+                "validation_errors": errors,
+            }
+
         results: list[dict] = []
+        failed = 0
+        aborted = False
         for i, step in enumerate(steps):
-            action = step.get("action", "")
-            ref = step.get("ref", "")
-            result: dict = {"step": i, "action": action, "ref": ref}
-            try:
-                el = self._state.get_element(ref)
-                handle = ElementHandle(self, el)
-                if action == "click":
-                    handle.click()
-                elif action == "set_value":
-                    handle.set_value(step["value"])
-                elif action == "toggle":
-                    handle.toggle()
-                elif action == "select":
-                    handle.select()
-                elif action == "expand":
-                    handle.expand()
-                elif action == "collapse":
-                    handle.collapse()
-                elif action == "get_value":
-                    result["value"] = handle.get_value()
-                else:
-                    raise ProviderError(f"Unknown batch action: {action!r}")
-                result["ok"] = True
-                verify = step.get("verify")
-                if verify:
-                    if verify == "value":
-                        result["verified"] = self.verify_value(handle, step["expected"])
-                    elif verify == "state":
-                        result["verified"] = self.verify_state(handle, step["expected"])
-                    elif verify == "visible":
-                        result["verified"] = self.verify_visible(handle)
-            except Exception as exc:
-                result["ok"] = False
-                result["error"] = str(exc)
+            if aborted:
+                results.append(
+                    {
+                        "step": i,
+                        "id": step.get("id"),
+                        "action": step.get("action", ""),
+                        "status": "skipped",
+                    }
+                )
+                continue
+
+            result = self._execute_batch_step(i, step)
             results.append(result)
-        return results
+            if result["status"] != "success":
+                failed += 1
+                if on_error == "stop":
+                    break
+                elif on_error == "abort":
+                    aborted = True
+
+        completed = len(results)
+        skipped = sum(1 for r in results if r["status"] == "skipped")
+        if aborted:
+            status = "aborted"
+        elif failed > 0:
+            status = "failed"
+        else:
+            status = "success"
+        return {
+            "status": status,
+            "total_steps": len(steps),
+            "completed_steps": completed - skipped,
+            "failed_steps": failed,
+            "results": results,
+        }
+
+    def _validate_batch_steps(self, steps: list[dict]) -> list[str]:
+        """Pre-validate all steps before executing any. Returns list of error strings."""
+        errors: list[str] = []
+        if not isinstance(steps, list):
+            return ["steps must be a list"]
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                errors.append(f"step {i}: must be a dict, got {type(step).__name__}")
+                continue
+            action = step.get("action", "")
+            if not action:
+                errors.append(f"step {i}: missing 'action'")
+                continue
+            if action not in _BATCH_ALL_ACTIONS:
+                errors.append(
+                    f"step {i}: unknown action {action!r}. Supported: {sorted(_BATCH_ALL_ACTIONS)}"
+                )
+                continue
+            required = _BATCH_REQUIRED.get(action, frozenset())
+            for key in required:
+                if key not in step:
+                    errors.append(f"step {i}: action {action!r} requires {key!r}")
+            needs_ref = (
+                action in _BATCH_ELEMENT_ACTIONS
+                or action in _BATCH_ELEMENT_WAIT_ACTIONS
+                or action in _BATCH_VERIFY_ACTIONS
+            )
+            if needs_ref and "ref" not in step and "locator" not in step:
+                if action == "wait_for_element":
+                    if not any(k in step for k in ("role", "name", "automation_id")):
+                        errors.append(
+                            f"step {i}: action {action!r} requires 'ref', 'locator', "
+                            "or role/name/automation_id"
+                        )
+                else:
+                    errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+            verify = step.get("verify")
+            if verify is not None and verify not in _VALID_VERIFY_TYPES:
+                errors.append(
+                    f"step {i}: verify must be one of {sorted(_VALID_VERIFY_TYPES)}, got {verify!r}"
+                )
+            if verify is not None and verify in ("value", "state") and "expected" not in step:
+                errors.append(f"step {i}: verify={verify!r} requires 'expected'")
+        return errors
+
+    def _resolve_batch_ref(self, step: dict, action: str) -> ElementHandle:
+        """Resolve a ref or locator to an ElementHandle for batch steps."""
+        ref = step.get("ref")
+        if ref:
+            el = self._state.get_element(ref)
+            return ElementHandle(self, el)
+        locator = step.get("locator")
+        if locator:
+            return self.find(
+                role=locator.get("role"),
+                name=locator.get("name"),
+                automation_id=locator.get("automation_id"),
+            )
+        if action == "wait_for_element":
+            return self.find(
+                role=step.get("role"),
+                name=step.get("name"),
+                automation_id=step.get("automation_id"),
+            )
+        raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
+
+    def _execute_batch_step(self, i: int, step: dict) -> dict:
+        """Execute a single batch step and return its result dict."""
+        action = step.get("action", "")
+        step_id = step.get("id")
+        result: dict = {
+            "step": i,
+            "id": step_id,
+            "action": action,
+            "status": "failed",
+            "action_ok": False,
+        }
+        try:
+            self._run_batch_action(action, step, result)
+            result["action_ok"] = True
+            result["status"] = "success"
+            verify = step.get("verify")
+            if verify:
+                handle = result.pop("_handle", None)
+                if handle is None and action in _BATCH_ELEMENT_ACTIONS:
+                    ref = step.get("ref")
+                    if ref:
+                        el = self._state.get_element(ref)
+                        handle = ElementHandle(self, el)
+                if handle is not None:
+                    if verify == "value":
+                        passed = self.verify_value(handle, step["expected"])
+                    elif verify == "state":
+                        passed = self.verify_state(handle, step["expected"])
+                    elif verify == "visible":
+                        passed = self.verify_visible(handle)
+                    else:
+                        passed = False
+                    result["verification"] = {"performed": True, "passed": passed}
+                    if not passed:
+                        result["status"] = "verification_failed"
+                else:
+                    result["verification"] = {"performed": False, "passed": False}
+                    result["verification_error"] = "no element handle available for verify"
+        except Exception as exc:
+            result["error"] = str(exc)
+        result.pop("_handle", None)
+        return result
+
+    def _run_batch_action(self, action: str, step: dict, result: dict) -> None:
+        """Dispatch a single batch action. May set keys on result."""
+        if action in _BATCH_ELEMENT_ACTIONS:
+            handle = self._resolve_batch_ref(step, action)
+            result["_handle"] = handle
+            if action == "click_element":
+                handle.click()
+            elif action == "set_value":
+                handle.set_value(step["value"])
+            elif action == "get_value":
+                result["value"] = handle.get_value()
+            elif action == "toggle":
+                handle.toggle()
+            elif action == "select":
+                handle.select()
+            elif action == "expand":
+                handle.expand()
+            elif action == "collapse":
+                handle.collapse()
+        elif action in _BATCH_INPUT_ACTIONS:
+            desktop = self._desktop
+            if action == "type_text":
+                desktop.type_text(step["text"])
+            elif action == "keypress":
+                desktop.press_key(step["key"])
+            elif action == "hotkey":
+                desktop.hotkey(*step["keys"])
+            elif action == "click":
+                desktop.click(step["x"], step["y"], button=step.get("button", "left"))
+            elif action == "double_click":
+                desktop.double_click(step["x"], step["y"])
+            elif action == "right_click":
+                desktop.right_click(step["x"], step["y"])
+            elif action == "scroll":
+                desktop.scroll(step["x"], step["y"], dx=step.get("dx", 0), dy=step.get("dy", 0))
+            elif action == "drag":
+                desktop.drag(
+                    Point(step["start_x"], step["start_y"]),
+                    Point(step["end_x"], step["end_y"]),
+                    button=step.get("button", "left"),
+                )
+        elif action in _BATCH_WAIT_ACTIONS:
+            timeout = step.get("timeout", 10.0)
+            interval = step.get("interval", 0.25)
+            if action == "wait_for_element":
+                handle = self.wait_for_element(
+                    role=step.get("role") or step.get("locator", {}).get("role"),
+                    name=step.get("name") or step.get("locator", {}).get("name"),
+                    automation_id=step.get("automation_id")
+                    or step.get("locator", {}).get("automation_id"),
+                    timeout=timeout,
+                    interval=interval,
+                )
+                result["_handle"] = handle
+                result["element"] = handle.element.to_dict()
+            elif action == "wait_for_hidden":
+                handle = self._resolve_batch_ref(step, action)
+                result["hidden"] = self.wait_for_hidden(handle, timeout=timeout, interval=interval)
+            elif action == "wait_for_enabled":
+                handle = self._resolve_batch_ref(step, action)
+                result["enabled"] = self.wait_for_enabled(
+                    handle, timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_state":
+                handle = self._resolve_batch_ref(step, action)
+                result["has_state"] = self.wait_for_state(
+                    handle, step["state"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_state_change":
+                handle = self._resolve_batch_ref(step, action)
+                result["transitioned"] = self.wait_for_state_change(
+                    handle, step["from_state"], step["to_state"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_value":
+                handle = self._resolve_batch_ref(step, action)
+                result["value_matches"] = self.wait_for_value(
+                    handle, step["expected"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_stable":
+                settle = step.get("settle", 0.5)
+                result["stable"] = self.wait_for_stable(
+                    timeout=timeout, interval=interval, settle=settle
+                )
+            elif action == "wait_for_active":
+                result["active"] = self.wait_for_active(timeout=timeout, interval=interval)
+        elif action in _BATCH_OBSERVE_ACTIONS:
+            if action == "screenshot":
+                import base64
+
+                shot = self.screenshot()
+                result["image"] = base64.b64encode(shot.png_bytes).decode("ascii")
+                result["rect"] = {
+                    "left": shot.rect.left,
+                    "top": shot.rect.top,
+                    "width": shot.rect.width,
+                    "height": shot.rect.height,
+                }
+            elif action == "observe":
+                obs = self.observe()
+                result["elements"] = obs["elements"]
+                result["snapshot_id"] = obs["snapshot_id"]
+                result["truncated"] = obs["truncated"]
+        elif action in _BATCH_VERIFY_ACTIONS:
+            handle = self._resolve_batch_ref(step, action)
+            result["_handle"] = handle
+            if action == "verify_value":
+                result["verified"] = self.verify_value(handle, step["expected"])
+            elif action == "verify_state":
+                result["verified"] = self.verify_state(handle, step["state"])
+            elif action == "verify_visible":
+                result["verified"] = self.verify_visible(handle)
 
 
 class Desktop:

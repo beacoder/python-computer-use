@@ -11,8 +11,6 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from python_computer_use.core.desktop import Desktop
 from python_computer_use.core.types import Point, Rect
 
-# Annotation groups: raw input can hit any focused app, so state-changing
-# tools are marked destructive.
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 _WR = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 _FOCUS = ToolAnnotations(read_only_hint=False, destructive_hint=False)
@@ -25,9 +23,8 @@ sensitive or personal data, and including destructive actions (deleting \
 files, sending messages, closing windows).
 
 Avoid connecting this server to clients you do not trust, and review \
-each tool call before allowing it: `keypress`/`type_text` can reach \
-whatever window currently has focus."""
-
+each tool call before allowing it: `act`/`batch` can reach whatever \
+window currently has focus."""
 
 _desktop: Desktop | None = None
 
@@ -39,13 +36,13 @@ def _d() -> Desktop:
     return _desktop
 
 
-def _text(payload: Any) -> list[TextContent]:
+def _text(payload: Any) -> list[TextContent | ImageContent]:
     if isinstance(payload, str):
         return [TextContent(type="text", text=payload)]
     return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 
 
-def _image(shot) -> list[ImageContent]:
+def _image(shot) -> list[TextContent | ImageContent]:
     return [
         ImageContent(
             type="image",
@@ -62,454 +59,6 @@ def _window(window_id: str):
     raise LookupError(f"Unknown window_id: {window_id}")
 
 
-def build_server() -> MCPServer:
-    from python_computer_use import __version__
-
-    server = MCPServer(
-        name="python-computer-use",
-        version=__version__,
-        description="Desktop automation: windows, accessibility, vision, input.",
-        instructions=INSTRUCTIONS,
-    )
-
-    @server.tool(
-        description="List visible top-level windows.",
-        annotations=_RO,
-    )
-    def list_windows() -> list[TextContent]:
-        return _text([_win_dict(w) for w in _d().list_windows()])
-
-    @server.tool(
-        description="Get the currently active (foreground) window.",
-        annotations=_RO,
-    )
-    def get_active_window() -> list[TextContent]:
-        w = _d().get_active_window()
-        return _text(_win_dict(w) if w else None)
-
-    @server.tool(
-        description="Activate (focus) a window by window_id.",
-        annotations=_FOCUS,
-    )
-    def activate_window(window_id: str) -> list[TextContent]:
-        _window(window_id).activate()
-        return _text({"ok": True, "window_id": window_id})
-
-    @server.tool(
-        description="Get info for one window.",
-        annotations=_RO,
-    )
-    def get_window_info(window_id: str) -> list[TextContent]:
-        return _text(_win_dict(_window(window_id)))
-
-    @server.tool(
-        description=(
-            "Capture a pruned accessibility tree of a window. Returns a "
-            "snapshot_id and elements with refs. Refs are only valid for "
-            "actions taken shortly after; the engine re-validates them."
-        ),
-        annotations=_RO,
-    )
-    def observe(
-        window_id: str,
-        max_depth: int = 8,
-        max_elements: int = 500,
-        include_offscreen: bool = False,
-    ) -> list[TextContent]:
-        return _text(
-            _window(window_id).observe(
-                max_depth=max_depth,
-                max_elements=max_elements,
-                include_offscreen=include_offscreen,
-            )
-        )
-
-    @server.tool(
-        description=(
-            "Find an element in a window by role/name/automation_id. "
-            "Returns the element with a ref usable by click_element/set_value."
-        ),
-        annotations=_RO,
-    )
-    def find_elements(
-        window_id: str,
-        role: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        limit: int = 20,
-    ) -> list[TextContent]:
-        w = _window(window_id)
-        els = w.find_all(role=role, name=name, automation_id=automation_id)
-        return _text([e.element.to_dict() for e in els[:limit]])
-
-    @server.tool(
-        description="Click a previously located element by ref.",
-        annotations=_WR,
-    )
-    def click_element(window_id: str, ref: str) -> list[TextContent]:
-        _window(window_id).click_ref(ref)
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description="Set the value of an editable element by ref.",
-        annotations=_WR,
-    )
-    def set_value(window_id: str, ref: str, value: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ElementHandle(_window(window_id), el).set_value(value)
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description="Get details for an element by ref.",
-        annotations=_RO,
-    )
-    def get_element_info(ref: str) -> list[TextContent]:
-        return _text(_d().state.get_element(ref).to_dict())
-
-    @server.tool(
-        description="Read the current value of an editable element by ref.",
-        annotations=_RO,
-    )
-    def get_value(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        return _text({"ref": ref, "value": ElementHandle(_window(window_id), el).get_value()})
-
-    @server.tool(
-        description="Toggle a checkbox/radio element by ref.",
-        annotations=_WR,
-    )
-    def toggle_element(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ElementHandle(_window(window_id), el).toggle()
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description="Select a list/tree item element by ref.",
-        annotations=_WR,
-    )
-    def select_element(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ElementHandle(_window(window_id), el).select()
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description="Expand a collapsible element (menu, tree node) by ref.",
-        annotations=_WR,
-    )
-    def expand_element(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ElementHandle(_window(window_id), el).expand()
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description="Collapse an expanded element by ref.",
-        annotations=_WR,
-    )
-    def collapse_element(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ElementHandle(_window(window_id), el).collapse()
-        return _text({"ok": True, "ref": ref})
-
-    @server.tool(
-        description=(
-            "List the direct children of an element by ref. Cheaper than a full "
-            "observe() when you only need one level (menus, list views)."
-        ),
-        annotations=_RO,
-    )
-    def get_children(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        kids = ElementHandle(_window(window_id), el).children()
-        return _text([k.element.to_dict() for k in kids])
-
-    @server.tool(
-        description=(
-            "Wait until an element matching the locator appears in the window. "
-            "Returns the element, or raises if not found within timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_element(
-        window_id: str,
-        role: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        timeout: float = 10.0,
-    ) -> list[TextContent]:
-        handle = _window(window_id).wait_for_element(
-            role=role, name=name, automation_id=automation_id, timeout=timeout
-        )
-        return _text(handle.element.to_dict())
-
-    @server.tool(
-        description=(
-            "Wait until an element disappears from the window (or goes "
-            "offscreen). Returns true when hidden, false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_hidden(window_id: str, ref: str, timeout: float = 10.0) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).wait_for_hidden(
-            ElementHandle(_window(window_id), el), timeout=timeout
-        )
-        return _text({"ref": ref, "hidden": ok})
-
-    @server.tool(
-        description=(
-            "Wait until an element becomes enabled. Returns true when enabled, false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_enabled(window_id: str, ref: str, timeout: float = 10.0) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).wait_for_enabled(
-            ElementHandle(_window(window_id), el), timeout=timeout
-        )
-        return _text({"ref": ref, "enabled": ok})
-
-    @server.tool(
-        description=(
-            "Wait until an element transitions from one state to another "
-            "(e.g. 'unchecked' -> 'checked'). Unlike wait_for_state it "
-            "requires seeing the from-state first. Returns true on "
-            "transition, false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_state_change(
-        window_id: str, ref: str, from_state: str, to_state: str, timeout: float = 10.0
-    ) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).wait_for_state_change(
-            ElementHandle(_window(window_id), el), from_state, to_state, timeout=timeout
-        )
-        return _text({"ref": ref, "transitioned": ok})
-
-    @server.tool(
-        description=(
-            "Wait until the window's UI stops changing for `settle` seconds "
-            "(two captures `settle` apart agree). Returns true when stable, "
-            "false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_stable(
-        window_id: str, timeout: float = 10.0, settle: float = 0.5
-    ) -> list[TextContent]:
-        ok = _window(window_id).wait_for_stable(timeout=timeout, settle=settle)
-        return _text({"window_id": window_id, "stable": ok})
-
-    @server.tool(
-        description=(
-            "Wait until the window becomes the foreground (active) window. "
-            "Returns true when active, false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_active(window_id: str, timeout: float = 10.0) -> list[TextContent]:
-        ok = _window(window_id).wait_for_active(timeout=timeout)
-        return _text({"window_id": window_id, "active": ok})
-
-    @server.tool(
-        description=(
-            "Wait until a window whose title contains the given substring "
-            "appears. Returns the window info, or raises on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_window(title: str, timeout: float = 10.0) -> list[TextContent]:
-        from python_computer_use.providers.base import WaitTimeout
-
-        try:
-            w = _d().wait_for_window(title, timeout=timeout)
-        except WaitTimeout as exc:
-            return _text({"error": str(exc)})
-        return _text(_win_dict(w))
-
-    @server.tool(
-        description=(
-            "Wait until a window is closed (gone or hidden). Returns true "
-            "when closed, false on timeout."
-        ),
-        annotations=_RO,
-    )
-    def wait_for_window_closed(window_id: str, timeout: float = 10.0) -> list[TextContent]:
-        ok = _d().wait_for_window_closed(window_id, timeout=timeout)
-        return _text({"window_id": window_id, "closed": ok})
-
-    @server.tool(
-        description="Verify that an element's value equals the expected string.",
-        annotations=_RO,
-    )
-    def verify_value(window_id: str, ref: str, expected: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).verify_value(ElementHandle(_window(window_id), el), expected)
-        return _text({"ref": ref, "verified": ok})
-
-    @server.tool(
-        description="Verify that an element's states contain the given state.",
-        annotations=_RO,
-    )
-    def verify_state(window_id: str, ref: str, state: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).verify_state(ElementHandle(_window(window_id), el), state)
-        return _text({"ref": ref, "verified": ok})
-
-    @server.tool(
-        description="Verify that an element is visible (not offscreen).",
-        annotations=_RO,
-    )
-    def verify_visible(window_id: str, ref: str) -> list[TextContent]:
-        el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
-        ok = _window(window_id).verify_visible(ElementHandle(_window(window_id), el))
-        return _text({"ref": ref, "verified": ok})
-
-    @server.tool(
-        description=(
-            "Execute multiple element actions in one call. Each step is a dict "
-            "with 'action' (click/set_value/toggle/select/expand/collapse/get_value), "
-            "'ref', optional 'value', and optional 'verify' (value/state/visible) "
-            "with 'expected'. Returns per-step results. Step failures don't abort."
-        ),
-        annotations=_WR,
-    )
-    def batch(window_id: str, steps: str) -> list[TextContent]:
-        import json as _json
-
-        parsed = _json.loads(steps)
-        return _text(_window(window_id).batch(parsed))
-
-    @server.tool(
-        description=(
-            "Screenshot of the ENTIRE virtual desktop (all monitors). "
-            "Coordinates in the returned rect use the virtual-desktop space: "
-            "(0,0) is the top-left of the primary monitor, monitors to the "
-            "left have negative coordinates. Pixels are physical (DPI-aware)."
-        ),
-        annotations=_RO,
-    )
-    def screenshot() -> list[ImageContent]:
-        return _image(_d().screenshot())
-
-    @server.tool(
-        description=(
-            "Screenshot of a specific window (its current on-screen rect, "
-            "read live so moved/resized windows are captured correctly)."
-        ),
-        annotations=_RO,
-    )
-    def screenshot_window(window_id: str) -> list[ImageContent]:
-        return _image(_window(window_id).screenshot())
-
-    @server.tool(
-        description=(
-            "Screenshot of an arbitrary screen region in virtual-desktop "
-            "coordinates (may span monitors; left/top may be negative)."
-        ),
-        annotations=_RO,
-    )
-    def screenshot_region(left: int, top: int, width: int, height: int) -> list[ImageContent]:
-        return _image(_d().screenshot(Rect(left, top, width, height)))
-
-    @server.tool(
-        description="Click at absolute screen coordinates.",
-        annotations=_WR,
-    )
-    def click(x: int, y: int, button: str = "left") -> list[TextContent]:
-        _d().click(x, y, button=button)
-        return _text({"ok": True})
-
-    @server.tool(
-        description="Right-click at absolute screen coordinates (context menu).",
-        annotations=_WR,
-    )
-    def right_click(x: int, y: int) -> list[TextContent]:
-        _d().right_click(x, y)
-        return _text({"ok": True})
-
-    @server.tool(
-        description="Double-click at absolute screen coordinates.",
-        annotations=_WR,
-    )
-    def double_click(x: int, y: int) -> list[TextContent]:
-        _d().double_click(x, y)
-        return _text({"ok": True})
-
-    @server.tool(
-        description=(
-            'Press several keys together, e.g. keys=["ctrl", "shift", "s"]. '
-            'Equivalent to keypress("ctrl+shift+s") but takes a list.'
-        ),
-        annotations=_WR,
-    )
-    def hotkey(keys: list[str]) -> list[TextContent]:
-        _d().hotkey(*keys)
-        return _text({"ok": True})
-
-    @server.tool(
-        description="Type text into the focused control.",
-        annotations=_WR,
-    )
-    def type_text(text: str) -> list[TextContent]:
-        _d().type_text(text)
-        return _text({"ok": True})
-
-    @server.tool(
-        description='Press a key or chord, e.g. "enter", "ctrl+s", "alt+f4".',
-        annotations=_WR,
-    )
-    def keypress(key: str) -> list[TextContent]:
-        _d().press_key(key)
-        return _text({"ok": True})
-
-    @server.tool(
-        description="Scroll at a position. dy>0 scrolls up, dx>0 right.",
-        annotations=_WR,
-    )
-    def scroll(x: int, y: int, dx: int = 0, dy: int = 0) -> list[TextContent]:
-        _d().scroll(x, y, dx=dx, dy=dy)
-        return _text({"ok": True})
-
-    @server.tool(
-        description="Drag from one point to another.",
-        annotations=_WR,
-    )
-    def drag(
-        start_x: int, start_y: int, end_x: int, end_y: int, button: str = "left"
-    ) -> list[TextContent]:
-        _d().drag(Point(start_x, start_y), Point(end_x, end_y), button=button)
-        return _text({"ok": True})
-
-    return server
-
-
 def _win_dict(w) -> dict:
     i = w.info()
     return {
@@ -524,6 +73,484 @@ def _win_dict(w) -> dict:
         },
         "is_active": i.is_active,
     }
+
+
+def build_server() -> MCPServer:
+    from python_computer_use import __version__
+
+    server = MCPServer(
+        name="python-computer-use",
+        version=__version__,
+        description="Desktop automation: windows, accessibility, vision, input.",
+        instructions=INSTRUCTIONS,
+    )
+
+    # ── Window management (3 tools) ──────────────────────────────────
+
+    @server.tool(
+        description=(
+            "List all visible top-level windows. Use this first to find the "
+            "window_id of the application you want to interact with. Returns "
+            "window_id, title, process_name, rect, and is_active for each."
+        ),
+        annotations=_RO,
+    )
+    def list_windows() -> list[TextContent | ImageContent]:
+        return _text([_win_dict(w) for w in _d().list_windows()])
+
+    @server.tool(
+        description=(
+            "Get the currently active (foreground) window. Use this to find "
+            "out which window will receive keyboard input from act/batch."
+        ),
+        annotations=_RO,
+    )
+    def get_active_window() -> list[TextContent | ImageContent]:
+        w = _d().get_active_window()
+        return _text(_win_dict(w) if w else None)
+
+    @server.tool(
+        description=(
+            "Activate (focus) a window by window_id. Required before typing "
+            "or using keyboard shortcuts if the target window is not already "
+            "in the foreground."
+        ),
+        annotations=_FOCUS,
+    )
+    def activate_window(window_id: str) -> list[TextContent | ImageContent]:
+        _window(window_id).activate()
+        return _text({"ok": True, "window_id": window_id})
+
+    # ── Agent-facing tools (5 tools) ─────────────────────────────────
+
+    @server.tool(
+        description=(
+            "Inspect the current UI. This is the primary observation tool — "
+            "use it at the start of every task and whenever the UI state is "
+            "uncertain.\n\n"
+            "Modes:\n"
+            "- mode='tree' (default): Capture a pruned accessibility tree of "
+            "the window. Returns snapshot_id and elements with refs. Refs are "
+            "only valid for actions taken shortly after; the engine "
+            "re-validates them on every use.\n"
+            "- mode='find': Find elements by role/name/automation_id. Returns "
+            "matching elements with refs. Use when searching for a specific "
+            "control.\n"
+            "- mode='children': List direct children of an element by ref. "
+            "Cheaper than a full tree when you only need one level (menus, "
+            "list views).\n"
+            "- mode='info': Get details for a single element by ref.\n"
+            "- mode='screenshot': Capture the entire virtual desktop (all "
+            "monitors). Returns an image. Use when visual layout matters and "
+            "the accessibility tree doesn't capture what you need.\n"
+            "- mode='screenshot_window': Capture a specific window's current "
+            "on-screen rect. Returns an image.\n"
+            "- mode='screenshot_region': Capture an arbitrary screen region. "
+            "Coordinates are virtual-desktop space (0,0 = primary monitor "
+            "top-left; negative for left monitors) in physical pixels.\n\n"
+            "When to use: Always observe before acting. If an action fails or "
+            "the UI is unexpected, observe again."
+        ),
+        annotations=_RO,
+    )
+    def observe(
+        window_id: str | None = None,
+        mode: str = "tree",
+        ref: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        max_depth: int = 8,
+        max_elements: int = 500,
+        include_offscreen: bool = False,
+        left: int | None = None,
+        top: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> list[TextContent | ImageContent]:
+        if mode == "screenshot":
+            return _image(_d().screenshot())
+        elif mode == "screenshot_window":
+            assert window_id is not None
+            return _image(_window(window_id).screenshot())
+        elif mode == "screenshot_region":
+            if left is None or top is None or width is None or height is None:
+                raise ValueError("screenshot_region requires left, top, width, height")
+            return _image(_d().screenshot(Rect(left, top, width, height)))
+        elif mode == "find":
+            assert window_id is not None
+            w = _window(window_id)
+            els = w.find_all(role=role, name=name, automation_id=automation_id)
+            return _text([e.element.to_dict() for e in els[:max_elements]])
+        elif mode == "children":
+            assert window_id is not None and ref is not None
+            el = _d().state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            kids = ElementHandle(_window(window_id), el).children()
+            return _text([k.element.to_dict() for k in kids])
+        elif mode == "info":
+            assert ref is not None
+            return _text(_d().state.get_element(ref).to_dict())
+        else:
+            assert window_id is not None
+            return _text(
+                _window(window_id).observe(
+                    max_depth=max_depth,
+                    max_elements=max_elements,
+                    include_offscreen=include_offscreen,
+                )
+            )
+
+    @server.tool(
+        description=(
+            "Perform a single atomic action on the desktop. Use this for "
+            "uncertain interactions where you need to verify each step before "
+            "proceeding. For predictable multi-step sequences, use batch "
+            "instead.\n\n"
+            "Element actions (require window_id + ref):\n"
+            "- action='click_element': Click an element by ref\n"
+            "- action='set_value': Set an editable element's value (param: value)\n"
+            "- action='get_value': Read an editable element's value\n"
+            "- action='toggle': Toggle a checkbox/radio\n"
+            "- action='select': Select a list/tree item\n"
+            "- action='expand': Expand a collapsible element\n"
+            "- action='collapse': Collapse an expanded element\n\n"
+            "Input actions (no ref needed, operate on focused window):\n"
+            "- action='type_text': Type text into focused control (param: text)\n"
+            "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
+            "(param: key)\n"
+            "- action='hotkey': Press keys together (param: keys list, e.g. "
+            "['ctrl','shift','s'])\n"
+            "- action='click': Click at screen coordinates (params: x, y, "
+            "optional button)\n"
+            "- action='double_click': Double-click at coordinates (params: x, y)\n"
+            "- action='right_click': Right-click at coordinates (params: x, y)\n"
+            "- action='scroll': Scroll at position (params: x, y, optional dx, dy; "
+            "dy>0 scrolls up, dx>0 right)\n"
+            "- action='drag': Drag from one point to another (params: start_x, "
+            "start_y, end_x, end_y, optional button)\n\n"
+            "When to use: Single actions where you need to observe or verify "
+            "the result before proceeding. If you know the full sequence, use "
+            "batch."
+        ),
+        annotations=_WR,
+    )
+    def act(
+        action: str,
+        window_id: str | None = None,
+        ref: str | None = None,
+        value: str | None = None,
+        text: str | None = None,
+        key: str | None = None,
+        keys: list[str] | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        button: str = "left",
+        dx: int = 0,
+        dy: int = 0,
+        start_x: int | None = None,
+        start_y: int | None = None,
+        end_x: int | None = None,
+        end_y: int | None = None,
+    ) -> list[TextContent | ImageContent]:
+        d = _d()
+        if action == "click_element":
+            assert window_id is not None and ref is not None
+            _window(window_id).click_ref(ref)
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "set_value":
+            assert window_id is not None and ref is not None and value is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ElementHandle(_window(window_id), el).set_value(value)
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "get_value":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            val = ElementHandle(_window(window_id), el).get_value()
+            return _text({"ok": True, "ref": ref, "value": val})
+        elif action == "toggle":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ElementHandle(_window(window_id), el).toggle()
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "select":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ElementHandle(_window(window_id), el).select()
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "expand":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ElementHandle(_window(window_id), el).expand()
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "collapse":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ElementHandle(_window(window_id), el).collapse()
+            return _text({"ok": True, "action": action, "ref": ref})
+        elif action == "type_text":
+            assert text is not None
+            d.type_text(text)
+            return _text({"ok": True, "action": action})
+        elif action == "keypress":
+            assert key is not None
+            d.press_key(key)
+            return _text({"ok": True, "action": action})
+        elif action == "hotkey":
+            assert keys is not None
+            d.hotkey(*keys)
+            return _text({"ok": True, "action": action})
+        elif action == "click":
+            assert x is not None and y is not None
+            d.click(x, y, button=button)
+            return _text({"ok": True, "action": action})
+        elif action == "double_click":
+            assert x is not None and y is not None
+            d.double_click(x, y)
+            return _text({"ok": True, "action": action})
+        elif action == "right_click":
+            assert x is not None and y is not None
+            d.right_click(x, y)
+            return _text({"ok": True, "action": action})
+        elif action == "scroll":
+            assert x is not None and y is not None
+            d.scroll(x, y, dx=dx, dy=dy)
+            return _text({"ok": True, "action": action})
+        elif action == "drag":
+            assert (
+                start_x is not None
+                and start_y is not None
+                and end_x is not None
+                and end_y is not None
+            )
+            d.drag(
+                Point(start_x, start_y),
+                Point(end_x, end_y),
+                button=button,
+            )
+            return _text({"ok": True, "action": action})
+        else:
+            raise ValueError(f"Unknown action: {action!r}")
+
+    @server.tool(
+        description=(
+            "Execute a sequence of known UI actions in one call. Use this "
+            "when the target elements and action sequence are already "
+            "understood. Do not use it to explore an unfamiliar UI — observe "
+            "first, then batch only when you know the full sequence.\n\n"
+            "Each step is a JSON object with 'action' and action-specific "
+            "params. Supported actions: click_element, set_value, get_value, "
+            "toggle, select, expand, collapse, type_text, keypress, hotkey, "
+            "click, double_click, right_click, scroll, drag, wait_for_element, "
+            "wait_for_hidden, wait_for_enabled, wait_for_state, "
+            "wait_for_state_change, wait_for_value, wait_for_stable, "
+            "wait_for_active, screenshot, observe, verify_value, verify_state, "
+            "verify_visible.\n\n"
+            "Optional 'verify' (value/state/visible) on element actions runs "
+            "a post-action check. 'on_error' controls failure handling: "
+            "stop (default), continue, or abort.\n\n"
+            "Returns per-step status (success/failed/verification_failed/"
+            "skipped), action_ok, and verification results."
+        ),
+        annotations=_WR,
+    )
+    def batch(
+        window_id: str, steps: str, on_error: str = "stop"
+    ) -> list[TextContent | ImageContent]:
+        parsed = json.loads(steps)
+        return _text(_window(window_id).batch(parsed, on_error=on_error))
+
+    @server.tool(
+        description=(
+            "Wait for a UI condition to be met. Use this after triggering an "
+            "async operation (e.g. clicking Save) to wait for the UI to "
+            "reflect the change before proceeding.\n\n"
+            "Conditions:\n"
+            "- condition='element': Wait until an element matching "
+            "role/name/automation_id appears. Returns the element or raises "
+            "on timeout.\n"
+            "- condition='hidden': Wait until the element (by ref) disappears "
+            "or goes offscreen. Returns {hidden: bool}.\n"
+            "- condition='enabled': Wait until the element (by ref) becomes "
+            "enabled. Returns {enabled: bool}.\n"
+            "- condition='state': Wait until the element (by ref) has the "
+            "given state. Requires param 'state'. Returns {has_state: bool}.\n"
+            "- condition='state_change': Wait until the element transitions "
+            "from from_state to to_state. Requires params 'from_state' and "
+            "'to_state'. Returns {transitioned: bool}.\n"
+            "- condition='value': Wait until the element's value equals "
+            "expected. Requires param 'expected'. Returns {value_matches: bool}.\n"
+            "- condition='stable': Wait until the window's UI stops changing "
+            "for 'settle' seconds. Returns {stable: bool}.\n"
+            "- condition='active': Wait until the window becomes foreground. "
+            "Returns {active: bool}.\n"
+            "- condition='window': Wait until a window whose title contains "
+            "'title' appears. Returns window info or error on timeout.\n"
+            "- condition='window_closed': Wait until a window is closed. "
+            "Returns {closed: bool}.\n\n"
+            "All conditions accept timeout (default 10s) and interval "
+            "(default 0.25s) params."
+        ),
+        annotations=_RO,
+    )
+    def wait(
+        condition: str,
+        window_id: str | None = None,
+        ref: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        state: str | None = None,
+        from_state: str | None = None,
+        to_state: str | None = None,
+        expected: str | None = None,
+        title: str | None = None,
+        timeout: float = 10.0,
+        interval: float = 0.25,
+        settle: float = 0.5,
+    ) -> list[TextContent | ImageContent]:
+        d = _d()
+        if condition == "element":
+            assert window_id is not None
+            handle = _window(window_id).wait_for_element(
+                role=role, name=name, automation_id=automation_id, timeout=timeout
+            )
+            return _text(handle.element.to_dict())
+        elif condition == "hidden":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ok = _window(window_id).wait_for_hidden(
+                ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
+            )
+            return _text({"ref": ref, "hidden": ok})
+        elif condition == "enabled":
+            assert window_id is not None and ref is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ok = _window(window_id).wait_for_enabled(
+                ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
+            )
+            return _text({"ref": ref, "enabled": ok})
+        elif condition == "state":
+            assert window_id is not None and ref is not None and state is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ok = _window(window_id).wait_for_state(
+                ElementHandle(_window(window_id), el), state, timeout=timeout, interval=interval
+            )
+            return _text({"ref": ref, "has_state": ok})
+        elif condition == "state_change":
+            assert (
+                window_id is not None
+                and ref is not None
+                and from_state is not None
+                and to_state is not None
+            )
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ok = _window(window_id).wait_for_state_change(
+                ElementHandle(_window(window_id), el),
+                from_state,
+                to_state,
+                timeout=timeout,
+                interval=interval,
+            )
+            return _text({"ref": ref, "transitioned": ok})
+        elif condition == "value":
+            assert window_id is not None and ref is not None and expected is not None
+            el = d.state.get_element(ref)
+            from python_computer_use.core.desktop import ElementHandle
+
+            ok = _window(window_id).wait_for_value(
+                ElementHandle(_window(window_id), el), expected, timeout=timeout, interval=interval
+            )
+            return _text({"ref": ref, "value_matches": ok})
+        elif condition == "stable":
+            assert window_id is not None
+            ok = _window(window_id).wait_for_stable(
+                timeout=timeout, interval=interval, settle=settle
+            )
+            return _text({"window_id": window_id, "stable": ok})
+        elif condition == "active":
+            assert window_id is not None
+            ok = _window(window_id).wait_for_active(timeout=timeout, interval=interval)
+            return _text({"window_id": window_id, "active": ok})
+        elif condition == "window":
+            assert title is not None
+            from python_computer_use.providers.base import WaitTimeout
+
+            try:
+                w = d.wait_for_window(title, timeout=timeout)
+            except WaitTimeout as exc:
+                return _text({"error": str(exc)})
+            return _text(_win_dict(w))
+        elif condition == "window_closed":
+            assert window_id is not None
+            ok = d.wait_for_window_closed(window_id, timeout=timeout)
+            return _text({"window_id": window_id, "closed": ok})
+        else:
+            raise ValueError(f"Unknown wait condition: {condition!r}")
+
+    @server.tool(
+        description=(
+            "Check expected UI state after an action. Use this to verify that "
+            "an operation actually succeeded — don't assume success just "
+            "because the tool returned ok.\n\n"
+            "Checks:\n"
+            "- check='value': Verify element's value equals expected. "
+            "Requires ref and expected.\n"
+            "- check='state': Verify element's states contain the given state. "
+            "Requires ref and state.\n"
+            "- check='visible': Verify element is visible (not offscreen). "
+            "Requires ref.\n\n"
+            "Returns {verified: bool}. If verification fails, observe again "
+            "and revise your plan — don't blindly repeat the action."
+        ),
+        annotations=_RO,
+    )
+    def verify(
+        check: str,
+        window_id: str,
+        ref: str,
+        expected: str | None = None,
+        state: str | None = None,
+    ) -> list[TextContent | ImageContent]:
+        el = _d().state.get_element(ref)
+        from python_computer_use.core.desktop import ElementHandle
+
+        handle = ElementHandle(_window(window_id), el)
+        w = _window(window_id)
+        if check == "value":
+            assert expected is not None
+            ok = w.verify_value(handle, expected)
+        elif check == "state":
+            assert state is not None
+            ok = w.verify_state(handle, state)
+        elif check == "visible":
+            ok = w.verify_visible(handle)
+        else:
+            raise ValueError(f"Unknown verify check: {check!r}")
+        return _text({"ref": ref, "verified": ok})
+
+    return server
 
 
 def main() -> None:

@@ -40,7 +40,8 @@ venv must exist at `./venv` or it cannot resolve imports.
   comtypes + SendInput). Imports `ctypes.WinDLL` at module scope, so it
   raises `AttributeError` on import on non-Windows hosts — never import it
   unconditionally; go through `create_provider()`.
-- `python_computer_use/mcp/server.py` — stdio MCP server, 38 tools, one lazily
+- `python_computer_use/mcp/server.py` — stdio MCP server, 8 tools (3 window
+  management + 5 agent-facing: observe/act/batch/wait/verify), one lazily
   created global `Desktop`.
 - `python_computer_use/cli.py` — argparse CLI, entry point `python-computer-use`.
 
