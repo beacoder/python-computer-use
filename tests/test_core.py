@@ -1062,7 +1062,7 @@ class CoreTests(unittest.TestCase):
 
         prov = WindowsProvider()
         mod = type("M", (), {})()
-        uia = type("U", (), {"mod": mod, "walker": None})()
+        uia = type("U", (), {"mod": mod, "walker": None, "cache": None})()
         prov._uia = uia
 
         el = Element(
@@ -1197,6 +1197,7 @@ class CoreTests(unittest.TestCase):
 
         class Uia:
             walker = Walker()
+            cache = None
 
         truncated = [False]
         # Deadline already in the past: nothing is yielded, truncated is set.
