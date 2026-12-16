@@ -272,6 +272,10 @@ def _unicode_input(ch: str, up: bool = False) -> _INPUT:
     return inp
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _virtual_screen() -> Rect:
     return Rect(
         user32.GetSystemMetrics(76),  # SM_XVIRTUALSCREEN
@@ -331,44 +335,53 @@ def _post_click(hwnd: int, x: int, y: int, button: str) -> None:
 
 # --- UIA ---------------------------------------------------------------------
 
+# UIA_*ControlTypeId values, verified against comtypes' generated
+# UIAutomationClient module (they are consecutive: Button = 50000, Edit =
+# 50004, ListItem = 50007, Text = 50020, Document = 50030, ...).  A table
+# that is off by a few entries silently renames every role an agent filters
+# on: Chrome's <textarea>/<input> are control type Edit (50004).
 UIA_CONTROL_TYPE_NAMES = {
     50000: "button",
-    50004: "calendar",
-    50005: "checkbox",
-    50006: "combobox",
-    50007: "edit",
-    50008: "hyperlink",
-    50009: "image",
-    50010: "list",
-    50011: "listitem",
-    50012: "menu",
-    50013: "menuitem",
-    50014: "progressbar",
-    50015: "radiobutton",
-    50016: "scrollbar",
-    50017: "slider",
-    50018: "spinner",
-    50019: "splitbutton",
-    50020: "statusbar",
-    50021: "tab",
-    50022: "tabitem",
-    50023: "text",
-    50024: "toolbar",
-    50025: "tooltip",
-    50026: "tree",
-    50027: "treeitem",
-    50028: "custom",
-    50029: "group",
-    50030: "thumb",
-    50031: "datagrid",
-    50032: "dataitem",
-    50033: "document",
-    50034: "splitpane",
-    50035: "window",
-    50036: "pane",
-    50037: "table",
-    50038: "titlebar",
-    50039: "separator",
+    50001: "calendar",
+    50002: "checkbox",
+    50003: "combobox",
+    50004: "edit",
+    50005: "hyperlink",
+    50006: "image",
+    50007: "listitem",
+    50008: "list",
+    50009: "menu",
+    50010: "menubar",
+    50011: "menuitem",
+    50012: "progressbar",
+    50013: "radiobutton",
+    50014: "scrollbar",
+    50015: "slider",
+    50016: "spinner",
+    50017: "statusbar",
+    50018: "tab",
+    50019: "tabitem",
+    50020: "text",
+    50021: "toolbar",
+    50022: "tooltip",
+    50023: "tree",
+    50024: "treeitem",
+    50025: "custom",
+    50026: "group",
+    50027: "thumb",
+    50028: "datagrid",
+    50029: "dataitem",
+    50030: "document",
+    50031: "splitbutton",
+    50032: "window",
+    50033: "pane",
+    50034: "header",
+    50035: "headeritem",
+    50036: "table",
+    50037: "titlebar",
+    50038: "separator",
+    50039: "semanticzoom",
+    50040: "appbar",
 }
 
 UIA_INVOKE, UIA_VALUE = 10000, 10002
@@ -416,6 +429,9 @@ _CACHED_PROPERTY_IDS = (
 # strictly more useful.
 _TREE_TIMEOUT_S = 20.0
 _LOCATE_TIMEOUT_S = 10.0
+# Pause after the Enter sent between typed lines (see type_text): gives
+# autocomplete / list-continuation handlers time to settle.
+_TYPE_LINE_DELAY_S = 0.02
 
 
 def _build_cache_request(auto: Any) -> Any:
@@ -674,6 +690,38 @@ class WindowsProvider(DesktopProvider):
         if self._uia is None:
             self._uia = _get_uia()
         return self._uia
+
+    def focused_control(self) -> dict[str, Any] | None:
+        """The control that owns keyboard focus right now (UIA focused element).
+
+        Deliberately lightweight: one GetFocusedElement call plus the four
+        properties an agent needs to tell "where would my text land?" —
+        role, name, automation id and (when the element exposes a value
+        pattern) the current value. Never walks the tree; returns None when
+        UIA cannot answer (secure desktop, no foreground focus, COM error).
+        """
+        try:
+            uia = self._get_uia()
+            el = uia.auto.GetFocusedElement()
+            if el is None or not el:
+                return None
+            ctype = int(el.CurrentControlType)
+            info: dict[str, Any] = {
+                "role": UIA_CONTROL_TYPE_NAMES.get(ctype, f"control_{ctype}"),
+                "name": el.CurrentName or "",
+                "automation_id": el.CurrentAutomationId or "",
+            }
+        except Exception:
+            return None
+        try:
+            pat = el.GetCurrentPattern(UIA_VALUE)
+            if pat is not None and pat:
+                info["value"] = (
+                    pat.QueryInterface(uia.mod.IUIAutomationValuePattern).CurrentValue or ""
+                )
+        except Exception:
+            pass
+        return info
 
     # --- Windows -----------------------------------------------------------
 
@@ -1248,12 +1296,26 @@ class WindowsProvider(DesktopProvider):
         )
 
     def type_text(self, text: str) -> None:
-        inputs: list[_INPUT] = []
-        for ch in text:
-            inputs.append(_unicode_input(ch, up=False))
-            inputs.append(_unicode_input(ch, up=True))
-        for i in range(0, len(inputs), 50):
-            _send(inputs[i : i + 50])
+        # Newlines cannot travel as KEYEVENTF_UNICODE: a U+000A/U+000D scan
+        # code is ignored by most controls, so a multi-line string used to
+        # collapse into one line.  Map them to real Enter/Tab keystrokes and
+        # pace the lines so autocomplete popups (mention lists, markdown
+        # list continuation) settle between them.
+        lines = _normalize_newlines(text).split("\n")
+        for index, line in enumerate(lines):
+            if index:
+                _send([_key_input(VK["enter"]), _key_input(VK["enter"], up=True)])
+                time.sleep(_TYPE_LINE_DELAY_S)
+            inputs: list[_INPUT] = []
+            for ch in line:
+                if ch == "\t":
+                    inputs.append(_key_input(VK["tab"]))
+                    inputs.append(_key_input(VK["tab"], up=True))
+                elif ch != "\r":
+                    inputs.append(_unicode_input(ch, up=False))
+                    inputs.append(_unicode_input(ch, up=True))
+            for i in range(0, len(inputs), 50):
+                _send(inputs[i : i + 50])
 
     def press_key(self, key: str) -> None:
         parts = key.lower().split("+")

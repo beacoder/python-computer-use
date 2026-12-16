@@ -181,6 +181,21 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.assertGreater(info.rect.width, 0)
         self.assertGreater(info.rect.height, 0)
 
+    def _editor(self):
+        """The Notepad text area: the document control exposing a value pattern.
+
+        Matched by pattern, not by name — the control is called "Text editor"
+        on an English Windows and "文本编辑器" on a Chinese one.
+        """
+        docs = self._run_with_timeout(
+            lambda: self.window.find_all(role="document", max_depth=12, max_elements=2000),
+            label="find_all",
+        )
+        for handle in docs:
+            if "value" in handle.element.patterns:
+                return handle
+        self.fail("no document control with a value pattern found in Notepad")
+
     def test_capture_tree_has_document(self):
         # Windows 11 Notepad is a UWP app: its text area is a "document"
         # control, not the classic Win32 "edit" control.
@@ -193,12 +208,41 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.assertTrue(e.enabled)
 
     def test_set_value(self):
-        # The text area is a "thumb" named "Text editor" (the only element
-        # exposing ValuePattern); the "document" nodes do not.
-        editor = self._run_with_timeout(
-            lambda: self.window.find(role="thumb", name="Text editor"), label="find"
-        )
+        # The text area is the "document" control named "Text editor" (the
+        # only element exposing ValuePattern); the Edit/Document wrappers
+        # around it do not expose one.
+        editor = self._editor()
         self._run_with_timeout(lambda: editor.set_value("hello from smoke test"), label="set_value")
+
+    def test_type_text_multiline_creates_newlines(self):
+        # "\n" must be a real Enter, not a dropped U+000A.
+        editor = self._editor()
+        try:
+            self._run_with_timeout(lambda: editor.set_value(""), label="set_value")
+            self._run_with_timeout(lambda: editor.click(), label="click")
+            self._run_with_timeout(
+                lambda: self.desktop.type_text("alpha\nbeta\n\ngamma"), label="type_text"
+            )
+            value = self._run_with_timeout(editor.get_value, label="get_value")
+        except ProviderError as exc:
+            if "error 5" not in str(exc):
+                raise
+            self.skipTest(f"SendInput denied in this session: {exc}")
+        lines = value.replace("\r\n", "\n").split("\n")
+        self.assertIn("alpha", lines)
+        self.assertIn("beta", lines)
+        self.assertIn("gamma", lines)
+
+    def test_focused_control_reports_editor(self):
+        editor = self._editor()
+        self._run_with_timeout(lambda: editor.click(), label="click")
+        self._run_with_timeout(lambda: self.window.activate(timeout=2.0), label="activate")
+        focused = self._run_with_timeout(self.desktop.provider.focused_control, label="focused")
+        if focused is None:
+            self.skipTest("no UIA focused element (non-interactive session?)")
+        self.assertIn("role", focused)
+        self.assertIn("name", focused)
+        self.assertIn("automation_id", focused)
 
     def _run_with_timeout(self, fn, timeout=10, label="op"):
         """Run a UIA-heavy operation in a thread so a locked-session COM
@@ -296,9 +340,7 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         # Click the text editor; focus should land in it, then typing works.
         # SendInput is denied (error 5) in non-interactive sessions (locked
         # screen, headless shells), so skip the input part when that happens.
-        editor = self._run_with_timeout(
-            lambda: self.window.find(role="thumb", name="Text editor"), label="find"
-        )
+        editor = self._editor()
         try:
             self._run_with_timeout(lambda: editor.click(), label="click")
             self._run_with_timeout(lambda: self.desktop.type_text("typed"), label="type_text")

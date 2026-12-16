@@ -143,6 +143,16 @@ class FakeProvider(DesktopProvider):
         # activate_window call count + "focus lands after N activations"
         self.activate_calls = 0
         self.activate_succeeds_after: int | None = None
+        # focused_control() fixture: the control that owns keyboard focus.
+        # None -> the provider cannot report a focused control.
+        self.focused: dict | None = None
+        # when set, type_text appends this instead of the typed text
+        # (simulates an input method mangling / dropping characters)
+        self.type_mangle: str | None = None
+        # when True, type_text moves keyboard focus to another control
+        self.type_moves_focus = False
+        # kwargs each capture_tree call received, in call order
+        self.capture_kwargs: list[dict] = []
 
     @property
     def platform_name(self) -> str:
@@ -186,6 +196,7 @@ class FakeProvider(DesktopProvider):
     def capture_tree(self, window_id, **_kw):
         # return fresh copies so ref assignment doesn't mutate the fixture
         self.capture_count += 1
+        self.capture_kwargs.append(dict(_kw))
         copies = []
         for e in self.tree[window_id]:
             enabled = e.enabled
@@ -328,12 +339,25 @@ class FakeProvider(DesktopProvider):
 
     def type_text(self, text):
         self.calls.append(("type_text", text))
+        if self.focused is not None and "value" in self.focused:
+            appended = self.type_mangle if self.type_mangle is not None else text
+            self.focused = {**self.focused, "value": self.focused["value"] + appended}
+        if self.type_moves_focus:
+            self.focused = {
+                "role": "button",
+                "name": "Send",
+                "automation_id": "sendBtn",
+                "value": "",
+            }
         if self.switch_focus_on_type:
             for wid, active in (("w1", False), ("w2", True)):
                 w = self.windows[wid]
                 self.windows[wid] = WindowInfo(
                     w.window_id, w.title, w.process_name, w.rect, active, w.is_visible
                 )
+
+    def focused_control(self):
+        return dict(self.focused) if self.focused is not None else None
 
     def press_key(self, key):
         self.calls.append(("press_key", key))
@@ -541,6 +565,108 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             excel.activate(timeout=-1)
 
+    # ── focus snapshot + focused control ────────────────────────────
+
+    def test_focus_snapshot_without_focused_control(self):
+        # Provider that cannot report a focused control: shape unchanged.
+        self.assertEqual(self.desktop.focus_snapshot(), {"window_id": "w1", "title": "Notepad"})
+
+    def test_focus_snapshot_reports_focused_control(self):
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Release description",
+            "automation_id": "release_body",
+            "value": "draft text",
+        }
+        snap = self.desktop.focus_snapshot()
+        self.assertEqual(snap["focused"]["role"], "edit")
+        self.assertEqual(snap["focused"]["automation_id"], "release_body")
+        self.assertEqual(snap["focused"]["value"], "draft text")
+
+    def test_focus_snapshot_truncates_long_value(self):
+        long_value = "x" * 400
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Body",
+            "automation_id": "body",
+            "value": long_value,
+        }
+        preview = self.desktop.focus_snapshot()["focused"]["value"]
+        self.assertLess(len(preview), len(long_value))
+        self.assertIn("(400 chars)", preview)
+
+    # ── type_text readback verification ─────────────────────────────
+
+    def _focus_editor(self, value=""):
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Release description",
+            "automation_id": "release_body",
+            "value": value,
+        }
+
+    def test_type_text_readback_passes(self):
+        self._focus_editor()
+        res = self.desktop.type_text_with_readback("line one\n- item A")
+        self.assertTrue(res["performed"])
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["after"], "line one\n- item A")
+
+    def test_type_text_readback_detects_missing_text(self):
+        self._focus_editor()
+        self.desktop.provider.type_mangle = "- item"
+        res = self.desktop.type_text_with_readback("line one\n- item A")
+        self.assertTrue(res["performed"])
+        self.assertFalse(res["passed"])
+        self.assertIn("missing", res["detail"].lower())
+
+    def test_type_text_readback_detects_no_effect(self):
+        self._focus_editor()
+        self.desktop.provider.type_mangle = ""
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertTrue(res["performed"])
+        self.assertFalse(res["passed"])
+        self.assertIn("unchanged", res["detail"])
+
+    def test_type_text_readback_detects_focus_move(self):
+        self._focus_editor()
+        self.desktop.provider.type_moves_focus = True
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertTrue(res["performed"])
+        self.assertFalse(res["passed"])
+        self.assertIn("focus moved", res["detail"])
+
+    def test_type_text_readback_skipped_without_value_pattern(self):
+        self.desktop.provider.focused = {"role": "button", "name": "Send", "automation_id": "s"}
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertFalse(res["performed"])
+        self.assertIn("no value pattern", res["detail"])
+
+    def test_type_text_readback_skipped_without_focused_control(self):
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertFalse(res["performed"])
+        self.assertIn(("type_text", "hello"), self.desktop.provider.calls)
+
+    # ── find budgets ────────────────────────────────────────────────
+
+    def test_find_forwards_tree_budget(self):
+        excel = self.desktop.connect("Excel")
+        excel.find_all(role="button", max_depth=23, max_elements=1234)
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 23)
+        self.assertEqual(last["max_elements"], 1234)
+        excel.find(role="button", name="Save", max_depth=11, max_elements=222)
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 11)
+        self.assertEqual(last["max_elements"], 222)
+
+    def test_find_all_default_budget_matches_capture_defaults(self):
+        excel = self.desktop.connect("Excel")
+        excel.find_all(role="button")
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 8)
+        self.assertEqual(last["max_elements"], 500)
+
     # ── self-verification: element actions ───────────────────────────
 
     def test_verified_toggle_fails_without_state_change(self):
@@ -718,6 +844,32 @@ class CoreTests(unittest.TestCase):
         result = notepad.batch([{"action": "type_text", "text": "hi"}])
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w1")
+
+    def test_batch_steps_report_elapsed_ms(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(
+            [
+                {"action": "type_text", "text": "hi"},
+                {"action": "keypress", "key": "enter"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        for step_result in result["results"]:
+            self.assertIsInstance(step_result["elapsed_ms"], float)
+            self.assertGreaterEqual(step_result["elapsed_ms"], 0)
+
+    def test_batch_skipped_steps_have_no_elapsed(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {"action": "type_text", "text": "not foreground"},
+                {"action": "type_text", "text": "never"},
+            ],
+            on_error="abort",
+        )
+        self.assertEqual(result["status"], "aborted")
+        self.assertEqual(result["results"][1]["status"], "skipped")
+        self.assertNotIn("elapsed_ms", result["results"][1])
 
     def test_batch_input_focus_check_opt_out(self):
         excel = self.desktop.connect("Excel")

@@ -33,7 +33,11 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
   Modes:
   - `mode='tree'` (default): Pruned accessibility tree. Returns
     `snapshot_id` and elements with **refs**.
-  - `mode='find'`: Find elements by `role`/`name`/`automation_id`.
+  - `mode='find'`: Find elements by `role`/`name`/`automation_id`. Uses a
+    deeper default budget than `mode='tree'` (max_depth 20 / max_elements
+    3000) because browser pages put their fields far below the window
+    chrome; pass `max_depth`/`max_elements` to go further. Text fields are
+    UIA role `edit` (textarea/input), some editors `document`.
   - `mode='children'`: Direct children of an element by ref.
   - `mode='info'`: Details for a single ref.
   - `mode='screenshot'`: Full virtual desktop (all monitors).
@@ -50,6 +54,12 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
     `select`, `expand`, `collapse` (require `window_id` + `ref`).
   - Input: `type_text`, `keypress`, `hotkey`, `click`, `double_click`,
     `right_click`, `scroll`, `drag` (operate on focused window).
+    `type_text` accepts multi-line text (`\n` = Enter, `\t` = Tab), so a
+    whole markdown body is one call. Its response carries `delivered_to`
+    with the **focused control** (role/name/automation_id + value preview)
+    and, when that control exposes a value, a `verification` readback —
+    the typed lines must appear in the field or `ok` is false. Every `act`
+    response carries `elapsed_ms`.
 - `batch`: Execute a sequence of known UI actions in one call. Use when
   the target elements and action sequence are already understood. Do not
   use it to explore an unfamiliar UI. Features:
@@ -211,14 +221,29 @@ Ref rules in a `batch`:
 ### Pattern F: Browsers (Chrome/Edge/web apps)
 
 UIA trees of browsers are heavy and incomplete: `mode='find'` can miss
-visible controls, trees often come back `truncated: true`, and dynamic
-DOM changes stale refs fast. Prefer the keyboard path:
+visible controls on small budgets, trees often come back `truncated: true`,
+and dynamic DOM changes stale refs fast.
+
+For form fields, prefer the element path — `observe` (mode='find' with
+`role='edit'` or the field's `automation_id`, raising `max_depth` /
+`max_elements` if nothing comes back), then `set_value` + `verify_value`:
+no keystrokes, no autocomplete interference, no IME involvement, and a
+readback proves the value landed. `set_value` works on Chrome textareas
+and inputs; contenteditable editors expose no value pattern and need
+typing.
+
+Prefer the keyboard path for navigation and for editors without a value
+pattern:
 
 ```markdown
 1. `act` action='hotkey' (ctrl+t / ctrl+l) to reach the address bar.
 2. `act` action='type_text' the URL, then action='keypress' enter.
 3. `wait` condition='stable', then use screenshots for visual state.
 ```
+
+After a type_text, check `delivered_to.focused` — it names the field the
+text actually went to; a mismatch is the cheapest way to catch "typed the
+URL into the page's search box".
 
 Use `observe` mode='tree' only as a fallback for browser content, and
 interact with web pages through keyboard shortcuts or URLs whenever
@@ -231,7 +256,9 @@ possible.
 - **Observe > screenshot**: use `observe` mode='tree' for logic;
   `observe` mode='screenshot' for visual confirmation and coordinate work.
 - **Verify every write**: after `set_value`/`toggle`, confirm with
-  `verify` rather than trusting `{"ok": true}`.
+  `verify` rather than trusting `{"ok": true}`. For text fields prefer
+  `set_value` over `type_text` whenever the element has the `value`
+  pattern; for free-form editors type line-by-line text in ONE call.
 - **Batch related steps**: use `batch` for multi-step form filling — one
   round trip, per-step results; add inline `wait_for_element` steps for
   dialogs that appear mid-sequence, and `verify` (or batch-level

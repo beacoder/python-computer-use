@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from typing import Any
 
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.state import StateManager
@@ -21,6 +22,77 @@ def _validate_wait_args(timeout: float, interval: float) -> None:
         raise ValueError(f"timeout must be >= 0, got {timeout}")
     if interval <= 0:
         raise ValueError(f"interval must be > 0, got {interval}")
+
+
+# Longest value preview echoed in tool payloads (a focused textarea can hold
+# kilobytes; the agents only needs enough to recognise the field).
+_PREVIEW_CHARS = 160
+
+
+def _preview_text(value: str | None) -> str | None:
+    if value is None or len(value) <= _PREVIEW_CHARS:
+        return value
+    return f"{value[:_PREVIEW_CHARS]}… ({len(value)} chars)"
+
+
+def _preview_control(control: dict[str, Any]) -> dict[str, Any]:
+    out = dict(control)
+    if isinstance(out.get("value"), str):
+        out["value"] = _preview_text(out["value"])
+    return out
+
+
+def _normalized(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _type_readback_verification(
+    text: str, before: dict[str, Any] | None, after: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Compare the focused control's value before/after typing *text*.
+
+    Shared by ``type_text`` verification: returns the same
+    ``{performed, passed, detail, before, after}`` shape as the element
+    action readbacks.
+    """
+
+    def _result(performed: bool, passed: bool, detail: str) -> dict[str, Any]:
+        return {
+            "performed": performed,
+            "passed": passed,
+            "detail": detail,
+            "before": _preview_text((before or {}).get("value")),
+            "after": _preview_text((after or {}).get("value")),
+        }
+
+    if before is None or "value" not in before:
+        return _result(
+            False,
+            False,
+            "focused control exposes no value pattern; typed text cannot be read back",
+        )
+    if after is None or "value" not in after:
+        return _result(
+            True,
+            False,
+            "the focused control (or its value pattern) disappeared during typing",
+        )
+
+    def _ident(control: dict[str, Any]) -> tuple[Any, Any, Any]:
+        return (control.get("role"), control.get("name"), control.get("automation_id"))
+
+    if _ident(after) != _ident(before):
+        return _result(True, False, f"focus moved during typing, now on {_ident(after)!r}")
+    after_value = after["value"]
+    if after_value == before["value"]:
+        return _result(True, False, "value unchanged after typing (the input had no effect)")
+    after_norm = _normalized(after_value)
+    missing = [
+        line for line in _normalized(text).split("\n") if line.strip() and line not in after_norm
+    ]
+    if missing:
+        return _result(True, False, f"typed text missing from the field: {missing[:3]!r}")
+    return _result(True, True, f"readback contains the typed text ({len(after_value)} chars)")
 
 
 _BATCH_ELEMENT_ACTIONS = frozenset(
@@ -271,8 +343,19 @@ class Window:
                 return False
         return True
 
-    def _capture(self) -> list[Element]:
-        return self._provider.capture_tree(self.window_id).elements
+    def _capture(
+        self,
+        *,
+        max_depth: int = 8,
+        max_elements: int = 500,
+        include_offscreen: bool = False,
+    ) -> list[Element]:
+        return self._provider.capture_tree(
+            self.window_id,
+            max_depth=max_depth,
+            max_elements=max_elements,
+            include_offscreen=include_offscreen,
+        ).elements
 
     def observe(
         self,
@@ -307,8 +390,19 @@ class Window:
         automation_id: str | None = None,
         parent_ref: str | None = None,
         enabled: bool | None = None,
+        max_depth: int = 8,
+        max_elements: int = 500,
+        include_offscreen: bool = False,
     ) -> ElementHandle:
-        raw = self._capture()
+        """Find one element, walking at most *max_depth* levels / *max_elements* nodes.
+
+        The budget is the same as ``observe``: a browser's tree is far larger
+        than 500 nodes, so a field deep in a page is only reachable by
+        raising it rather than by assuming the element does not exist.
+        """
+        raw = self._capture(
+            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+        )
         snap = self._state.new_snapshot(self.window_id, raw)
         el = Locator(snap.elements).find_one(
             role=role,
@@ -327,8 +421,13 @@ class Window:
         automation_id: str | None = None,
         parent_ref: str | None = None,
         enabled: bool | None = None,
+        max_depth: int = 8,
+        max_elements: int = 500,
+        include_offscreen: bool = False,
     ) -> list[ElementHandle]:
-        raw = self._capture()
+        raw = self._capture(
+            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+        )
         snap = self._state.new_snapshot(self.window_id, raw)
         els = Locator(snap.elements).find(
             role=role,
@@ -879,6 +978,7 @@ class Window:
         - ``delivered_to``: for input actions, the window that has focus
         - ``captured``: the ``as`` name, when the step captured a ref
         - ``error``: error message if failed
+        - ``elapsed_ms``: wall time spent on the step, in milliseconds
         - ``value``: for get_value
         - ``image``: base64 PNG for screenshot
         - ``elements``: for observe
@@ -1114,6 +1214,7 @@ class Window:
         """Execute a single batch step and return its result dict."""
         action = step.get("action", "")
         step_id = step.get("id")
+        started = time.monotonic()
         result: dict = {
             "step": i,
             "id": step_id,
@@ -1179,6 +1280,7 @@ class Window:
         except Exception as exc:
             result["error"] = str(exc)
         result.pop("_handle", None)
+        result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
         return result
 
     def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
@@ -1400,17 +1502,25 @@ class Desktop:
     # --- Raw input / vision (desktop-level) --------------------------------
 
     def focus_snapshot(self) -> dict | None:
-        """The window that would receive desktop-level keyboard/mouse input now.
+        """The window — and control — that would receive desktop input now.
 
         Deterministic foreground check for input actions: SendInput events go
         to whatever window currently has focus, which is frequently NOT the
         window the caller intends (log windows, launchers and IME popups
-        steal focus). Returns ``{"window_id", "title"}`` or None.
+        steal focus). Returns ``{"window_id", "title"}`` or None, plus a
+        ``"focused"`` entry describing the focused control (role/name/
+        automation id and a truncated ``value`` when it has one) when the
+        provider can report it — that is what tells an agent its text would
+        land in the page's search box rather than the address bar.
         """
         info = self._provider.get_active_window()
         if info is None:
             return None
-        return {"window_id": info.window_id, "title": info.title}
+        snap: dict[str, Any] = {"window_id": info.window_id, "title": info.title}
+        focused = self._provider.focused_control()
+        if focused is not None:
+            snap["focused"] = _preview_control(focused)
+        return snap
 
     def screenshot(
         self,
@@ -1444,6 +1554,22 @@ class Desktop:
 
     def type_text(self, text: str) -> None:
         self._provider.type_text(text)
+
+    def type_text_with_readback(self, text: str) -> dict[str, Any]:
+        """Type *text*, then verify it landed in the focused control.
+
+        Typing is fire-and-forget: the provider reports success even when the
+        keystrokes went to the wrong field or an input method dropped
+        characters. When the focused control exposes a value pattern, its
+        value is read before and after and compared with what was typed.
+        Returns the same ``{performed, passed, detail, before, after}`` shape
+        as the element-action readbacks; ``performed`` is False when there is
+        no value to read back (nothing to verify against).
+        """
+        before = self._provider.focused_control()
+        self._provider.type_text(text)
+        after = self._provider.focused_control()
+        return _type_readback_verification(text, before, after)
 
     def press_key(self, key: str) -> None:
         self._provider.press_key(key)

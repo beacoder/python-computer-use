@@ -203,10 +203,27 @@ class DesktopProvider(abc.ABC):
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None: ...
 
     @abc.abstractmethod
-    def type_text(self, text: str) -> None: ...
+    def type_text(self, text: str) -> None:
+        """Type *text* into the focused control.
+
+        ``\\n`` must behave like pressing Enter (newline), ``\\r\\n``/``\\r``
+        normalize to one newline, and ``\\t`` like Tab, so multi-line text
+        arrives as multiple lines instead of being flattened or dropped.
+        """
 
     @abc.abstractmethod
     def press_key(self, key: str) -> None: ...
+
+    def focused_control(self) -> dict[str, Any] | None:
+        """Describe the control that currently has keyboard focus, or None.
+
+        Optional capability — the default returns None so a provider that
+        cannot introspect focus stays valid. Providers that implement it
+        return at least ``{"role", "name", "automation_id"}`` and, when the
+        focused control exposes a value pattern, ``"value"`` (the text an
+        agent is about to overwrite or has just typed into).
+        """
+        return None
 
     @abc.abstractmethod
     def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None: ...

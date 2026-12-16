@@ -299,6 +299,111 @@ class McpServerTests(unittest.TestCase):
         result = self._call("act", action="bogus")
         self.assertTrue(result.is_error)
 
+    def test_act_reports_elapsed_ms(self):
+        result = self._call("act", action="keypress", key="enter")
+        payload = json.loads(result.content[0].text)
+        self.assertIn("elapsed_ms", payload)
+
+    def test_act_input_delivered_to_includes_focused_control(self):
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Release description",
+            "automation_id": "release_body",
+            "value": "draft",
+        }
+        result = self._call("act", action="keypress", key="enter")
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["delivered_to"]["focused"]["role"], "edit")
+
+    def test_act_type_text_readback_verification(self):
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Release description",
+            "automation_id": "release_body",
+            "value": "",
+        }
+        result = self._call("act", action="type_text", text="line one\n- item A")
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["verification"]["performed"])
+        self.assertTrue(payload["verification"]["passed"])
+        # delivered_to is the pre-action snapshot of where input goes; the
+        # readback proves the text landed there.
+        self.assertEqual(payload["delivered_to"]["focused"]["automation_id"], "release_body")
+        self.assertEqual(payload["delivered_to"]["focused"]["value"], "")
+        self.assertEqual(payload["verification"]["after"], "line one\n- item A")
+        # the focused control's own value changed — that is not a focus change
+        self.assertNotIn("focus_changed_to", payload)
+
+    def test_act_type_text_readback_failure_sets_ok_false(self):
+        self.desktop.provider.focused = {
+            "role": "edit",
+            "name": "Release description",
+            "automation_id": "release_body",
+            "value": "",
+        }
+        self.desktop.provider.type_mangle = "h"
+        result = self._call("act", action="type_text", text="hello")
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["verification"]["performed"])
+        self.assertFalse(payload["verification"]["passed"])
+
+    def test_act_type_text_unverified_stays_ok(self):
+        # No focused control / no value pattern: nothing to read back, ok stays true.
+        result = self._call("act", action="type_text", text="hello")
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["verification"]["performed"])
+
+    # ── per-tool timing + find budget ────────────────────────────────
+
+    def test_observe_tree_reports_elapsed_ms(self):
+        result = self._call("observe", window_id="w2")
+        payload = json.loads(result.content[0].text)
+        self.assertIn("elapsed_ms", payload)
+
+    def test_observe_find_default_budget_is_deeper_than_tree(self):
+        self.desktop.provider.capture_kwargs.clear()
+        self._call("observe", window_id="w2", mode="find", role="button")
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 20)
+        self.assertEqual(last["max_elements"], 3000)
+        self._call("observe", window_id="w2")
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 8)
+        self.assertEqual(last["max_elements"], 500)
+
+    def test_observe_find_honors_explicit_budget(self):
+        self._call("observe", window_id="w2", mode="find", role="button", max_depth=33)
+        last = self.desktop.provider.capture_kwargs[-1]
+        self.assertEqual(last["max_depth"], 33)
+        self.assertEqual(last["max_elements"], 3000)
+
+    def test_list_payloads_keep_their_shape(self):
+        result = self._call("list_windows")
+        payload = json.loads(result.content[0].text)
+        self.assertIsInstance(payload, list)
+        self.assertNotIn("elapsed_ms", payload[0])
+
+    def test_screenshot_meta_carries_elapsed_ms(self):
+        result = self._call("observe", mode="screenshot")
+        meta = json.loads(result.content[1].text)
+        self.assertIn("image", meta)
+        self.assertIn("elapsed_ms", meta)
+
+    def test_wait_and_verify_report_elapsed_ms(self):
+        found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("verify", check="visible", window_id="w2", ref=ref)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["verified"])
+        self.assertIn("elapsed_ms", payload)
+        result = self._call("wait", condition="stable", window_id="w2", timeout=1, settle=0.05)
+        payload = json.loads(result.content[0].text)
+        self.assertIn("elapsed_ms", payload)
+
     # ── batch ────────────────────────────────────────────────────────
 
     def test_batch(self):

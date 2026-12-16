@@ -104,7 +104,8 @@ Tool groups: **windows** (`list_windows`, `get_active_window`, `activate_window`
 
 - **Accessibility-first**: UI Automation for discovery and actions; raw coordinates + typing as fallback for self-drawn UIs.
 - **Snapshot + ref lifecycle**: `observe()` returns elements with refs; every action re-resolves its ref against a fresh tree and raises `StaleRefError` if the UI changed — never retry a stale ref, re-observe.
-- **Verify, don't assume**: `verify_value` / `verify_state` / `verify_visible` confirm your action landed.
+- **Verify, don't assume**: `verify_value` / `verify_state` / `verify_visible` confirm your action landed; `type_text` reads the focused control's value back after typing and reports a mismatch, and every input response names the focused control (`delivered_to.focused`) so "typed into the wrong box" is visible immediately.
+- **Multi-line typing**: `type_text("a\nb")` presses Enter between lines (`\t` presses Tab) instead of dropping the newline; for text areas that expose a value pattern prefer `set_value`, which is one call and read back verbatim.
 - **Provider-independent core**: `Desktop`/`Window`/`ElementHandle` never touch OS APIs; new platforms implement `DesktopProvider`.
 - **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native).
 

@@ -78,6 +78,21 @@ venv must exist at `./venv` or it cannot resolve imports.
   element (the snapshot history is bounded, so per-element snapshots evict
   useful history fast). Ref lookup is O(1) via a ref index; snapshots expire
   automatically (age + count) on every `new_snapshot`.
+- **UIA control-type table must match the real ids** (`providers/windows.py:
+  UIA_CONTROL_TYPE_NAMES` — Edit = 50004, ListItem = 50007, Text = 50020,
+  Document = 50030, ...); a shifted entry renames every role an agent
+  filters on. `find()`/`find_all()` take `max_depth`/`max_elements` (MCP
+  `observe mode='find'` defaults to 20/3000 — deeper than `mode='tree'`)
+  because browser pages bury their fields below the window chrome.
+- **Text input**: `type_text` maps `\n` to Enter and `\t` to Tab (never rely
+  on `KEYEVENTF_UNICODE` for control characters) and paces lines 20ms;
+  `Desktop.type_text_with_readback()` compares the focused control's value
+  before/after when it has a value pattern. `DesktopProvider.focused_control()`
+  is an optional (non-abstract) capability; `focus_snapshot()` folds it in as
+  `focused` and the MCP `act`/`batch` responses report it under `delivered_to`.
+- **MCP timing**: every dict-shaped tool payload (and batch step) carries
+  `elapsed_ms` via the `@_timed` decorator in `mcp/server.py`; list-shaped
+  payloads are left untouched.
 - **CI runs on `windows-latest`** for all jobs (lint, typecheck, tests,
   wheel build, pip-audit). The wheel smoke test installs the built wheel in a
   clean venv and runs from a neutral directory so the source tree doesn't

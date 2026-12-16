@@ -4,6 +4,7 @@ import base64
 import functools
 import json
 import sys
+import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -37,6 +38,39 @@ def _keep_error_text(fn):
             raise
         except Exception as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+    return wrapper
+
+
+def _timed(fn):
+    """Stamp ``elapsed_ms`` onto a tool's dict-shaped JSON payload.
+
+    Wall time per tool call is the only ground truth for tuning: UIA walks,
+    screenshots and waits dominate a session, and guessing their cost from
+    external timestamps cannot say which call was slow. The outer JSON object
+    is the payload for ``act``/``observe``/``wait``/``verify`` (and the meta
+    block for screenshots); list-valued responses are left untouched so their
+    shape stays stable for callers.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        started = time.perf_counter()
+        out = fn(*args, **kwargs)
+        elapsed = round((time.perf_counter() - started) * 1000, 1)
+        blocks = list(out) if isinstance(out, list) else []
+        for i, block in enumerate(blocks):
+            if getattr(block, "type", None) != "text":
+                continue
+            try:
+                data = json.loads(block.text)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                data["elapsed_ms"] = elapsed
+                blocks[i] = _text(data)[0]
+                return blocks
+        return out
 
     return wrapper
 
@@ -100,6 +134,13 @@ def _image(shot) -> list[TextContent | ImageContent]:
 # pages) while 1600px still keeps ~14px UI text legible.
 _DEFAULT_MAX_WIDTH = 1600
 
+_TREE_MAX_DEPTH, _TREE_MAX_ELEMENTS = 8, 500
+# mode='find' is a targeted search and never returns the whole walk to the
+# model, so it can afford a deeper/wider budget than the tree view: browser
+# pages nest their fields far below the window chrome (Chrome's release-notes
+# textarea sits ~20 levels down, past the first 500 nodes).
+_FIND_MAX_DEPTH, _FIND_MAX_ELEMENTS = 20, 3000
+
 
 def _window(window_id: str):
     for w in _d().list_windows():
@@ -145,6 +186,7 @@ def build_server() -> MCPServer:
         annotations=_RO,
     )
     @_keep_error_text
+    @_timed
     def list_windows() -> list[TextContent | ImageContent]:
         return _text([_win_dict(w) for w in _d().list_windows()])
 
@@ -156,6 +198,7 @@ def build_server() -> MCPServer:
         annotations=_RO,
     )
     @_keep_error_text
+    @_timed
     def get_active_window() -> list[TextContent | ImageContent]:
         w = _d().get_active_window()
         return _text(_win_dict(w) if w else None)
@@ -182,6 +225,7 @@ def build_server() -> MCPServer:
         annotations=_FOCUS,
     )
     @_keep_error_text
+    @_timed
     def activate_window(
         window_id: str, timeout: float = 1.5, attempts: int = 3
     ) -> list[TextContent | ImageContent]:
@@ -202,7 +246,11 @@ def build_server() -> MCPServer:
             "re-validates them on every use.\n"
             "- mode='find': Find elements by role/name/automation_id. Returns "
             "matching elements with refs. Use when searching for a specific "
-            "control.\n"
+            "control. Walks deeper than mode='tree' by default (max_depth 20, "
+            "max_elements 3000) because browser pages put their fields far "
+            "below the window chrome; pass max_depth/max_elements to go "
+            "further. Roles are UIA control types: text fields are 'edit', "
+            "multiline text areas usually 'edit' or 'document'.\n"
             "- mode='children': List direct children of an element by ref. "
             "Cheaper than a full tree when you only need one level (menus, "
             "list views).\n"
@@ -228,12 +276,16 @@ def build_server() -> MCPServer:
             "- quality: JPEG quality 1-100 (default 85, ignored for png).\n"
             "Click coordinates always use the source (virtual-desktop) "
             "space, not the downscaled image pixels.\n\n"
+            "Returns elapsed_ms (wall time of the call) alongside the payload, "
+            "except for list-valued find/children results whose shape stays a "
+            "bare JSON array.\n\n"
             "When to use: Always observe before acting. If an action fails or "
             "the UI is unexpected, observe again."
         ),
         annotations=_RO,
     )
     @_keep_error_text
+    @_timed
     def observe(
         window_id: str | None = None,
         mode: str = "tree",
@@ -241,8 +293,8 @@ def build_server() -> MCPServer:
         role: str | None = None,
         name: str | None = None,
         automation_id: str | None = None,
-        max_depth: int = 8,
-        max_elements: int = 500,
+        max_depth: int | None = None,
+        max_elements: int | None = None,
         include_offscreen: bool = False,
         left: int | None = None,
         top: int | None = None,
@@ -282,8 +334,17 @@ def build_server() -> MCPServer:
         elif mode == "find":
             assert window_id is not None
             w = _window(window_id)
-            els = w.find_all(role=role, name=name, automation_id=automation_id)
-            return _text([e.element.to_dict() for e in els[:max_elements]])
+            depth = _FIND_MAX_DEPTH if max_depth is None else max_depth
+            budget = _FIND_MAX_ELEMENTS if max_elements is None else max_elements
+            els = w.find_all(
+                role=role,
+                name=name,
+                automation_id=automation_id,
+                max_depth=depth,
+                max_elements=budget,
+                include_offscreen=include_offscreen,
+            )
+            return _text([e.element.to_dict() for e in els[:budget]])
         elif mode == "children":
             assert window_id is not None and ref is not None
             el = _d().state.get_element(ref)
@@ -296,8 +357,8 @@ def build_server() -> MCPServer:
             assert window_id is not None
             return _text(
                 _window(window_id).observe(
-                    max_depth=max_depth,
-                    max_elements=max_elements,
+                    max_depth=_TREE_MAX_DEPTH if max_depth is None else max_depth,
+                    max_elements=_TREE_MAX_ELEMENTS if max_elements is None else max_elements,
                     include_offscreen=include_offscreen,
                 )
             )
@@ -320,7 +381,14 @@ def build_server() -> MCPServer:
             "accept an optional window_id as the INTENDED target: if that "
             "window is not the foreground window the input is refused with "
             "ok=false (this catches focus-steal bugs). The response always "
-            "reports delivered_to (the window that actually has focus).\n\n"
+            "reports delivered_to: the window that actually has focus plus "
+            "its focused control (role/name/automation_id and a value "
+            "preview), so a text field that is not the one you meant shows "
+            "up immediately.\n"
+            "- type_text additionally reads the focused control's value back "
+            "(when the control exposes one): the typed lines must appear in "
+            "it, otherwise verification.passed is false and ok=false.\n"
+            "- The response carries elapsed_ms (wall time of the call).\n\n"
             "Element actions (require window_id + ref):\n"
             "- action='click_element': Click an element by ref\n"
             "- action='set_value': Set an editable element's value (param: value)\n"
@@ -331,7 +399,9 @@ def build_server() -> MCPServer:
             "- action='collapse': Collapse an expanded element\n\n"
             "Input actions (operate on focused window; optional window_id "
             "verifies the target):\n"
-            "- action='type_text': Type text into focused control (param: text)\n"
+            "- action='type_text': Type text into focused control (param: "
+            "text). '\\n' presses Enter (multi-line text works in one call) "
+            "and '\\t' presses Tab\n"
             "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
             "(param: key)\n"
             "- action='hotkey': Press keys together (param: keys list, e.g. "
@@ -350,6 +420,7 @@ def build_server() -> MCPServer:
         annotations=_WR,
     )
     @_keep_error_text
+    @_timed
     def act(
         action: str,
         window_id: str | None = None,
@@ -410,9 +481,10 @@ def build_server() -> MCPServer:
                         "foreground": focus,
                     }
                 )
+            verification: dict[str, Any] | None = None
             if action == "type_text":
                 assert text is not None
-                d.type_text(text)
+                verification = d.type_text_with_readback(text)
             elif action == "keypress":
                 assert key is not None
                 d.press_key(key)
@@ -440,9 +512,15 @@ def build_server() -> MCPServer:
                 )
                 d.drag(Point(start_x, start_y), Point(end_x, end_y), button=button)
             payload: dict[str, Any] = {"ok": True, "action": action, "delivered_to": focus}
+            # Only the window identity decides "focus changed": typing
+            # legitimately rewrites the focused control's value.
             after = d.focus_snapshot()
-            if after != focus:
+            if (after or {}).get("window_id") != (focus or {}).get("window_id"):
                 payload["focus_changed_to"] = after
+            if verification is not None:
+                payload["verification"] = verification
+                if verification["performed"] and not verification["passed"]:
+                    payload["ok"] = False
             return _text(payload)
         else:
             raise ValueError(f"Unknown action: {action!r}")
@@ -479,13 +557,18 @@ def build_server() -> MCPServer:
             "this window is foreground; SendInput goes to whatever has "
             "focus), capture_reuse (default true — one tree walk serves all "
             "step re-locations; the provider still verifies liveness).\n\n"
+            "type_text steps accept multi-line text ('\\n' presses Enter, "
+            "'\\t' presses Tab), so a whole markdown body can be typed in one "
+            "step; for fields that expose a value pattern prefer set_value "
+            "(one call, no keystrokes, read back by verify_value).\n\n"
             "Returns per-step status (success/failed/verification_failed/"
             "skipped), action_ok, verification results, delivered_to for "
-            "input steps, and captured names."
+            "input steps, elapsed_ms per step, and captured names."
         ),
         annotations=_WR,
     )
     @_keep_error_text
+    @_timed
     def batch(
         window_id: str,
         steps: str,
@@ -539,6 +622,7 @@ def build_server() -> MCPServer:
         annotations=_RO,
     )
     @_keep_error_text
+    @_timed
     def wait(
         condition: str,
         window_id: str | None = None,
@@ -650,6 +734,7 @@ def build_server() -> MCPServer:
         annotations=_RO,
     )
     @_keep_error_text
+    @_timed
     def verify(
         check: str,
         window_id: str,
