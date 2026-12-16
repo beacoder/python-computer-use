@@ -18,4 +18,4 @@ __all__ = [
     "WindowInfo",
 ]
 
-__version__ = "0.0.0.7"
+__version__ = "0.0.0.8"
