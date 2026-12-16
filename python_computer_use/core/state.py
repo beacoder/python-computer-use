@@ -40,6 +40,7 @@ class StateManager:
         self._max_age = max_age
         self._snapshots: dict[str, Snapshot] = {}
         self._ref_index: dict[str, tuple[str, Element]] = {}
+        self._pinned: set[str] = set()
         self._snapshot_counter = itertools.count(1)
         self._ref_counter = itertools.count(1)
 
@@ -68,6 +69,26 @@ class StateManager:
             return self._snapshots[snapshot_id]
         except KeyError:
             raise KeyError(f"Unknown snapshot: {snapshot_id}") from None
+
+    def pin(self, snapshot_id: str) -> None:
+        """Protect a snapshot from expiry until ``unpin``.
+
+        Covers both count-based eviction and age-based expiry: without
+        pinning, a long batch (over ``max_age``, or one that registers new
+        snapshots via wait_for_element/observe) can drop the snapshot a
+        later step still needs, which surfaces as a confusing mid-batch
+        StaleRefError.
+        """
+        if snapshot_id in self._snapshots:
+            self._pinned.add(snapshot_id)
+
+    def unpin(self, snapshot_id: str) -> None:
+        self._pinned.discard(snapshot_id)
+
+    def snapshot_id_of(self, ref: str) -> str | None:
+        """The snapshot that currently owns *ref*, or None if unknown."""
+        hit = self._ref_index.get(ref)
+        return hit[0] if hit else None
 
     def get_element(self, ref: str) -> Element:
         from python_computer_use.providers.base import StaleRefError
@@ -118,24 +139,23 @@ class StateManager:
             "element no longer found in the window"
         )
 
-    def prune(self, max_age: float | None = None) -> None:
-        """Drop snapshots older than *max_age* (default: the manager's max_age).
-
-        Expiry also happens automatically in new_snapshot; this exists for
-        explicit cleanup (tests, shutdown).
-        """
-        self._expire(max_age)
-
     def _expire(self, max_age: float | None = None) -> None:
         limit = self._max_age if max_age is None else max_age
         now = time.time()
-        expired = [sid for sid, snap in self._snapshots.items() if now - snap.created_at > limit]
+        expired = [
+            sid
+            for sid, snap in self._snapshots.items()
+            if sid not in self._pinned and now - snap.created_at > limit
+        ]
         for sid in expired:
             self._drop(sid)
 
     def _evict_oldest(self) -> None:
         while len(self._snapshots) > self._max_snapshots:
-            oldest = min(self._snapshots, key=lambda sid: self._snapshots[sid].created_at)
+            candidates = [sid for sid in self._snapshots if sid not in self._pinned]
+            if not candidates:
+                break
+            oldest = min(candidates, key=lambda sid: self._snapshots[sid].created_at)
             self._drop(oldest)
 
     def _drop(self, snapshot_id: str) -> None:

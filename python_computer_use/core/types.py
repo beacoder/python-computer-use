@@ -22,11 +22,6 @@ class Rect:
     def center(self) -> Point:
         return Point(self.left + self.width // 2, self.top + self.height // 2)
 
-    def contains(self, p: Point) -> bool:
-        return (
-            self.left <= p.x < self.left + self.width and self.top <= p.y < self.top + self.height
-        )
-
 
 @dataclass(frozen=True)
 class WindowInfo:

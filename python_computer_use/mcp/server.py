@@ -10,7 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
-from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.desktop import Desktop, ElementHandle
 from python_computer_use.core.types import Point, Rect
 
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
@@ -141,14 +141,21 @@ def build_server() -> MCPServer:
         description=(
             "Activate (focus) a window by window_id. Required before typing "
             "or using keyboard shortcuts if the target window is not already "
-            "in the foreground."
+            "in the foreground.\n\n"
+            "SELF-VERIFIED: after the activate call the server polls the "
+            "foreground window, because Windows can silently refuse to move "
+            "focus (foreground lock, another window stealing it back). "
+            "Returns {ok, window_id, active}: ok=false means the window did "
+            "NOT become foreground within timeout — do not proceed with "
+            "keyboard input on the assumption that focus landed; re-activate "
+            "or investigate."
         ),
         annotations=_FOCUS,
     )
     @_keep_error_text
-    def activate_window(window_id: str) -> list[TextContent | ImageContent]:
-        _window(window_id).activate()
-        return _text({"ok": True, "window_id": window_id})
+    def activate_window(window_id: str, timeout: float = 1.5) -> list[TextContent | ImageContent]:
+        res = _window(window_id).activate(timeout=timeout)
+        return _text({"ok": res["active"], **res})
 
     # ── Agent-facing tools (5 tools) ─────────────────────────────────
 
@@ -215,8 +222,6 @@ def build_server() -> MCPServer:
         elif mode == "children":
             assert window_id is not None and ref is not None
             el = _d().state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             kids = ElementHandle(_window(window_id), el).children()
             return _text([k.element.to_dict() for k in kids])
         elif mode == "info":
@@ -238,6 +243,19 @@ def build_server() -> MCPServer:
             "uncertain interactions where you need to verify each step before "
             "proceeding. For predictable multi-step sequences, use batch "
             "instead.\n\n"
+            "SELF-VERIFIED — ok=false means the action was delivered but the "
+            "expected effect was NOT observed, instead of a silent false "
+            "success:\n"
+            "- Element actions (click_element, set_value, toggle, select, "
+            "expand, collapse) re-read the UIA tree afterwards: set_value "
+            "reads the value back, toggle requires a state change, "
+            "select/expand/collapse require the target state. verification "
+            "reports {performed, passed, detail, before, after}.\n"
+            "- Input actions (type_text, keypress, hotkey, click, ...) "
+            "accept an optional window_id as the INTENDED target: if that "
+            "window is not the foreground window the input is refused with "
+            "ok=false (this catches focus-steal bugs). The response always "
+            "reports delivered_to (the window that actually has focus).\n\n"
             "Element actions (require window_id + ref):\n"
             "- action='click_element': Click an element by ref\n"
             "- action='set_value': Set an editable element's value (param: value)\n"
@@ -246,7 +264,8 @@ def build_server() -> MCPServer:
             "- action='select': Select a list/tree item\n"
             "- action='expand': Expand a collapsible element\n"
             "- action='collapse': Collapse an expanded element\n\n"
-            "Input actions (no ref needed, operate on focused window):\n"
+            "Input actions (operate on focused window; optional window_id "
+            "verifies the target):\n"
             "- action='type_text': Type text into focused control (param: text)\n"
             "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
             "(param: key)\n"
@@ -260,9 +279,8 @@ def build_server() -> MCPServer:
             "dy>0 scrolls up, dx>0 right)\n"
             "- action='drag': Drag from one point to another (params: start_x, "
             "start_y, end_x, end_y, optional button)\n\n"
-            "When to use: Single actions where you need to observe or verify "
-            "the result before proceeding. If you know the full sequence, use "
-            "batch."
+            "When to use: Single actions where you need to verify the result "
+            "before proceeding. If you know the full sequence, use batch."
         ),
         annotations=_WR,
     )
@@ -286,93 +304,80 @@ def build_server() -> MCPServer:
         end_y: int | None = None,
     ) -> list[TextContent | ImageContent]:
         d = _d()
-        if action == "click_element":
+        if action in ("click_element", "set_value", "toggle", "select", "expand", "collapse"):
             assert window_id is not None and ref is not None
-            _window(window_id).click_ref(ref)
-            return _text({"ok": True, "action": action, "ref": ref})
-        elif action == "set_value":
-            assert window_id is not None and ref is not None and value is not None
+            w = _window(window_id)
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
-            ElementHandle(_window(window_id), el).set_value(value)
-            return _text({"ok": True, "action": action, "ref": ref})
+            return _text(w.verified_element_action(action, ElementHandle(w, el), value=value))
         elif action == "get_value":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             val = ElementHandle(_window(window_id), el).get_value()
             return _text({"ok": True, "ref": ref, "value": val})
-        elif action == "toggle":
-            assert window_id is not None and ref is not None
-            el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
-            ElementHandle(_window(window_id), el).toggle()
-            return _text({"ok": True, "action": action, "ref": ref})
-        elif action == "select":
-            assert window_id is not None and ref is not None
-            el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
-            ElementHandle(_window(window_id), el).select()
-            return _text({"ok": True, "action": action, "ref": ref})
-        elif action == "expand":
-            assert window_id is not None and ref is not None
-            el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
-            ElementHandle(_window(window_id), el).expand()
-            return _text({"ok": True, "action": action, "ref": ref})
-        elif action == "collapse":
-            assert window_id is not None and ref is not None
-            el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
-            ElementHandle(_window(window_id), el).collapse()
-            return _text({"ok": True, "action": action, "ref": ref})
-        elif action == "type_text":
-            assert text is not None
-            d.type_text(text)
-            return _text({"ok": True, "action": action})
-        elif action == "keypress":
-            assert key is not None
-            d.press_key(key)
-            return _text({"ok": True, "action": action})
-        elif action == "hotkey":
-            assert keys is not None
-            d.hotkey(*keys)
-            return _text({"ok": True, "action": action})
-        elif action == "click":
-            assert x is not None and y is not None
-            d.click(x, y, button=button)
-            return _text({"ok": True, "action": action})
-        elif action == "double_click":
-            assert x is not None and y is not None
-            d.double_click(x, y)
-            return _text({"ok": True, "action": action})
-        elif action == "right_click":
-            assert x is not None and y is not None
-            d.right_click(x, y)
-            return _text({"ok": True, "action": action})
-        elif action == "scroll":
-            assert x is not None and y is not None
-            d.scroll(x, y, dx=dx, dy=dy)
-            return _text({"ok": True, "action": action})
-        elif action == "drag":
-            assert (
-                start_x is not None
-                and start_y is not None
-                and end_x is not None
-                and end_y is not None
-            )
-            d.drag(
-                Point(start_x, start_y),
-                Point(end_x, end_y),
-                button=button,
-            )
-            return _text({"ok": True, "action": action})
+        elif action in (
+            "type_text",
+            "keypress",
+            "hotkey",
+            "click",
+            "double_click",
+            "right_click",
+            "scroll",
+            "drag",
+        ):
+            # Input events are delivered to whatever window has focus, which
+            # is frequently NOT the window the caller intends (log windows,
+            # launchers and IME popups steal focus). When the caller passes
+            # window_id on an input action, treat it as the intended target
+            # and fail fast if it would not receive the input.
+            focus = d.focus_snapshot()
+            if window_id is not None and (focus is None or focus["window_id"] != window_id):
+                return _text(
+                    {
+                        "ok": False,
+                        "action": action,
+                        "error": (
+                            f"window {window_id} is NOT the foreground window, so the "
+                            "input would be delivered to "
+                            f"{(focus or {}).get('title', 'no active window')!r}; "
+                            "activate the target window first or drop window_id"
+                        ),
+                        "foreground": focus,
+                    }
+                )
+            if action == "type_text":
+                assert text is not None
+                d.type_text(text)
+            elif action == "keypress":
+                assert key is not None
+                d.press_key(key)
+            elif action == "hotkey":
+                assert keys is not None
+                d.hotkey(*keys)
+            elif action == "click":
+                assert x is not None and y is not None
+                d.click(x, y, button=button)
+            elif action == "double_click":
+                assert x is not None and y is not None
+                d.double_click(x, y)
+            elif action == "right_click":
+                assert x is not None and y is not None
+                d.right_click(x, y)
+            elif action == "scroll":
+                assert x is not None and y is not None
+                d.scroll(x, y, dx=dx, dy=dy)
+            elif action == "drag":
+                assert (
+                    start_x is not None
+                    and start_y is not None
+                    and end_x is not None
+                    and end_y is not None
+                )
+                d.drag(Point(start_x, start_y), Point(end_x, end_y), button=button)
+            payload: dict[str, Any] = {"ok": True, "action": action, "delivered_to": focus}
+            after = d.focus_snapshot()
+            if after != focus:
+                payload["focus_changed_to"] = after
+            return _text(payload)
         else:
             raise ValueError(f"Unknown action: {action!r}")
 
@@ -393,17 +398,46 @@ def build_server() -> MCPServer:
             "Optional 'verify' (value/state/visible) on element actions runs "
             "a post-action check. 'on_error' controls failure handling: "
             "stop (default), continue, or abort.\n\n"
+            "Wait steps (wait_for_*) are self-verifying: when the condition "
+            "is not met within the timeout the step is marked failed (with "
+            "an error naming the unmet condition) instead of returning a "
+            "'successful' wait whose result was false.\n\n"
+            "Dynamic refs: an element action or wait_for_element step may "
+            "declare 'as': 'name' to capture its element's ref; later steps "
+            "reference it as 'ref': '$name' — this is how you act on UI "
+            "created by an earlier step (dialogs opened mid-batch) in ONE "
+            "call.\n\n"
+            "Batch-level params: auto_verify (default false — element "
+            "actions run the same readback verification as act and fail on "
+            "mismatch), verify_focus (default true — input steps fail unless "
+            "this window is foreground; SendInput goes to whatever has "
+            "focus), capture_reuse (default true — one tree walk serves all "
+            "step re-locations; the provider still verifies liveness).\n\n"
             "Returns per-step status (success/failed/verification_failed/"
-            "skipped), action_ok, and verification results."
+            "skipped), action_ok, verification results, delivered_to for "
+            "input steps, and captured names."
         ),
         annotations=_WR,
     )
     @_keep_error_text
     def batch(
-        window_id: str, steps: str, on_error: str = "stop"
+        window_id: str,
+        steps: str,
+        on_error: str = "stop",
+        auto_verify: bool = False,
+        verify_focus: bool = True,
+        capture_reuse: bool = True,
     ) -> list[TextContent | ImageContent]:
         parsed = json.loads(steps)
-        return _text(_window(window_id).batch(parsed, on_error=on_error))
+        return _text(
+            _window(window_id).batch(
+                parsed,
+                on_error=on_error,
+                auto_verify=auto_verify,
+                verify_focus=verify_focus,
+                capture_reuse=capture_reuse,
+            )
+        )
 
     @server.tool(
         description=(
@@ -465,8 +499,6 @@ def build_server() -> MCPServer:
         elif condition == "hidden":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             ok = _window(window_id).wait_for_hidden(
                 ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
             )
@@ -474,8 +506,6 @@ def build_server() -> MCPServer:
         elif condition == "enabled":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             ok = _window(window_id).wait_for_enabled(
                 ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
             )
@@ -483,8 +513,6 @@ def build_server() -> MCPServer:
         elif condition == "state":
             assert window_id is not None and ref is not None and state is not None
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             ok = _window(window_id).wait_for_state(
                 ElementHandle(_window(window_id), el), state, timeout=timeout, interval=interval
             )
@@ -497,8 +525,6 @@ def build_server() -> MCPServer:
                 and to_state is not None
             )
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             ok = _window(window_id).wait_for_state_change(
                 ElementHandle(_window(window_id), el),
                 from_state,
@@ -510,8 +536,6 @@ def build_server() -> MCPServer:
         elif condition == "value":
             assert window_id is not None and ref is not None and expected is not None
             el = d.state.get_element(ref)
-            from python_computer_use.core.desktop import ElementHandle
-
             ok = _window(window_id).wait_for_value(
                 ElementHandle(_window(window_id), el), expected, timeout=timeout, interval=interval
             )
@@ -568,8 +592,6 @@ def build_server() -> MCPServer:
         state: str | None = None,
     ) -> list[TextContent | ImageContent]:
         el = _d().state.get_element(ref)
-        from python_computer_use.core.desktop import ElementHandle
-
         handle = ElementHandle(_window(window_id), el)
         w = _window(window_id)
         if check == "value":

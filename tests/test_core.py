@@ -18,6 +18,7 @@ from python_computer_use.core.types import (
 from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
+    ProviderError,
     StaleRefError,
 )
 
@@ -100,6 +101,18 @@ class FakeProvider(DesktopProvider):
                     patterns=("toggle",),
                     states=("unchecked",),
                 ),
+                Element(
+                    "x",
+                    "edit",
+                    "Title",
+                    "edtTitle",
+                    True,
+                    Rect(10, 70, 300, 20),
+                    None,
+                    "w2",
+                    ("edit", "Title", "edtTitle"),
+                    patterns=("value",),
+                ),
             ],
         }
         self.calls: list[tuple] = []
@@ -108,6 +121,23 @@ class FakeProvider(DesktopProvider):
         self.chk_states = None  # None -> fixture default; else used verbatim
         self.w2_active = False
         self.window_gone = False
+        # Verification-test switches:
+        # stored value-pattern values, keyed by element identity
+        self.values: dict[tuple, str] = {}
+        # when set, set_value stores this instead of the requested value
+        self.set_value_override: str | None = None
+        # when True, toggle/select/expand/collapse actually flip states
+        self.mutate_states = False
+        # when True, toggle removes the checkbox from the tree (element gone)
+        self.drop_chk_on_toggle = False
+        # when True, get_value raises ProviderError (readback failure)
+        self.fail_get_value = False
+        # when True, type_text moves focus from w1 to w2
+        self.switch_focus_on_type = False
+        # number of capture_tree calls (for capture-reuse assertions)
+        self.capture_count = 0
+        # when True, capture_tree includes a button that "appears" late
+        self.show_late_btn = False
 
     @property
     def platform_name(self) -> str:
@@ -142,6 +172,7 @@ class FakeProvider(DesktopProvider):
 
     def capture_tree(self, window_id, **_kw):
         # return fresh copies so ref assignment doesn't mutate the fixture
+        self.capture_count += 1
         copies = []
         for e in self.tree[window_id]:
             enabled = e.enabled
@@ -168,6 +199,20 @@ class FakeProvider(DesktopProvider):
                     offscreen=e.offscreen,
                 )
             )
+        if self.show_late_btn:
+            late = Element(
+                "",
+                "button",
+                "Late",
+                "lateBtn",
+                True,
+                Rect(10, 100, 60, 20),
+                None,
+                window_id,
+                ("button", "Late", "lateBtn"),
+            )
+            late._parent = next(e for e in copies if e.role == "window")
+            copies.append(late)
         # Mirror the real provider: link children to their parent object
         # before refs exist; StateManager resolves _parent in a second pass.
         for c in copies:
@@ -180,22 +225,42 @@ class FakeProvider(DesktopProvider):
 
     def set_value(self, element, value):
         self.calls.append(("set_value", element.identity, value))
+        if "value" in element.patterns:
+            self.values[element.identity] = (
+                self.set_value_override if self.set_value_override is not None else value
+            )
 
     def get_value(self, element):
         self.calls.append(("get_value", element.identity))
+        if self.fail_get_value:
+            raise ProviderError("boom")
+        if "value" in element.patterns:
+            return self.values.get(element.identity, "")
         return "fake-value"
 
     def toggle(self, element):
         self.calls.append(("toggle", element.identity))
+        if self.drop_chk_on_toggle:
+            self.tree["w2"] = [
+                e for e in self.tree["w2"] if e.identity != ("checkbox", "Gridlines", "chkGrid")
+            ]
+        if self.mutate_states:
+            self.chk_states = ("unchecked",) if "checked" in element.states else ("checked",)
 
     def select(self, element):
         self.calls.append(("select", element.identity))
+        if self.mutate_states:
+            self.chk_states = ("selected",)
 
     def expand(self, element):
         self.calls.append(("expand", element.identity))
+        if self.mutate_states:
+            self.chk_states = ("expanded",)
 
     def collapse(self, element):
         self.calls.append(("collapse", element.identity))
+        if self.mutate_states:
+            self.chk_states = ("collapsed",)
 
     def get_children(self, element):
         self.calls.append(("get_children", element.identity))
@@ -243,6 +308,12 @@ class FakeProvider(DesktopProvider):
 
     def type_text(self, text):
         self.calls.append(("type_text", text))
+        if self.switch_focus_on_type:
+            for wid, active in (("w1", False), ("w2", True)):
+                w = self.windows[wid]
+                self.windows[wid] = WindowInfo(
+                    w.window_id, w.title, w.process_name, w.rect, active, w.is_visible
+                )
 
     def press_key(self, key):
         self.calls.append(("press_key", key))
@@ -267,11 +338,11 @@ class CoreTests(unittest.TestCase):
         excel = self.desktop.connect("Excel")
         result = excel.observe()
         self.assertTrue(result["snapshot_id"].startswith("snap_"))
-        self.assertEqual(result["element_count"], 4)
+        self.assertEqual(result["element_count"], 5)
         names = [e["name"] for e in result["elements"]]
         self.assertIn("Save", names)
         refs = [e["ref"] for e in result["elements"]]
-        self.assertEqual(len(set(refs)), 4)
+        self.assertEqual(len(set(refs)), 5)
         chk = next(e for e in result["elements"] if e["role"] == "checkbox")
         self.assertEqual(chk["patterns"], ["toggle"])
         self.assertEqual(chk["states"], ["unchecked"])
@@ -386,6 +457,384 @@ class CoreTests(unittest.TestCase):
         excel = self.desktop.connect("Excel")
         handle = excel.find(role="button", name="Save")
         self.assertTrue(excel.verify_visible(handle))
+
+    # ── self-verification: activate ──────────────────────────────────
+
+    def test_activate_reports_focus_verification(self):
+        excel = self.desktop.connect("Excel")
+        res = excel.activate(timeout=0.2)
+        self.assertFalse(res["active"])
+        self.assertEqual(res["window_id"], "w2")
+        self.desktop.provider.w2_active = True
+        self.assertTrue(excel.activate(timeout=0.2)["active"])
+
+    # ── self-verification: element actions ───────────────────────────
+
+    def test_verified_toggle_fails_without_state_change(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="checkbox", name="Gridlines")
+        res = excel.verified_element_action("toggle", handle)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["verification"]["performed"])
+        self.assertFalse(res["verification"]["passed"])
+        self.assertIn("unchanged", res["verification"]["detail"])
+
+    def test_verified_toggle_passes_on_state_change(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.mutate_states = True
+        handle = excel.find(role="checkbox", name="Gridlines")
+        res = excel.verified_element_action("toggle", handle)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verification"]["passed"])
+        self.assertEqual(res["verification"]["after"], ["checked"])
+
+    def test_verified_select_expand_collapse_pass_on_goal_state(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.mutate_states = True
+        handle = excel.find(role="checkbox", name="Gridlines")
+        for action, state in (
+            ("select", "selected"),
+            ("expand", "expanded"),
+            ("collapse", "collapsed"),
+        ):
+            res = excel.verified_element_action(action, handle)
+            self.assertTrue(res["ok"], action)
+            self.assertTrue(res["verification"]["passed"], action)
+            self.assertIn(state, res["verification"]["after"], action)
+
+    def test_verified_select_unverifiable_without_state_reporting(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="checkbox", name="Gridlines")
+        res = excel.verified_element_action("select", handle)
+        self.assertFalse(res["verification"]["performed"])
+        self.assertTrue(res["ok"])
+
+    def test_verified_set_value_readback_pass_and_fail(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("set_value", handle, value="hello")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verification"]["performed"])
+        self.assertTrue(res["verification"]["passed"])
+        self.desktop.provider.set_value_override = "mangled"
+        res = excel.verified_element_action("set_value", handle, value="hello")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["verification"]["passed"])
+        self.assertIn("mangled", res["verification"]["detail"])
+
+    def test_verified_set_value_skipped_without_value_pattern(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        res = excel.verified_element_action("set_value", handle, value="x")
+        self.assertFalse(res["verification"]["performed"])
+        self.assertTrue(res["ok"])
+
+    def test_verified_click_reports_unverifiable(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["verification"]["performed"])
+        self.assertIn("cannot be verified", res["verification"]["detail"])
+
+    def test_verify_element_effect_reports_gone_element(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        res = excel._verify_element_effect("toggle", chk, chk.element, None, None)
+        self.assertFalse(res["performed"])
+        self.assertFalse(res["passed"])
+        self.assertIn("no longer present", res["detail"])
+        self.assertIsNone(res["after"])
+
+    def test_verified_element_action_validates_args(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        with self.assertRaises(ValueError):
+            excel.verified_element_action("set_value", handle)
+        with self.assertRaises(ValueError):
+            excel.verified_element_action("bogus", handle)
+
+    def test_verified_action_when_element_goes_away(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="checkbox", name="Gridlines")
+        self.desktop.provider.drop_chk_on_toggle = True
+        res = excel.verified_element_action("toggle", handle)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["verification"]["performed"])
+        self.assertIsNone(res["verification"]["after"])
+        self.assertIn("no longer present", res["verification"]["detail"])
+
+    def test_verified_toggle_unverifiable_without_state_reporting(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        res = excel.verified_element_action("toggle", handle)
+        self.assertFalse(res["verification"]["performed"])
+        self.assertTrue(res["ok"])
+
+    def test_verified_set_value_readback_failure_reported(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        self.desktop.provider.fail_get_value = True
+        res = excel.verified_element_action("set_value", handle, value="hi")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["verification"]["performed"])
+        self.assertFalse(res["verification"]["passed"])
+        self.assertIn("readback failed", res["verification"]["detail"])
+
+    # ── self-verification: batch wait steps ──────────────────────────
+
+    def test_batch_wait_unmet_condition_fails_step(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "wait_for_active", "timeout": 0.2}])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failed_steps"], 1)
+        self.assertFalse(result["results"][0]["active"])
+        self.assertIn("wait condition not met", result["results"][0]["error"])
+        self.assertIn("active=false", result["results"][0]["error"])
+
+    def test_batch_wait_met_condition_still_succeeds(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "wait_for_stable", "timeout": 1.0, "settle": 0.1}])
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["stable"])
+
+    # ── batch A: capture reuse ───────────────────────────────────────
+
+    def test_batch_capture_reuse_single_walk(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        steps = [
+            {"action": "set_value", "ref": ref, "value": "a"},
+            {"action": "get_value", "ref": ref},
+            {"action": "toggle", "ref": ref},
+        ]
+        before = self.desktop.provider.capture_count
+        result = notepad.batch(steps)
+        after = self.desktop.provider.capture_count
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(after - before, 1)
+
+    def test_batch_capture_reuse_disabled_walks_per_step(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        steps = [
+            {"action": "set_value", "ref": ref, "value": "a"},
+            {"action": "set_value", "ref": ref, "value": "b"},
+            {"action": "set_value", "ref": ref, "value": "c"},
+        ]
+        before = self.desktop.provider.capture_count
+        result = notepad.batch(steps, capture_reuse=False)
+        after = self.desktop.provider.capture_count
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(after - before, 3)
+
+    # ── batch C: focus check + auto_verify ───────────────────────────
+
+    def test_batch_input_fails_when_window_not_foreground(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "type_text", "text": "hi"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["results"][0]["action_ok"])
+        self.assertIn("input would be delivered", result["results"][0]["error"])
+        self.assertNotIn(("type_text", "hi"), self.desktop.provider.calls)
+
+    def test_batch_input_reports_delivered_to_when_active(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "type_text", "text": "hi"}])
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w1")
+
+    def test_batch_input_focus_check_opt_out(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [{"action": "type_text", "text": "hi"}],
+            verify_focus=False,
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertNotIn("delivered_to", result["results"][0])
+        self.assertIn(("type_text", "hi"), self.desktop.provider.calls)
+
+    def test_batch_auto_verify_fails_without_state_change(self):
+        excel = self.desktop.connect("Excel")
+        chk = excel.find(role="checkbox", name="Gridlines")
+        result = excel.batch(
+            [{"action": "toggle", "ref": chk.element.ref}],
+            auto_verify=True,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["results"][0]["status"], "verification_failed")
+        self.assertTrue(result["results"][0]["verification"]["performed"])
+        self.assertFalse(result["results"][0]["verification"]["passed"])
+
+    def test_batch_auto_verify_passes_on_state_change(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.mutate_states = True
+        chk = excel.find(role="checkbox", name="Gridlines")
+        result = excel.batch(
+            [{"action": "toggle", "ref": chk.element.ref}],
+            auto_verify=True,
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+
+    def test_batch_auto_verify_set_value_readback(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        result = excel.batch(
+            [{"action": "set_value", "ref": handle.element.ref, "value": "hello"}],
+            auto_verify=True,
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+
+    # ── batch B: dynamic refs ────────────────────────────────────────
+
+    def test_batch_as_capture_and_dollar_ref(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        result = excel.batch(
+            [
+                {"action": "click_element", "ref": handle.element.ref, "as": "save"},
+                {"action": "get_value", "ref": "$save"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][0]["captured"], "save")
+        self.assertEqual(result["results"][1]["value"], "fake-value")
+        self.assertIn(("get_value", ("button", "Save", "FileSave")), self.desktop.provider.calls)
+
+    def test_batch_dynamic_ref_from_mid_batch_element(self):
+        import threading
+
+        excel = self.desktop.connect("Excel")
+        save = excel.find(role="button", name="Save")
+        provider = self.desktop.provider
+        steps = [
+            {"action": "get_value", "ref": save.element.ref},
+            {
+                "action": "wait_for_element",
+                "role": "button",
+                "name": "Late",
+                "timeout": 2.0,
+                "as": "late",
+            },
+            {"action": "click_element", "ref": "$late"},
+        ]
+        timer = threading.Timer(0.2, lambda: setattr(provider, "show_late_btn", True))
+        timer.start()
+        try:
+            result = excel.batch(steps)
+        finally:
+            timer.cancel()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][1]["captured"], "late")
+        self.assertIn(("click_element", ("button", "Late", "lateBtn")), provider.calls)
+
+    def test_batch_unknown_capture_name_fails_step(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "click_element", "ref": "$nope"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["results"][0].get("action_ok"))
+        self.assertIn("unknown capture '$nope'", result["results"][0]["error"])
+
+    def test_batch_as_validation(self):
+        excel = self.desktop.connect("Excel")
+        save = excel.find(role="button", name="Save")
+        result = excel.batch(
+            [
+                {"action": "click_element", "ref": save.element.ref, "as": "9bad"},
+                {"action": "type_text", "text": "x", "as": "nope"},
+            ]
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(result["validation_errors"]), 2)
+
+    def test_batch_as_on_wait_for_element(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {
+                    "action": "wait_for_element",
+                    "role": "button",
+                    "name": "Save",
+                    "timeout": 1.0,
+                    "as": "save",
+                },
+                {"action": "verify_visible", "ref": "$save"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][1]["verified"])
+
+    # ── batch D: snapshot pinning ────────────────────────────────────
+
+    def test_state_pin_protects_from_eviction(self):
+        sm = StateManager(max_snapshots=2)
+
+        def el(name):
+            return Element("", "button", name, "", True, Rect(0, 0, 1, 1), None, "w1")
+
+        s1 = sm.new_snapshot("w1", [el("b1")])
+        sm.pin(s1.snapshot_id)
+        sm.new_snapshot("w1", [el("b2")])
+        sm.new_snapshot("w1", [el("b3")])
+        self.assertIn(s1.snapshot_id, sm._snapshots)
+        self.assertIsNotNone(sm.get_element(s1.elements[0].ref))
+        sm.unpin(s1.snapshot_id)
+        sm.new_snapshot("w1", [el("b4")])
+        self.assertNotIn(s1.snapshot_id, sm._snapshots)
+        with self.assertRaises(StaleRefError):
+            sm.get_element(s1.elements[0].ref)
+
+    def test_state_pin_prevents_infinite_eviction_loop(self):
+        sm = StateManager(max_snapshots=1)
+        s1 = sm.new_snapshot("w1", [])
+        sm.pin(s1.snapshot_id)
+        sm.new_snapshot("w1", [])
+        sm.new_snapshot("w1", [])
+        self.assertEqual(len(sm._snapshots), 1)
+        self.assertIn(s1.snapshot_id, sm._snapshots)
+
+    def test_state_pin_protects_from_age_expiry(self):
+        sm = StateManager(max_age=100.0)
+        snap = sm.new_snapshot(
+            "w1", [Element("", "button", "b", "", True, Rect(0, 0, 1, 1), None, "w1")]
+        )
+        ref = snap.elements[0].ref
+        snap.created_at -= 1000
+        sm.pin(snap.snapshot_id)
+        sm.new_snapshot("w1", [])  # triggers _expire; pinned must survive
+        self.assertIn(snap.snapshot_id, sm._snapshots)
+        self.assertIsNotNone(sm.get_element(ref))
+        sm.unpin(snap.snapshot_id)
+        sm.new_snapshot("w1", [])
+        self.assertNotIn(snap.snapshot_id, sm._snapshots)
+
+    def test_snapshot_id_of(self):
+        sm = StateManager()
+        snap = sm.new_snapshot(
+            "w1", [Element("", "button", "b", "", True, Rect(0, 0, 1, 1), None, "w1")]
+        )
+        self.assertEqual(sm.snapshot_id_of(snap.elements[0].ref), snap.snapshot_id)
+        self.assertIsNone(sm.snapshot_id_of("e9999"))
+
+    def test_batch_pins_entry_snapshot_across_evictions(self):
+        desktop = Desktop(FakeProvider())
+        desktop._state = StateManager(max_snapshots=2)
+        excel = desktop.connect("Excel")
+        save = excel.find(role="button", name="Save")
+        steps = [
+            {"action": "get_value", "ref": save.element.ref},
+            {"action": "observe"},
+            {"action": "observe"},
+            {"action": "observe"},
+            {"action": "get_value", "ref": save.element.ref},
+        ]
+        result = excel.batch(steps, capture_reuse=False)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][4]["value"], "fake-value")
 
     def test_batch(self):
         notepad = self.desktop.connect("Notepad")
@@ -739,14 +1188,6 @@ class CoreTests(unittest.TestCase):
         self.assertIn("button", repr(handle))
         self.assertIn("Save", repr(handle))
 
-    def test_click_ref(self):
-        excel = self.desktop.connect("Excel")
-        handle = excel.find(role="button", name="Save")
-        excel.click_ref(handle.element.ref)
-        self.assertIn(
-            ("click_element", ("button", "Save", "FileSave")), self.desktop.provider.calls
-        )
-
     def test_window_screenshot(self):
         excel = self.desktop.connect("Excel")
         shot = excel.screenshot()
@@ -826,13 +1267,6 @@ class CoreTests(unittest.TestCase):
         shot = self.desktop.screenshot()
         self.assertEqual(shot.png_bytes, b"png")
         self.assertEqual(shot.width, 800)
-
-    def test_state_prune(self):
-        sm = StateManager()
-        snap = sm.new_snapshot("w1", [])
-        snap.created_at -= 1000
-        sm.prune(max_age=300)
-        self.assertNotIn(snap.snapshot_id, sm._snapshots)
 
     def test_wait_until(self):
         excel = self.desktop.connect("Excel")

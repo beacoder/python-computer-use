@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from python_computer_use.core.desktop import Desktop
-from python_computer_use.core.types import Rect
+from python_computer_use.core.types import Rect, WindowInfo
 from python_computer_use.mcp import server as mcp_server
 from tests.test_core import FakeProvider
 
@@ -185,6 +185,74 @@ class McpServerTests(unittest.TestCase):
         self._call("act", action="hotkey", keys=["ctrl", "s"])
         self.assertIn(("hotkey", ("ctrl", "s")), self.desktop.provider.calls)
 
+    # ── act self-verification ────────────────────────────────────────
+
+    def test_activate_window_reports_verified_focus(self):
+        result = self._call("activate_window", window_id="w2", timeout=0.2)
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(payload["active"])
+        self.desktop.provider.w2_active = True
+        result = self._call("activate_window", window_id="w2", timeout=0.2)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["active"])
+
+    def test_act_set_value_readback_passes(self):
+        found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("act", action="set_value", window_id="w2", ref=ref, value="hi")
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["verification"]["performed"])
+        self.assertTrue(payload["verification"]["passed"])
+
+    def test_act_toggle_reports_verification_failure(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("act", action="toggle", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["verification"]["performed"])
+        self.assertFalse(payload["verification"]["passed"])
+
+    def test_act_input_refused_when_target_not_foreground(self):
+        result = self._call("act", action="type_text", text="hi", window_id="w2")
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertIn("NOT the foreground", payload["error"])
+        self.assertEqual(payload["foreground"]["window_id"], "w1")
+
+    def test_act_input_refused_when_no_active_window(self):
+        w1 = self.desktop.provider.windows["w1"]
+        self.desktop.provider.windows["w1"] = WindowInfo(
+            w1.window_id, w1.title, w1.process_name, w1.rect, False, w1.is_visible
+        )
+        result = self._call("act", action="type_text", text="hi", window_id="w1")
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertIn("no active window", payload["error"])
+
+    def test_act_input_reports_delivered_to(self):
+        result = self._call("act", action="type_text", text="hi")
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["delivered_to"]["window_id"], "w1")
+
+    def test_act_input_reports_focus_change(self):
+        self.desktop.provider.switch_focus_on_type = True
+        result = self._call("act", action="type_text", text="hi")
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["focus_changed_to"]["window_id"], "w2")
+
     def test_act_unknown_action_errors(self):
         result = self._call("act", action="bogus")
         self.assertTrue(result.is_error)
@@ -207,6 +275,41 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(parsed["results"][0]["action_ok"])
         self.assertTrue(parsed["results"][1]["action_ok"])
         self.assertEqual(parsed["results"][1]["value"], "fake-value")
+
+    def test_batch_auto_verify_param(self):
+        found = self._call("observe", window_id="w2", mode="find", role="checkbox")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        steps = json.dumps([{"action": "toggle", "ref": ref}])
+        result = self._call("batch", window_id="w2", steps=steps, auto_verify=True)
+        self.assertFalse(result.is_error)
+        parsed = json.loads(result.content[0].text)
+        self.assertEqual(parsed["status"], "failed")
+        self.assertEqual(parsed["results"][0]["status"], "verification_failed")
+        self.assertTrue(parsed["results"][0]["verification"]["performed"])
+
+    def test_batch_dynamic_refs_via_mcp(self):
+        found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        steps = json.dumps(
+            [
+                {"action": "click_element", "ref": ref, "as": "save"},
+                {"action": "get_value", "ref": "$save"},
+            ]
+        )
+        result = self._call("batch", window_id="w2", steps=steps)
+        self.assertFalse(result.is_error)
+        parsed = json.loads(result.content[0].text)
+        self.assertEqual(parsed["status"], "success")
+        self.assertEqual(parsed["results"][0]["captured"], "save")
+        self.assertEqual(parsed["results"][1]["value"], "fake-value")
+
+    def test_batch_input_focus_enforced(self):
+        steps = json.dumps([{"action": "type_text", "text": "hi"}])
+        result = self._call("batch", window_id="w2", steps=steps)
+        self.assertFalse(result.is_error)
+        parsed = json.loads(result.content[0].text)
+        self.assertEqual(parsed["status"], "failed")
+        self.assertIn("input would be delivered", parsed["results"][0]["error"])
 
     # ── wait ─────────────────────────────────────────────────────────
 

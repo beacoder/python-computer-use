@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import time
+from collections.abc import Callable
 
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.state import StateManager
@@ -92,20 +94,60 @@ _BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
 )
 _VALID_VERIFY_TYPES = frozenset({"value", "state", "visible"})
 _VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
+# Steps that produce exactly one element, so their ref can be captured via
+# 'as' and referenced by later steps as "$name".
+_AS_CAPABLE_ACTIONS = _BATCH_ELEMENT_ACTIONS | {"wait_for_element"}
+# Batch wait steps report their condition outcome under these keys; a False
+# value means the condition was NOT met within the timeout, which must mark
+# the step failed instead of returning a silently "successful" wait.
+_WAIT_RESULT_KEYS = (
+    "hidden",
+    "enabled",
+    "has_state",
+    "transitioned",
+    "value_matches",
+    "stable",
+    "active",
+)
+# States that are meaningful for toggle-style elements (toggle can flip any
+# of these; a tree-item toggle flips expanded/collapsed).
+_TOGGLE_STATES = frozenset({"checked", "unchecked", "indeterminate", "pressed"})
+_EXPAND_STATES = frozenset({"expanded", "collapsed"})
+# The single state each element action must produce for its verification to
+# pass (when the element exposes the relevant states at all).
+_ACT_GOAL_STATES = {"select": "selected", "expand": "expanded", "collapse": "collapsed"}
 
 
 class ElementHandle:
-    """A located element bound to a window. Actions re-resolve before acting."""
+    """A located element bound to a window. Actions re-resolve before acting.
 
-    def __init__(self, window: Window, element: Element) -> None:
+    ``capture`` optionally overrides how the element is re-located: a
+    zero-arg-or-fresh-keyword callable returning ``list[Element]``. Batch
+    execution passes a cache-backed capture here so repeated actions in one
+    batch do not re-walk the whole UIA tree (the provider still re-locates
+    the live control by identity+RuntimeId at act time, so a cached tree
+    cannot cause acting on a gone element — it fails loudly instead).
+    """
+
+    def __init__(
+        self, window: Window, element: Element, capture: Callable[..., list[Element]] | None = None
+    ) -> None:
         self._window = window
         self._element = element
+        self._capture_fn = capture
 
     @property
     def element(self) -> Element:
         return self._element
 
-    def _resolved(self) -> Element:
+    def _resolved(self, fresh: bool = False) -> Element:
+        capture_fn = self._capture_fn
+        if capture_fn is not None:
+            return self._window._state.resolve(
+                self._element.ref,
+                self._window.window_id,
+                lambda: capture_fn(fresh=fresh),
+            )
         return self._window._state.resolve(
             self._element.ref,
             self._window.window_id,
@@ -166,8 +208,21 @@ class Window:
     def info(self) -> WindowInfo:
         return self._provider.get_window_info(self.window_id)
 
-    def activate(self) -> None:
+    def activate(self, *, timeout: float = 1.5, interval: float = 0.1) -> dict:
+        """Activate this window and verify the focus actually landed.
+
+        ``SetForegroundWindow`` can silently fail (Windows foreground-lock
+        rules, a modal dialog intercepting the call, another process stealing
+        focus right back), so the provider call returning without error does
+        NOT mean the window is focused. The returned dict reports whether the
+        window really became the foreground window within *timeout*; callers
+        must surface ``active: false`` instead of assuming success.
+
+        Returns ``{"window_id": ..., "active": bool}``.
+        """
         self._provider.activate_window(self.window_id)
+        active = self.wait_for_active(timeout=timeout, interval=interval)
+        return {"window_id": self.window_id, "active": active}
 
     def _capture(self) -> list[Element]:
         return self._provider.capture_tree(self.window_id).elements
@@ -237,9 +292,145 @@ class Window:
         )
         return [ElementHandle(self, e) for e in els]
 
-    def click_ref(self, ref: str) -> None:
-        el = self._state.get_element(ref)
-        ElementHandle(self, el).click()
+    def verified_element_action(
+        self, action: str, handle: ElementHandle, value: str | None = None
+    ) -> dict:
+        """Perform an element action, then verify its effect deterministically.
+
+        The UI tree is re-read after the action and compared against the
+        pre-action state, so a silently swallowed provider call (event was
+        delivered but the UI did not change) is reported as ``ok: false``
+        instead of passing unnoticed.
+
+        Per-action checks (all read back from the live UIA tree):
+        - ``set_value``: value-pattern readback must equal *value*. Skipped
+          (``performed: false``) when the element does not expose a value
+          pattern, since there is nothing to read back.
+        - ``toggle``: reported toggle/expand states must change.
+        - ``select``: element must report "selected" afterwards.
+        - ``expand`` / ``collapse``: element must report the target state.
+        - ``click_element``: side effects are not state-verifiable; the
+          element is only re-resolved and its presence reported.
+
+        Returns ``{"ok", "action", "ref", "verification"}`` where
+        ``verification`` is ``{"performed", "passed", "detail", "before",
+        "after"}``. ``ok`` is False only when a performed verification
+        failed; when no deterministic check exists, ``ok`` stays True and
+        ``performed`` is False so callers know the result is unverified.
+        """
+        before = handle._resolved()
+        if action == "click_element":
+            handle.click()
+        elif action == "set_value":
+            if value is None:
+                raise ValueError("set_value requires value")
+            handle.set_value(value)
+        elif action == "toggle":
+            handle.toggle()
+        elif action == "select":
+            handle.select()
+        elif action == "expand":
+            handle.expand()
+        elif action == "collapse":
+            handle.collapse()
+        else:
+            raise ValueError(f"Unknown element action: {action!r}")
+        try:
+            after = handle._resolved(fresh=True)
+        except (ProviderError, StaleRefError):
+            after = None
+        verification = self._verify_element_effect(action, handle, before, after, value)
+        return {
+            "ok": not (verification["performed"] and not verification["passed"]),
+            "action": action,
+            "ref": handle.element.ref,
+            "verification": verification,
+        }
+
+    def _verify_element_effect(
+        self,
+        action: str,
+        handle: ElementHandle,
+        before: Element,
+        after: Element | None,
+        value: str | None,
+    ) -> dict:
+        if after is None:
+            return {
+                "performed": False,
+                "passed": False,
+                "detail": (
+                    "element no longer present after action (it may have been "
+                    "removed or its container closed by the action itself)"
+                ),
+                "before": sorted(before.states),
+                "after": None,
+            }
+
+        def _result(performed: bool, passed: bool, detail: str) -> dict:
+            return {
+                "performed": performed,
+                "passed": passed,
+                "detail": detail,
+                "before": sorted(before.states),
+                "after": sorted(after.states),
+            }
+
+        if action == "set_value":
+            if "value" not in after.patterns:
+                return _result(
+                    False,
+                    False,
+                    "element has no value pattern; readback verification unavailable",
+                )
+            try:
+                actual = handle.get_value()
+            except (ProviderError, StaleRefError) as exc:
+                return _result(True, False, f"readback failed: {exc}")
+            return _result(
+                True,
+                actual == value,
+                f"value readback {actual!r} vs requested {value!r}",
+            )
+
+        if action == "toggle":
+            relevant = _TOGGLE_STATES | _EXPAND_STATES
+            performed = bool(relevant & set(before.states) or relevant & set(after.states))
+            if not performed:
+                return _result(
+                    False,
+                    False,
+                    "element reports no toggle/expand states; verification unavailable",
+                )
+            return _result(
+                True,
+                set(before.states) != set(after.states),
+                "toggle states changed"
+                if set(before.states) != set(after.states)
+                else "toggle states unchanged after toggle",
+            )
+
+        goal = _ACT_GOAL_STATES.get(action)
+        if goal is not None:
+            performed = goal in before.states or goal in after.states
+            if not performed:
+                return _result(
+                    False,
+                    False,
+                    f"element never reports {goal!r} state; verification unavailable",
+                )
+            return _result(
+                True,
+                goal in after.states,
+                f"state {goal!r} {'set' if goal in after.states else 'NOT set after action'}",
+            )
+
+        return _result(
+            False,
+            False,
+            "click effects cannot be verified by state readback; "
+            "use observe/verify for the expected outcome",
+        )
 
     def _handles(self, elements: list[Element]) -> list[ElementHandle]:
         """Register a batch of elements in ONE snapshot and bind handles.
@@ -531,17 +722,48 @@ class Window:
         except (ProviderError, StaleRefError):
             return False
 
-    def batch(self, steps: list[dict], *, on_error: str = "stop") -> dict:
+    def batch(
+        self,
+        steps: list[dict],
+        *,
+        on_error: str = "stop",
+        auto_verify: bool = False,
+        verify_focus: bool = True,
+        capture_reuse: bool = True,
+    ) -> dict:
         """Execute multiple actions in one call.
 
         Each step is a dict with keys:
           - ``action``: one of the supported batch actions (see below)
-          - ``ref``: element ref (for element actions/waits/verifies)
+          - ``ref``: element ref (for element actions/waits/verifies); may
+            be ``"$name"`` to reference an element captured by an earlier
+            step's ``as`` (dynamic refs for UI created mid-batch)
           - ``locator``: optional dict with role/name/automation_id to
             resolve an element at execution time instead of using a ref
           - ``id``: optional step identifier echoed in results
           - ``verify``: optional — verify_value/verify_state/verify_visible
             after the action and include the result in the output
+          - ``as``: optional name (element actions and wait_for_element
+            only) — capture the produced element's ref so later steps can
+            reference it as ``"$name"``
+
+        Batch-level parameters:
+          - ``auto_verify``: when True, element actions without an explicit
+            ``verify`` run the same deterministic readback verification as
+            the ``act`` tool (set_value readback, toggle state change, ...)
+            and the step becomes ``verification_failed`` on mismatch.
+          - ``verify_focus``: when True (default), input actions (type_text,
+            keypress, hotkey, clicks, ...) fail unless this window is the
+            foreground window — SendInput events go to whatever has focus,
+            and a wrong-focus batch silently types into the wrong app.
+          - ``capture_reuse``: when True (default), element re-location
+            within the batch reuses one captured tree instead of re-walking
+            the whole UIA tree per step. Safe: provider actions still
+            re-locate the live control by identity+RuntimeId, so a stale
+            cache fails loudly rather than acting on a gone element. When a
+            ref cannot be matched against the cache (element created
+            mid-batch), the resolver automatically retries with a fresh
+            capture. Per-step ``fresh_capture`` is implied by ``$name`` refs.
 
         Supported action categories:
 
@@ -590,11 +812,19 @@ class Window:
         - ``step``: index, ``id``: step id if provided, ``action``: action name
         - ``status``: success, failed, verification_failed, skipped
         - ``action_ok``: whether the action itself succeeded
-        - ``verification``: ``{"performed": bool, "passed": bool}`` if verify was requested
+        - ``verification``: ``{"performed": bool, "passed": bool}`` if verify
+          was requested or auto_verify produced a check
+        - ``delivered_to``: for input actions, the window that has focus
+        - ``captured``: the ``as`` name, when the step captured a ref
         - ``error``: error message if failed
         - ``value``: for get_value
         - ``image``: base64 PNG for screenshot
         - ``elements``: for observe
+
+        Wait steps (``wait_for_*``) are marked ``failed`` — and counted in
+        ``failed_steps`` — when their condition is not met within the timeout
+        (e.g. ``active: false``), instead of reporting a "successful" wait
+        that detected nothing.
         """
         if on_error not in _VALID_ON_ERROR:
             raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
@@ -609,45 +839,111 @@ class Window:
                 "validation_errors": errors,
             }
 
-        results: list[dict] = []
-        failed = 0
-        aborted = False
-        for i, step in enumerate(steps):
-            if aborted:
-                results.append(
-                    {
-                        "step": i,
-                        "id": step.get("id"),
-                        "action": step.get("action", ""),
-                        "status": "skipped",
-                    }
-                )
-                continue
-
-            result = self._execute_batch_step(i, step)
-            results.append(result)
-            if result["status"] != "success":
-                failed += 1
-                if on_error == "stop":
-                    break
-                elif on_error == "abort":
-                    aborted = True
-
-        completed = len(results)
-        skipped = sum(1 for r in results if r["status"] == "skipped")
-        if aborted:
-            status = "aborted"
-        elif failed > 0:
-            status = "failed"
-        else:
-            status = "success"
-        return {
-            "status": status,
-            "total_steps": len(steps),
-            "completed_steps": completed - skipped,
-            "failed_steps": failed,
-            "results": results,
+        ctx: dict = {
+            "captured": {},
+            "pinned": [],
+            "auto_verify": auto_verify,
+            "verify_focus": verify_focus,
+            "capture_reuse": capture_reuse,
+            "cache": {"elements": None},
         }
+
+        def capture_fn(fresh: bool = False) -> list[Element]:
+            if fresh or not capture_reuse or ctx["cache"]["elements"] is None:
+                ctx["cache"]["elements"] = self._capture()
+            return ctx["cache"]["elements"]
+
+        ctx["capture_fn"] = capture_fn
+
+        def pin_ref(ref) -> None:
+            if not ref or (isinstance(ref, str) and ref.startswith("$")):
+                return
+            sid = self._state.snapshot_id_of(ref)
+            if sid and sid not in ctx["pinned"]:
+                self._state.pin(sid)
+                ctx["pinned"].append(sid)
+
+        try:
+            for step in steps:
+                if isinstance(step, dict):
+                    for key in ("ref", "parent_ref"):
+                        pin_ref(step.get(key))
+
+            results: list[dict] = []
+            failed = 0
+            aborted = False
+            for i, step in enumerate(steps):
+                if aborted:
+                    results.append(
+                        {
+                            "step": i,
+                            "id": step.get("id"),
+                            "action": step.get("action", ""),
+                            "status": "skipped",
+                        }
+                    )
+                    continue
+
+                step, sub_error = self._substitute_captures(step, ctx["captured"])
+                if sub_error:
+                    result = {
+                        "step": i,
+                        "id": step.get("id") if isinstance(step, dict) else None,
+                        "action": step.get("action", "") if isinstance(step, dict) else "",
+                        "status": "failed",
+                        "action_ok": False,
+                        "error": sub_error,
+                    }
+                else:
+                    result = self._execute_batch_step(i, step, ctx)
+                results.append(result)
+                if result["status"] != "success":
+                    failed += 1
+                    if on_error == "stop":
+                        break
+                    elif on_error == "abort":
+                        aborted = True
+
+            completed = len(results)
+            skipped = sum(1 for r in results if r["status"] == "skipped")
+            if aborted:
+                status = "aborted"
+            elif failed > 0:
+                status = "failed"
+            else:
+                status = "success"
+            return {
+                "status": status,
+                "total_steps": len(steps),
+                "completed_steps": completed - skipped,
+                "failed_steps": failed,
+                "results": results,
+            }
+        finally:
+            for sid in ctx["pinned"]:
+                self._state.unpin(sid)
+
+    def _substitute_captures(self, step: dict, captured: dict[str, str]) -> tuple[dict, str | None]:
+        """Replace ``"$name"`` refs with refs captured by earlier ``as`` steps.
+
+        Returns the (possibly copied) step and an error message when the
+        reference is unknown. Never mutates the caller's step dict.
+        """
+        if not isinstance(step, dict):
+            return step, None
+        out = step
+        for key in ("ref", "parent_ref"):
+            val = step.get(key)
+            if isinstance(val, str) and val.startswith("$"):
+                ref = captured.get(val[1:])
+                if ref is None:
+                    return step, (
+                        f"unknown capture {val!r}: no earlier step declared 'as': {val[1:]!r}"
+                    )
+                if out is step:
+                    out = dict(step)
+                out[key] = ref
+        return out, None
 
     def _validate_batch_steps(self, steps: list[dict]) -> list[str]:
         """Pre-validate all steps before executing any. Returns list of error strings."""
@@ -692,14 +988,34 @@ class Window:
                 )
             if verify is not None and verify in ("value", "state") and "expected" not in step:
                 errors.append(f"step {i}: verify={verify!r} requires 'expected'")
+            as_name = step.get("as")
+            if as_name is not None:
+                if not isinstance(as_name, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", as_name
+                ):
+                    errors.append(f"step {i}: 'as' must be a valid identifier, got {as_name!r}")
+                if action not in _AS_CAPABLE_ACTIONS:
+                    errors.append(
+                        f"step {i}: 'as' is not supported for action {action!r} "
+                        f"(supported: {sorted(_AS_CAPABLE_ACTIONS)})"
+                    )
+            for key in ("ref", "parent_ref"):
+                val = step.get(key)
+                if (
+                    isinstance(val, str)
+                    and val.startswith("$")
+                    and not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val)
+                ):
+                    errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
         return errors
 
-    def _resolve_batch_ref(self, step: dict, action: str) -> ElementHandle:
+    def _resolve_batch_ref(self, step: dict, action: str, ctx: dict | None = None) -> ElementHandle:
         """Resolve a ref or locator to an ElementHandle for batch steps."""
         ref = step.get("ref")
         if ref:
             el = self._state.get_element(ref)
-            return ElementHandle(self, el)
+            capture = ctx["capture_fn"] if ctx else None
+            return ElementHandle(self, el, capture=capture)
         locator = step.get("locator")
         if locator:
             return self.find(
@@ -715,7 +1031,24 @@ class Window:
             )
         raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
 
-    def _execute_batch_step(self, i: int, step: dict) -> dict:
+    def _warm_ref(self, handle: ElementHandle, ctx: dict) -> None:
+        """Resolve the ref once up front so capture-cache misses retry fresh.
+
+        With capture reuse, a ref captured mid-batch (``as``) is not in the
+        cached tree yet; resolving it against the cache would raise
+        StaleRefError even though the element is live. Retrying after a
+        fresh capture fixes the mapping. Resolution only — the provider
+        still re-locates the live control at act time, so this can never
+        cause double-clicking: an exception here fails the step before any
+        action runs.
+        """
+        try:
+            handle._resolved()
+        except (ProviderError, StaleRefError):
+            ctx["capture_fn"](fresh=True)
+            handle._resolved(fresh=True)
+
+    def _execute_batch_step(self, i: int, step: dict, ctx: dict) -> dict:
         """Execute a single batch step and return its result dict."""
         action = step.get("action", "")
         step_id = step.get("id")
@@ -727,9 +1060,32 @@ class Window:
             "action_ok": False,
         }
         try:
-            self._run_batch_action(action, step, result)
+            self._run_batch_action(action, step, result, ctx)
             result["action_ok"] = True
+            # A wait step whose condition timed out is a failure, not a
+            # success: the booleans below are False exactly when the
+            # condition was not met, and treating that as "success" hides
+            # the very situation waits exist to detect.
+            unmet = [k for k in _WAIT_RESULT_KEYS if result.get(k) is False]
             result["status"] = "success"
+            as_name = step.get("as")
+            if as_name is not None:
+                handle = result.get("_handle")
+                if handle is None:
+                    result["status"] = "failed"
+                    result["error"] = (
+                        f"action {action!r} does not produce an element; 'as' cannot capture"
+                    )
+                else:
+                    ref = handle.element.ref
+                    ctx["captured"][as_name] = ref
+                    result["captured"] = as_name
+                    sid = self._state.snapshot_id_of(ref)
+                    if sid and sid not in ctx["pinned"]:
+                        self._state.pin(sid)
+                        ctx["pinned"].append(sid)
+            if result.pop("_auto_verify_failed", False) and result["status"] == "success":
+                result["status"] = "verification_failed"
             verify = step.get("verify")
             if verify:
                 handle = result.pop("_handle", None)
@@ -753,22 +1109,34 @@ class Window:
                 else:
                     result["verification"] = {"performed": False, "passed": False}
                     result["verification_error"] = "no element handle available for verify"
+            if unmet and result["status"] == "success":
+                result["status"] = "failed"
+                result["error"] = "wait condition not met within timeout: " + ", ".join(
+                    f"{k}=false" for k in unmet
+                )
         except Exception as exc:
             result["error"] = str(exc)
         result.pop("_handle", None)
         return result
 
-    def _run_batch_action(self, action: str, step: dict, result: dict) -> None:
+    def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
         """Dispatch a single batch action. May set keys on result."""
         if action in _BATCH_ELEMENT_ACTIONS:
-            handle = self._resolve_batch_ref(step, action)
+            handle = self._resolve_batch_ref(step, action, ctx)
+            if ctx.get("capture_reuse"):
+                self._warm_ref(handle, ctx)
             result["_handle"] = handle
-            if action == "click_element":
+            if action == "get_value":
+                result["value"] = handle.get_value()
+            elif ctx["auto_verify"] and "verify" not in step:
+                payload = self.verified_element_action(action, handle, value=step.get("value"))
+                result["verification"] = payload["verification"]
+                if not payload["ok"]:
+                    result["_auto_verify_failed"] = True
+            elif action == "click_element":
                 handle.click()
             elif action == "set_value":
                 handle.set_value(step["value"])
-            elif action == "get_value":
-                result["value"] = handle.get_value()
             elif action == "toggle":
                 handle.toggle()
             elif action == "select":
@@ -779,6 +1147,16 @@ class Window:
                 handle.collapse()
         elif action in _BATCH_INPUT_ACTIONS:
             desktop = self._desktop
+            if ctx["verify_focus"]:
+                active = desktop.get_active_window()
+                if active is None or active.window_id != self.window_id:
+                    raise ProviderError(
+                        "input would be delivered to "
+                        f"{active.title if active else 'no active window'!r}, "
+                        f"not this window ({self.title!r}); activate the target "
+                        "window first or set verify_focus=False"
+                    )
+                result["delivered_to"] = {"window_id": active.window_id, "title": active.title}
             if action == "type_text":
                 desktop.type_text(step["text"])
             elif action == "keypress":
@@ -814,25 +1192,25 @@ class Window:
                 result["_handle"] = handle
                 result["element"] = handle.element.to_dict()
             elif action == "wait_for_hidden":
-                handle = self._resolve_batch_ref(step, action)
+                handle = self._resolve_batch_ref(step, action, ctx)
                 result["hidden"] = self.wait_for_hidden(handle, timeout=timeout, interval=interval)
             elif action == "wait_for_enabled":
-                handle = self._resolve_batch_ref(step, action)
+                handle = self._resolve_batch_ref(step, action, ctx)
                 result["enabled"] = self.wait_for_enabled(
                     handle, timeout=timeout, interval=interval
                 )
             elif action == "wait_for_state":
-                handle = self._resolve_batch_ref(step, action)
+                handle = self._resolve_batch_ref(step, action, ctx)
                 result["has_state"] = self.wait_for_state(
                     handle, step["state"], timeout=timeout, interval=interval
                 )
             elif action == "wait_for_state_change":
-                handle = self._resolve_batch_ref(step, action)
+                handle = self._resolve_batch_ref(step, action, ctx)
                 result["transitioned"] = self.wait_for_state_change(
                     handle, step["from_state"], step["to_state"], timeout=timeout, interval=interval
                 )
             elif action == "wait_for_value":
-                handle = self._resolve_batch_ref(step, action)
+                handle = self._resolve_batch_ref(step, action, ctx)
                 result["value_matches"] = self.wait_for_value(
                     handle, step["expected"], timeout=timeout, interval=interval
                 )
@@ -861,7 +1239,7 @@ class Window:
                 result["snapshot_id"] = obs["snapshot_id"]
                 result["truncated"] = obs["truncated"]
         elif action in _BATCH_VERIFY_ACTIONS:
-            handle = self._resolve_batch_ref(step, action)
+            handle = self._resolve_batch_ref(step, action, ctx)
             result["_handle"] = handle
             if action == "verify_value":
                 result["verified"] = self.verify_value(handle, step["expected"])
@@ -952,6 +1330,19 @@ class Desktop:
         return _check()
 
     # --- Raw input / vision (desktop-level) --------------------------------
+
+    def focus_snapshot(self) -> dict | None:
+        """The window that would receive desktop-level keyboard/mouse input now.
+
+        Deterministic foreground check for input actions: SendInput events go
+        to whatever window currently has focus, which is frequently NOT the
+        window the caller intends (log windows, launchers and IME popups
+        steal focus). Returns ``{"window_id", "title"}`` or None.
+        """
+        info = self._provider.get_active_window()
+        if info is None:
+            return None
+        return {"window_id": info.window_id, "title": info.title}
 
     def screenshot(self, region: Rect | None = None) -> Screenshot:
         return self._provider.screenshot(region)

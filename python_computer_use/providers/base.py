@@ -194,8 +194,5 @@ class DesktopProvider(abc.ABC):
     @abc.abstractmethod
     def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None: ...
 
-    def get_screen_bounds(self) -> list[Rect]:
-        return [self.screenshot().rect]
-
     def to_dict(self) -> dict[str, Any]:
         return {"platform": self.platform_name}
