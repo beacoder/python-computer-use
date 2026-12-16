@@ -69,13 +69,36 @@ def _text(payload: Any) -> list[TextContent | ImageContent]:
 
 
 def _image(shot) -> list[TextContent | ImageContent]:
+    """Encode a screenshot as MCP content: the image plus a size/scale note.
+
+    The note tells the model the image may have been downscaled (max_width)
+    so it knows to crop a region when small text must be read, and that
+    click coordinates still live in the ``source`` (virtual-desktop) space,
+    not the image-pixel space.
+    """
+    meta = {
+        "image": {
+            "width": shot.image_width,
+            "height": shot.image_height,
+            "mime_type": shot.mime_type,
+            "scale": shot.scale,
+            "source": {"width": shot.rect.width, "height": shot.rect.height},
+        }
+    }
     return [
         ImageContent(
             type="image",
             data=base64.b64encode(shot.png_bytes).decode("ascii"),
-            mime_type="image/png",
-        )
+            mime_type=shot.mime_type,
+        ),
+        TextContent(type="text", text=json.dumps(meta)),
     ]
+
+
+# Default width cap for full-desktop and window captures. 2560px+ screenshots
+# are mostly wasted tokens (a 2560x1600 PNG can reach 5 MB on photo-heavy
+# pages) while 1600px still keeps ~14px UI text legible.
+_DEFAULT_MAX_WIDTH = 1600
 
 
 def _window(window_id: str):
@@ -145,16 +168,24 @@ def build_server() -> MCPServer:
             "SELF-VERIFIED: after the activate call the server polls the "
             "foreground window, because Windows can silently refuse to move "
             "focus (foreground lock, another window stealing it back). "
-            "Returns {ok, window_id, active}: ok=false means the window did "
-            "NOT become foreground within timeout — do not proceed with "
-            "keyboard input on the assumption that focus landed; re-activate "
-            "or investigate."
+            "Returns {ok, window_id, active, attempts, foreground}: ok=false "
+            "means the window did NOT become foreground within timeout — do "
+            "not proceed with keyboard input on the assumption that focus "
+            "landed; re-activate or investigate. The provider escalates "
+            "(AttachThreadInput / ALT tap / minimize+restore) and the server "
+            "retries up to 'attempts' times and requires the window to stay "
+            "foreground briefly (focus stolen right after landing counts as "
+            "a failure). 'foreground' names the window that actually has "
+            "focus, so a thief (snap assist, launcher, another app) is "
+            "visible in the result."
         ),
         annotations=_FOCUS,
     )
     @_keep_error_text
-    def activate_window(window_id: str, timeout: float = 1.5) -> list[TextContent | ImageContent]:
-        res = _window(window_id).activate(timeout=timeout)
+    def activate_window(
+        window_id: str, timeout: float = 1.5, attempts: int = 3
+    ) -> list[TextContent | ImageContent]:
+        res = _window(window_id).activate(timeout=timeout, attempts=attempts)
         return _text({"ok": res["active"], **res})
 
     # ── Agent-facing tools (5 tools) ─────────────────────────────────
@@ -177,13 +208,26 @@ def build_server() -> MCPServer:
             "list views).\n"
             "- mode='info': Get details for a single element by ref.\n"
             "- mode='screenshot': Capture the entire virtual desktop (all "
-            "monitors). Returns an image. Use when visual layout matters and "
-            "the accessibility tree doesn't capture what you need.\n"
+            "monitors). Returns an image plus a metadata block "
+            "{image: {width, height, mime_type, scale, source}}. Use when "
+            "visual layout matters and the accessibility tree doesn't "
+            "capture what you need.\n"
             "- mode='screenshot_window': Capture a specific window's current "
             "on-screen rect. Returns an image.\n"
             "- mode='screenshot_region': Capture an arbitrary screen region. "
             "Coordinates are virtual-desktop space (0,0 = primary monitor "
             "top-left; negative for left monitors) in physical pixels.\n\n"
+            "Image options (screenshot modes only):\n"
+            "- max_width: cap the encoded image width in pixels. Default "
+            "1600 for screenshot/screenshot_window, 0 (no cap) for "
+            "screenshot_region — to read small text, crop a region (native "
+            "resolution) instead of scaling the whole screen down. 0 = "
+            "never downscale.\n"
+            "- image_format: 'png' (default, lossless — best for UI text) or "
+            "'jpeg' (smaller for photo-heavy content).\n"
+            "- quality: JPEG quality 1-100 (default 85, ignored for png).\n"
+            "Click coordinates always use the source (virtual-desktop) "
+            "space, not the downscaled image pixels.\n\n"
             "When to use: Always observe before acting. If an action fails or "
             "the UI is unexpected, observe again."
         ),
@@ -204,16 +248,37 @@ def build_server() -> MCPServer:
         top: int | None = None,
         width: int | None = None,
         height: int | None = None,
+        max_width: int | None = None,
+        image_format: str = "png",
+        quality: int = 85,
     ) -> list[TextContent | ImageContent]:
+        mw = max_width if max_width is not None else 0
         if mode == "screenshot":
-            return _image(_d().screenshot())
+            if max_width is None:
+                mw = _DEFAULT_MAX_WIDTH
+            return _image(
+                _d().screenshot(None, max_width=mw, image_format=image_format, quality=quality)
+            )
         elif mode == "screenshot_window":
             assert window_id is not None
-            return _image(_window(window_id).screenshot())
+            if max_width is None:
+                mw = _DEFAULT_MAX_WIDTH
+            return _image(
+                _window(window_id).screenshot(
+                    max_width=mw, image_format=image_format, quality=quality
+                )
+            )
         elif mode == "screenshot_region":
             if left is None or top is None or width is None or height is None:
                 raise ValueError("screenshot_region requires left, top, width, height")
-            return _image(_d().screenshot(Rect(left, top, width, height)))
+            return _image(
+                _d().screenshot(
+                    Rect(left, top, width, height),
+                    max_width=mw,
+                    image_format=image_format,
+                    quality=quality,
+                )
+            )
         elif mode == "find":
             assert window_id is not None
             w = _window(window_id)
@@ -267,6 +332,11 @@ def build_server() -> MCPServer:
             "Input actions (operate on focused window; optional window_id "
             "verifies the target):\n"
             "- action='type_text': Type text into focused control (param: text)\n"
+            "- action='paste_text': Paste text via the clipboard (param: text). "
+            "Use this instead of type_text for URLs, paths, or any string "
+            "with punctuation when an IME may be active — type_text injects "
+            "per-character key events that CJK IMEs can drop or rewrite, "
+            "while paste_text delivers the exact string.\n"
             "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
             "(param: key)\n"
             "- action='hotkey': Press keys together (param: keys list, e.g. "
@@ -316,6 +386,7 @@ def build_server() -> MCPServer:
             return _text({"ok": True, "ref": ref, "value": val})
         elif action in (
             "type_text",
+            "paste_text",
             "keypress",
             "hotkey",
             "click",
@@ -339,7 +410,8 @@ def build_server() -> MCPServer:
                             f"window {window_id} is NOT the foreground window, so the "
                             "input would be delivered to "
                             f"{(focus or {}).get('title', 'no active window')!r}; "
-                            "activate the target window first or drop window_id"
+                            "re-activate the target window (activate_window) and retry, "
+                            "or drop window_id"
                         ),
                         "foreground": focus,
                     }
@@ -347,6 +419,9 @@ def build_server() -> MCPServer:
             if action == "type_text":
                 assert text is not None
                 d.type_text(text)
+            elif action == "paste_text":
+                assert text is not None
+                d.paste_text(text)
             elif action == "keypress":
                 assert key is not None
                 d.press_key(key)
@@ -389,7 +464,7 @@ def build_server() -> MCPServer:
             "first, then batch only when you know the full sequence.\n\n"
             "Each step is a JSON object with 'action' and action-specific "
             "params. Supported actions: click_element, set_value, get_value, "
-            "toggle, select, expand, collapse, type_text, keypress, hotkey, "
+            "toggle, select, expand, collapse, type_text, paste_text, keypress, hotkey, "
             "click, double_click, right_click, scroll, drag, wait_for_element, "
             "wait_for_hidden, wait_for_enabled, wait_for_state, "
             "wait_for_state_change, wait_for_value, wait_for_stable, "

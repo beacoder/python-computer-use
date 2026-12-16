@@ -130,6 +130,39 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(result.content[0].type, "image")
 
+    def test_observe_screenshot_defaults_to_1600_cap(self):
+        result = self._call("observe", mode="screenshot")
+        self.assertFalse(result.is_error)
+        self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 1600)
+        meta = json.loads(result.content[1].text)
+        self.assertEqual(meta["image"]["source"], {"width": 800, "height": 600})
+        self.assertEqual(meta["image"]["scale"], 1.0)
+
+    def test_observe_screenshot_region_unscaled_by_default(self):
+        self._call("observe", mode="screenshot_region", left=0, top=0, width=100, height=50)
+        self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 0)
+
+    def test_observe_screenshot_window_jpeg_and_max_width(self):
+        result = self._call(
+            "observe",
+            window_id="w2",
+            mode="screenshot_window",
+            image_format="jpeg",
+            max_width=500,
+            quality=60,
+        )
+        self.assertFalse(result.is_error)
+        self.assertEqual(result.content[0].mime_type, "image/jpeg")
+        opts = self.desktop.provider.screenshot_opts[-1]
+        self.assertEqual(opts, {"max_width": 500, "image_format": "jpeg", "quality": 60})
+        meta = json.loads(result.content[1].text)
+        self.assertAlmostEqual(meta["image"]["scale"], 0.5)
+        self.assertEqual(meta["image"]["width"], 500)
+
+    def test_observe_screenshot_explicit_zero_disables_cap(self):
+        self._call("observe", mode="screenshot", max_width=0)
+        self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 0)
+
     # ── act ──────────────────────────────────────────────────────────
 
     def test_act_click_element(self):
@@ -185,6 +218,11 @@ class McpServerTests(unittest.TestCase):
         self._call("act", action="hotkey", keys=["ctrl", "s"])
         self.assertIn(("hotkey", ("ctrl", "s")), self.desktop.provider.calls)
 
+    def test_act_paste_text(self):
+        result = self._call("act", action="paste_text", text="https://github.com/a-b/c")
+        self.assertFalse(result.is_error)
+        self.assertIn(("paste_text", "https://github.com/a-b/c"), self.desktop.provider.calls)
+
     # ── act self-verification ────────────────────────────────────────
 
     def test_activate_window_reports_verified_focus(self):
@@ -198,6 +236,15 @@ class McpServerTests(unittest.TestCase):
         payload = json.loads(result.content[0].text)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["active"])
+        self.assertEqual(payload["foreground"]["window_id"], "w2")
+
+    def test_activate_window_reports_attempts_and_thief(self):
+        result = self._call("activate_window", window_id="w2", timeout=0.05, attempts=2)
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["attempts"], 2)
+        self.assertEqual(payload["foreground"]["title"], "Notepad")
 
     def test_act_set_value_readback_passes(self):
         found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")

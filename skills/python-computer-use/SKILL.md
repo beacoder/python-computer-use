@@ -21,7 +21,11 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
 - `list_windows`: See every visible top-level window (ids, titles, process).
 - `get_active_window`: The current foreground window.
 - `activate_window`: Focus a window by `window_id` — do this before
-  element work so the app can settle.
+  element work so the app can settle. Self-verifying: returns
+  `{ok, active, attempts, foreground}` — `ok=false` means the window did
+  NOT become foreground (the provider escalates and retries, and requires
+  focus to stay put briefly); `foreground` names the window that really
+  has focus (snap assist / launcher / another app).
 
 ### Agent-Facing Tools (5 tools)
 
@@ -35,18 +39,25 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
   - `mode='screenshot'`: Full virtual desktop (all monitors).
   - `mode='screenshot_window'`: A specific window's on-screen rect.
   - `mode='screenshot_region'`: Arbitrary screen region.
+  - Image options for all three: `max_width` (downscale cap; default 1600
+    for desktop/window, 0 = native for region), `image_format`
+    (`png` default / `jpeg` for photo-heavy pages), `quality` (JPEG).
+    Results carry a `{image: {width, height, mime_type, scale, source}}`
+    block; click coordinates remain in source (virtual-desktop) space.
 - `act`: Perform a single atomic action. Use for uncertain interactions
   where you need to verify each step. Actions:
   - Element: `click_element`, `set_value`, `get_value`, `toggle`,
     `select`, `expand`, `collapse` (require `window_id` + `ref`).
-  - Input: `type_text`, `keypress`, `hotkey`, `click`, `double_click`,
-    `right_click`, `scroll`, `drag` (operate on focused window).
+  - Input: `type_text`, `paste_text`, `keypress`, `hotkey`, `click`,
+    `double_click`, `right_click`, `scroll`, `drag` (operate on focused
+    window). Use `paste_text` for URLs/paths/punctuation: `type_text` sends
+    per-character key events that an active CJK IME can drop or rewrite.
 - `batch`: Execute a sequence of known UI actions in one call. Use when
   the target elements and action sequence are already understood. Do not
   use it to explore an unfamiliar UI. Features:
   - Actions: element (`click_element`, `set_value`, `get_value`, `toggle`,
     `select`, `expand`, `collapse` — require `ref` or `locator`), input
-    (`type_text`, `keypress`, `hotkey`, `click`, `double_click`,
+    (`type_text`, `paste_text`, `keypress`, `hotkey`, `click`, `double_click`,
     `right_click`, `scroll`, `drag`), inline `wait_for_*` steps
     (self-verifying: on timeout the step is marked `failed`), plus
     `screenshot`, `observe`, and `verify_value`/`verify_state`/
@@ -169,6 +180,11 @@ Owner-drawn controls may expose nothing useful in the tree.
 4. `observe` mode='screenshot' again to verify the effect.
 ```
 
+Screenshot sizing: desktop/window captures are capped at 1600px wide by
+default. To read small UI text, do NOT raise the cap — crop the area with
+`mode='screenshot_region'` (regions are unscaled by default), which is
+both sharper and cheaper.
+
 ### Pattern E: Multi-Step Sequence (batch)
 
 When the full sequence is known:
@@ -202,7 +218,9 @@ DOM changes stale refs fast. Prefer the keyboard path:
 
 ```markdown
 1. `act` action='hotkey' (ctrl+t / ctrl+l) to reach the address bar.
-2. `act` action='type_text' the URL, then action='keypress' enter.
+2. `act` action='paste_text' the URL, then action='keypress' enter.
+   (paste_text, not type_text — an active IME swallows characters like `-`
+   and silently corrupts URLs.)
 3. `wait` condition='stable', then use screenshots for visual state.
 ```
 
@@ -230,3 +248,6 @@ possible.
 - **Respect the user's desktop**: this drives the REAL machine. Never close
   apps, discard documents, or click destructive buttons without the user's
   explicit instruction.
+- **Text with punctuation → `paste_text`**: URLs, file paths, code snippets
+  and anything containing `-`, `_`, `?`, `&` should be pasted, not typed by
+  key events, when a CJK IME may be active.

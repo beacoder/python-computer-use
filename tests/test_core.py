@@ -138,6 +138,11 @@ class FakeProvider(DesktopProvider):
         self.capture_count = 0
         # when True, capture_tree includes a button that "appears" late
         self.show_late_btn = False
+        # screenshot options received by the provider, in call order
+        self.screenshot_opts: list[dict] = []
+        # activate_window call count + "focus lands after N activations"
+        self.activate_calls = 0
+        self.activate_succeeds_after: int | None = None
 
     @property
     def platform_name(self) -> str:
@@ -147,6 +152,8 @@ class FakeProvider(DesktopProvider):
         return list(self.windows.values())
 
     def get_active_window(self):
+        if self.w2_active:
+            return self.get_window_info("w2")
         for w in self.windows.values():
             if w.is_active:
                 return w
@@ -169,6 +176,12 @@ class FakeProvider(DesktopProvider):
 
     def activate_window(self, window_id):
         self.calls.append(("activate", window_id))
+        self.activate_calls += 1
+        if (
+            self.activate_succeeds_after is not None
+            and self.activate_calls >= self.activate_succeeds_after
+        ):
+            self.w2_active = True
 
     def capture_tree(self, window_id, **_kw):
         # return fresh copies so ref assignment doesn't mutate the fixture
@@ -286,10 +299,17 @@ class FakeProvider(DesktopProvider):
             if e.role != "window"
         ]
 
-    def screenshot(self, region=None):
+    def screenshot(self, region=None, *, max_width=0, image_format="png", quality=85):
         self.calls.append(("screenshot", region))
+        self.screenshot_opts.append(
+            {"max_width": max_width, "image_format": image_format, "quality": quality}
+        )
         r = region or Rect(0, 0, 800, 600)
-        return Screenshot(b"png", r)
+        mime = "image/jpeg" if image_format in ("jpeg", "jpg") else "image/png"
+        scale = 1.0
+        if max_width and r.width > max_width:
+            scale = max_width / r.width
+        return Screenshot(b"png", r, mime_type=mime, scale=scale)
 
     def click(self, x, y, *, button="left"):
         self.calls.append(("click", x, y, button))
@@ -317,6 +337,9 @@ class FakeProvider(DesktopProvider):
 
     def press_key(self, key):
         self.calls.append(("press_key", key))
+
+    def paste_text(self, text):
+        self.calls.append(("paste_text", text))
 
     def scroll(self, x, y, *, dx=0, dy=0):
         self.calls.append(("scroll", x, y, dx, dy))
@@ -467,6 +490,59 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(res["window_id"], "w2")
         self.desktop.provider.w2_active = True
         self.assertTrue(excel.activate(timeout=0.2)["active"])
+
+    def test_activate_retries_until_focus_lands(self):
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        provider.activate_succeeds_after = 2
+        res = excel.activate(timeout=0.1, interval=0.01, attempts=3, stable_ms=0)
+        self.assertTrue(res["active"])
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(provider.activate_calls, 2)
+        self.assertEqual(res["foreground"]["window_id"], "w2")
+
+    def test_activate_failure_reports_attempts_and_foreground(self):
+        excel = self.desktop.connect("Excel")
+        res = excel.activate(timeout=0.05, interval=0.01, attempts=2, stable_ms=0)
+        self.assertFalse(res["active"])
+        self.assertEqual(res["attempts"], 2)
+        # w1 (Notepad) holds the focus in the fixture — the thief is named.
+        self.assertEqual(res["foreground"], {"window_id": "w1", "title": "Notepad"})
+
+    def test_activate_rejects_focus_stolen_during_settle(self):
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        provider.w2_active = True
+        real = provider.get_window_info
+        reads = {"n": 0}
+
+        def flaky(window_id):
+            info = real(window_id)
+            reads["n"] += 1
+            if window_id == "w2" and reads["n"] > 1:
+                return WindowInfo(
+                    info.window_id,
+                    info.title,
+                    info.process_name,
+                    info.rect,
+                    False,
+                    info.is_visible,
+                )
+            return info
+
+        provider.get_window_info = flaky
+        res = excel.activate(timeout=0.05, interval=0.01, attempts=2, stable_ms=100)
+        self.assertFalse(res["active"])
+        self.assertEqual(res["attempts"], 2)
+
+    def test_activate_validates_args(self):
+        excel = self.desktop.connect("Excel")
+        with self.assertRaises(ValueError):
+            excel.activate(attempts=0)
+        with self.assertRaises(ValueError):
+            excel.activate(stable_ms=-1)
+        with self.assertRaises(ValueError):
+            excel.activate(timeout=-1)
 
     # ── self-verification: element actions ───────────────────────────
 
@@ -1159,6 +1235,26 @@ class CoreTests(unittest.TestCase):
         self.assertIn("rect", result["results"][0])
         self.assertEqual(result["results"][0]["rect"]["width"], 800)
 
+    def test_batch_screenshot_image_options(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch(
+            [{"action": "screenshot", "max_width": 400, "image_format": "jpeg", "quality": 60}]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][0]["mime_type"], "image/jpeg")
+        self.assertAlmostEqual(result["results"][0]["scale"], 0.5)
+        self.assertEqual(
+            self.desktop.provider.screenshot_opts[-1],
+            {"max_width": 400, "image_format": "jpeg", "quality": 60},
+        )
+
+    def test_batch_paste_text(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "paste_text", "text": "https://a-b.example/x"}])
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w1")
+        self.assertIn(("paste_text", "https://a-b.example/x"), self.desktop.provider.calls)
+
     def test_retry(self):
         from python_computer_use.providers.base import retry
 
@@ -1199,6 +1295,33 @@ class CoreTests(unittest.TestCase):
     def test_desktop_screenshot_region(self):
         shot = self.desktop.screenshot(Rect(-50, 10, 200, 300))
         self.assertEqual(shot.rect, Rect(-50, 10, 200, 300))
+
+    def test_screenshot_forwards_image_options(self):
+        excel = self.desktop.connect("Excel")
+        shot = excel.screenshot(max_width=500, image_format="jpeg", quality=70)
+        self.assertEqual(
+            self.desktop.provider.screenshot_opts[-1],
+            {"max_width": 500, "image_format": "jpeg", "quality": 70},
+        )
+        # Downscaled image reports scale + source rect; coords stay in source space.
+        self.assertEqual(shot.mime_type, "image/jpeg")
+        self.assertAlmostEqual(shot.scale, 0.5)
+        self.assertEqual(shot.image_width, 500)
+        self.assertEqual(shot.rect, Rect(100, 100, 1000, 700))
+
+    def test_desktop_screenshot_forwards_image_options(self):
+        shot = self.desktop.screenshot(Rect(0, 0, 400, 200), max_width=200)
+        self.assertAlmostEqual(shot.scale, 0.5)
+        self.assertEqual(shot.image_width, 200)
+        self.assertEqual(shot.image_height, 100)
+        self.assertEqual(shot.rect, Rect(0, 0, 400, 200))
+        self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 200)
+
+    def test_paste_text_passthrough(self):
+        self.desktop.paste_text("https://github.com/a-b/c?x=1&y=2")
+        self.assertIn(
+            ("paste_text", "https://github.com/a-b/c?x=1&y=2"), self.desktop.provider.calls
+        )
 
     def test_wait_for_value(self):
         notepad = self.desktop.connect("Notepad")

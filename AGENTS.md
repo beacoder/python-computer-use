@@ -66,6 +66,15 @@ venv must exist at `./venv` or it cannot resolve imports.
   primary monitor top-left; negative for left monitors) in physical pixels
   (process is Per-Monitor-V2 DPI aware). See the docstring on
   `DesktopProvider.screenshot` for the canonical convention.
+  Optional `max_width` (0 = native), `image_format` (`png`|`jpeg`) and
+  `quality` control the encoded image; `Screenshot.scale` reports the ratio
+  and `Screenshot.rect` stays in virtual-desktop space. The MCP `observe`
+  tool caps full-desktop/window captures at 1600px wide by default and
+  leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
+- **IME-safe text input**: `paste_text()` puts the string on the clipboard
+  (saving/restoring the previous text) and sends Ctrl+V; `type_text()` uses
+  per-character `KEYEVENTF_UNICODE` events which an active CJK IME can drop
+  or rewrite (e.g. `-` vanishing from a URL).
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
   against a fresh tree and raises `StaleRefError` if gone. Batched elements

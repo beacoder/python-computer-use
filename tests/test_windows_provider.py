@@ -240,6 +240,50 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.assertEqual(shot.width, r.width)
         self.assertEqual(shot.height, r.height)
 
+    def test_screenshot_downscaled_png(self):
+        shot = self._run_with_timeout(
+            lambda: self.desktop.screenshot(max_width=320), label="screenshot_scaled_png"
+        )
+        self.assertTrue(shot.png_bytes.startswith(b"\x89PNG"))
+        self.assertEqual(shot.mime_type, "image/png")
+        if shot.rect.width > 320:
+            self.assertEqual(shot.image_width, 320)
+            self.assertAlmostEqual(shot.scale, 320 / shot.rect.width, places=3)
+            self.assertEqual(shot.image_height, round(shot.rect.height * 320 / shot.rect.width))
+
+    def test_screenshot_jpeg(self):
+        shot = self._run_with_timeout(
+            lambda: self.desktop.screenshot(max_width=640, image_format="jpeg", quality=70),
+            label="screenshot_jpeg",
+        )
+        self.assertEqual(shot.mime_type, "image/jpeg")
+        self.assertTrue(shot.png_bytes.startswith(b"\xff\xd8"))
+        self.assertLessEqual(shot.image_width, 640)
+
+    def test_screenshot_rejects_bad_format(self):
+        with self.assertRaises(ProviderError):
+            self.desktop.screenshot(image_format="bmp")
+        with self.assertRaises(ProviderError):
+            self.desktop.screenshot(quality=0)
+        with self.assertRaises(ProviderError):
+            self.desktop.screenshot(max_width=-1)
+
+    def test_paste_text(self):
+        try:
+            editor = self._run_with_timeout(
+                lambda: self.window.find(role="thumb", name="Text editor"), label="find"
+            )
+        except Exception as exc:
+            self.skipTest(f"Notepad text editor control not found: {exc}")
+        try:
+            self._run_with_timeout(lambda: editor.click(), label="click")
+            self._run_with_timeout(lambda: self.desktop.paste_text("paste-a-b"), label="paste_text")
+            self._run_with_timeout(lambda: self.desktop.press_key("ctrl+a"), label="press_key")
+            self._run_with_timeout(lambda: self.desktop.press_key("delete"), label="press_key")
+        except ProviderError as exc:
+            if "error 5" not in str(exc):
+                raise
+
     def test_activate_window(self):
         # GetForegroundWindow returns 0 when no interactive session owns the
         # foreground (locked screen, headless/remote shells), so only assert

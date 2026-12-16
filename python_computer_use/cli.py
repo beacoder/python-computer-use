@@ -47,19 +47,25 @@ def cmd_find(args) -> int:
 
 def cmd_screenshot(args) -> int:
     d = _desktop()
+    kw = {
+        "max_width": args.max_width,
+        "image_format": args.image_format,
+        "quality": args.quality,
+    }
     if args.window:
-        shot = d.connect(args.window).screenshot()
+        shot = d.connect(args.window).screenshot(**kw)
     elif args.region:
         left, top, width, height = (int(v) for v in args.region.split(","))
         from python_computer_use.core.types import Rect
 
-        shot = d.screenshot(Rect(left, top, width, height))
+        shot = d.screenshot(Rect(left, top, width, height), **kw)
     else:
-        shot = d.screenshot()
-    out = args.output or "screenshot.png"
+        shot = d.screenshot(**kw)
+    default_ext = "jpg" if args.image_format in ("jpeg", "jpg") else "png"
+    out = args.output or f"screenshot.{default_ext}"
     with open(out, "wb") as f:
         f.write(shot.png_bytes)
-    print(f"wrote {out} ({shot.width}x{shot.height})")
+    print(f"wrote {out} ({shot.image_width}x{shot.image_height})")
     return 0
 
 
@@ -70,6 +76,11 @@ def cmd_click(args) -> int:
 
 def cmd_type(args) -> int:
     _desktop().type_text(args.text)
+    return 0
+
+
+def cmd_paste(args) -> int:
+    _desktop().paste_text(args.text)
     return 0
 
 
@@ -220,6 +231,13 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("-o", "--output")
     sp.add_argument("--window", help="window title substring to capture")
     sp.add_argument("--region", help="left,top,width,height in virtual-desktop coordinates")
+    sp.add_argument(
+        "--max-width", type=int, default=0, help="downscale to at most this width (0 = native)"
+    )
+    sp.add_argument(
+        "--format", dest="image_format", default="png", choices=["png", "jpeg"], help="image format"
+    )
+    sp.add_argument("--quality", type=int, default=85, help="JPEG quality 1-100")
     sp.set_defaults(fn=cmd_screenshot)
 
     sp = sub.add_parser("click")
@@ -231,6 +249,10 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("type")
     sp.add_argument("text")
     sp.set_defaults(fn=cmd_type)
+
+    sp = sub.add_parser("paste", help="paste text via the clipboard (IME-safe)")
+    sp.add_argument("text")
+    sp.set_defaults(fn=cmd_paste)
 
     sp = sub.add_parser("key")
     sp.add_argument("key", help="e.g. enter, ctrl+s")

@@ -142,11 +142,28 @@ class DesktopProvider(abc.ABC):
     # --- Vision ------------------------------------------------------------
 
     @abc.abstractmethod
-    def screenshot(self, region: Rect | None = None) -> Screenshot:
+    def screenshot(
+        self,
+        region: Rect | None = None,
+        *,
+        max_width: int = 0,
+        image_format: str = "png",
+        quality: int = 85,
+    ) -> Screenshot:
         """Capture the screen.
 
         ``region=None`` captures the ENTIRE virtual desktop (all monitors).
         ``region`` is an arbitrary rect in virtual-desktop coordinates.
+
+        Image size/encoding options (all optional; defaults keep the exact
+        pre-existing behaviour — native resolution, lossless PNG):
+        - ``max_width``: downscale the encoded image so its width is at most
+          this many pixels (0 = no limit). ``Screenshot.scale`` reports the
+          ratio; ``Screenshot.rect`` stays in virtual-desktop coordinates so
+          click coordinates never need rescaling.
+        - ``image_format``: ``"png"`` (default, lossless — best for UI text)
+          or ``"jpeg"`` (much smaller for photo-heavy content).
+        - ``quality``: JPEG quality 1-100 (ignored for PNG).
 
         Coordinate conventions (all providers must follow these):
         - Screen coordinates live in the VIRTUAL DESKTOP space: (0, 0) is
@@ -187,6 +204,17 @@ class DesktopProvider(abc.ABC):
 
     @abc.abstractmethod
     def type_text(self, text: str) -> None: ...
+
+    @abc.abstractmethod
+    def paste_text(self, text: str) -> None:
+        """Type *text* by putting it on the clipboard and sending Ctrl+V.
+
+        ``type_text`` injects per-character Unicode key events, which an
+        active input method can intercept and rewrite (a CJK IME dropping
+        ``-`` or turning punctuation into full-width glyphs is the classic
+        failure). The clipboard route delivers the exact string. Providers
+        must restore the previous clipboard text when it was text.
+        """
 
     @abc.abstractmethod
     def press_key(self, key: str) -> None: ...

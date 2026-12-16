@@ -3,12 +3,15 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import io
 import os
 import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+
+from PIL import Image
 
 from python_computer_use.core.types import (
     Element,
@@ -104,6 +107,45 @@ def _ensure_dpi_awareness() -> None:
 
 _ensure_dpi_awareness()
 _verify_dpi_awareness()
+
+# --- Window focus / clipboard APIs -------------------------------------------
+
+# Explicit prototypes: without a restype, ctypes defaults to c_int and
+# truncates 64-bit HWND/HANDLE values (silently breaking focus and clipboard
+# comparisons on 64-bit Windows).
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+user32.AttachThreadInput.restype = wt.BOOL
+user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
+user32.AllowSetForegroundWindow.restype = wt.BOOL
+user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.BringWindowToTop.restype = wt.BOOL
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wt.BOOL
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.OpenClipboard.restype = wt.BOOL
+user32.CloseClipboard.restype = wt.BOOL
+user32.EmptyClipboard.restype = wt.BOOL
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardData.restype = wt.HANDLE
+user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.SetClipboardData.restype = wt.HANDLE
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HGLOBAL
+kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalUnlock.restype = wt.BOOL
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+ASFW_ANY = 0xFFFFFFFF
 
 # --- SendInput structures ----------------------------------------------------
 
@@ -632,6 +674,57 @@ def _walk(
             stack.append((c, node, depth + 1))
 
 
+def _open_clipboard(attempts: int = 5, delay: float = 0.05) -> bool:
+    """Open the clipboard, retrying briefly — other apps hold it transiently."""
+    for _ in range(attempts):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(delay)
+    return False
+
+
+def _read_clipboard_text() -> str | None:
+    """Current clipboard text (CF_UNICODETEXT), or None if unreadable/not text."""
+    if not _open_clipboard():
+        return None
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _write_clipboard_text(text: str) -> bool:
+    """Replace the clipboard with *text*. Returns False on failure."""
+    if not _open_clipboard():
+        return False
+    try:
+        user32.EmptyClipboard()
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
+            return False
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        # On success the clipboard owns the handle; do not free it.
+        return bool(user32.SetClipboardData(CF_UNICODETEXT, handle))
+    finally:
+        user32.CloseClipboard()
+
+
 # --- Provider ------------------------------------------------------------------
 
 
@@ -721,10 +814,44 @@ class WindowsProvider(DesktopProvider):
         return info
 
     def activate_window(self, window_id: str) -> None:
+        """Bring the window to the foreground, escalating until it sticks.
+
+        ``SetForegroundWindow`` is refused when the calling process does not
+        own the foreground (foreground-lock rules) — the call returns without
+        an error and focus never moves. The escalation below: allow the hand
+        -over and attach to the foreground thread's input queue, then fall
+        back to an ALT tap (a keyboard event unlocks the rule) and finally to
+        minimize+restore. Verification is the caller's job (``Window.activate``
+        polls ``is_active`` and retries).
+        """
         hwnd = self._hwnd(window_id)
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.BringWindowToTop(hwnd)
+        if user32.GetForegroundWindow() == hwnd:
+            return
+        user32.AllowSetForegroundWindow(ASFW_ANY)
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        if user32.GetForegroundWindow() == hwnd:
+            return
+        # ALT tap unlocks SetForegroundWindow's foreground lock.
+        _send([_key_input(VK["alt"]), _key_input(VK["alt"], up=True)])
+        user32.SetForegroundWindow(hwnd)
+        if user32.GetForegroundWindow() == hwnd:
+            return
+        # Last resort: minimizing/restoring makes the shell re-evaluate z-order.
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
 
     # --- Accessibility -----------------------------------------------------
@@ -1017,7 +1144,14 @@ class WindowsProvider(DesktopProvider):
 
     # --- Vision ------------------------------------------------------------
 
-    def screenshot(self, region: Rect | None = None) -> Screenshot:
+    def screenshot(
+        self,
+        region: Rect | None = None,
+        *,
+        max_width: int = 0,
+        image_format: str = "png",
+        quality: int = 85,
+    ) -> Screenshot:
         """Capture the screen.
 
         Coordinate conventions (all Rects in this library follow them):
@@ -1035,9 +1169,24 @@ class WindowsProvider(DesktopProvider):
           must NOT be used for the "whole screen" case.
         - ``region`` is any arbitrary rect in virtual-desktop coordinates;
           it may span monitors and may have negative left/top.
+
+        Image options: ``max_width`` caps the encoded width (0 = no limit,
+        downscaling never upscales), ``image_format`` is ``"png"`` or
+        ``"jpeg"`` and ``quality`` is the JPEG quality. ``Screenshot.rect``
+        stays in virtual-desktop coordinates regardless of scaling;
+        ``Screenshot.scale`` carries image_width / rect.width.
         """
         import mss
-        import mss.tools
+
+        fmt = image_format.lower()
+        if fmt == "jpg":
+            fmt = "jpeg"
+        if fmt not in ("png", "jpeg"):
+            raise ProviderError(f"unsupported image_format: {image_format!r} (png|jpeg)")
+        if not 1 <= quality <= 100:
+            raise ProviderError(f"quality must be 1-100, got {quality}")
+        if max_width < 0:
+            raise ProviderError(f"max_width must be >= 0, got {max_width}")
 
         # mss.mss() is deprecated as of 10.2.0 in favour of the mss.MSS class;
         # the factory shim is slated for removal, so use the class directly.
@@ -1050,10 +1199,21 @@ class WindowsProvider(DesktopProvider):
             else:
                 shot = sct.grab(region.__dict__)
                 rect = region
-            png = mss.tools.to_png(shot.rgb or b"", shot.size)
-            if png is None:
-                raise ProviderError("screenshot encoding failed")
-        return Screenshot(png_bytes=png, rect=rect)
+            img = Image.frombytes("RGB", shot.size, shot.rgb)
+        src_width = img.width
+        scale = 1.0
+        if max_width and img.width > max_width:
+            height = max(1, round(img.height * max_width / img.width))
+            img = img.resize((max_width, height), Image.Resampling.LANCZOS)
+            scale = max_width / src_width
+        buf = io.BytesIO()
+        if fmt == "png":
+            img.save(buf, "PNG")
+            mime = "image/png"
+        else:
+            img.convert("RGB").save(buf, "JPEG", quality=quality)
+            mime = "image/jpeg"
+        return Screenshot(png_bytes=buf.getvalue(), rect=rect, mime_type=mime, scale=scale)
 
     # --- Input -------------------------------------------------------------
 
@@ -1162,6 +1322,26 @@ class WindowsProvider(DesktopProvider):
             inputs.append(_unicode_input(ch, up=True))
         for i in range(0, len(inputs), 50):
             _send(inputs[i : i + 50])
+
+    def paste_text(self, text: str) -> None:
+        """Paste *text* via the clipboard, bypassing any active IME.
+
+        The previous clipboard text is restored afterwards (when the
+        clipboard did not hold text, the pasted text stays).
+        """
+        if not text:
+            return
+        previous = _read_clipboard_text()
+        if not _write_clipboard_text(text):
+            raise ProviderError("could not write the clipboard to paste text")
+        try:
+            self.press_key("ctrl+v")
+            # Let the target consume the clipboard before restoring it;
+            # scale the delay with the payload so large pastes are not cut off.
+            time.sleep(min(0.3, 0.05 + len(text) * 0.0005))
+        finally:
+            if previous is not None:
+                _write_clipboard_text(previous)
 
     def press_key(self, key: str) -> None:
         parts = key.lower().split("+")

@@ -37,6 +37,7 @@ _BATCH_ELEMENT_ACTIONS = frozenset(
 _BATCH_INPUT_ACTIONS = frozenset(
     {
         "type_text",
+        "paste_text",
         "keypress",
         "hotkey",
         "click",
@@ -70,6 +71,7 @@ _BATCH_ALL_ACTIONS = (
 _BATCH_REQUIRED: dict[str, frozenset[str]] = {
     "set_value": frozenset({"value"}),
     "type_text": frozenset({"text"}),
+    "paste_text": frozenset({"text"}),
     "keypress": frozenset({"key"}),
     "hotkey": frozenset({"keys"}),
     "click": frozenset({"x", "y"}),
@@ -208,21 +210,68 @@ class Window:
     def info(self) -> WindowInfo:
         return self._provider.get_window_info(self.window_id)
 
-    def activate(self, *, timeout: float = 1.5, interval: float = 0.1) -> dict:
+    def activate(
+        self,
+        *,
+        timeout: float = 1.5,
+        interval: float = 0.1,
+        attempts: int = 3,
+        stable_ms: int = 200,
+    ) -> dict:
         """Activate this window and verify the focus actually landed.
 
         ``SetForegroundWindow`` can silently fail (Windows foreground-lock
         rules, a modal dialog intercepting the call, another process stealing
         focus right back), so the provider call returning without error does
         NOT mean the window is focused. The returned dict reports whether the
-        window really became the foreground window within *timeout*; callers
-        must surface ``active: false`` instead of assuming success.
+        window really became the foreground window within *timeout*.
 
-        Returns ``{"window_id": ..., "active": bool}``.
+        Focus can also be stolen *right after* it lands (snap assist, a
+        launcher, another app's timer). One success reading is therefore not
+        proof: the window must stay foreground for *stable_ms* milliseconds,
+        and the attempt is retried up to *attempts* times. On failure the
+        result carries ``foreground`` — the window that actually has focus —
+        so the caller can see who stole it instead of guessing.
+
+        Returns ``{"window_id", "active", "attempts", "foreground"}`` where
+        ``foreground`` is ``{"window_id", "title"}`` or None.
         """
-        self._provider.activate_window(self.window_id)
-        active = self.wait_for_active(timeout=timeout, interval=interval)
-        return {"window_id": self.window_id, "active": active}
+        _validate_wait_args(timeout, interval)
+        if attempts < 1:
+            raise ValueError(f"attempts must be >= 1, got {attempts}")
+        if stable_ms < 0:
+            raise ValueError(f"stable_ms must be >= 0, got {stable_ms}")
+        for attempt in range(1, attempts + 1):
+            self._provider.activate_window(self.window_id)
+            if self._wait_active_stable(timeout=timeout, interval=interval, stable_ms=stable_ms):
+                return {
+                    "window_id": self.window_id,
+                    "active": True,
+                    "attempts": attempt,
+                    "foreground": self._desktop.focus_snapshot(),
+                }
+        return {
+            "window_id": self.window_id,
+            "active": False,
+            "attempts": attempts,
+            "foreground": self._desktop.focus_snapshot(),
+        }
+
+    def _wait_active_stable(self, *, timeout: float, interval: float, stable_ms: int) -> bool:
+        """True once this window is foreground and stays there for *stable_ms*."""
+        if not self.wait_for_active(timeout=timeout, interval=interval):
+            return False
+        if stable_ms <= 0:
+            return True
+        deadline = time.monotonic() + stable_ms / 1000.0
+        while time.monotonic() < deadline:
+            time.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+            try:
+                if not self.info().is_active:
+                    return False
+            except ProviderError:
+                return False
+        return True
 
     def _capture(self) -> list[Element]:
         return self._provider.capture_tree(self.window_id).elements
@@ -448,14 +497,27 @@ class Window:
         snap = self._state.new_snapshot(self.window_id, elements)
         return [ElementHandle(self, e) for e in snap.elements]
 
-    def screenshot(self) -> Screenshot:
+    def screenshot(
+        self,
+        *,
+        max_width: int = 0,
+        image_format: str = "png",
+        quality: int = 85,
+    ) -> Screenshot:
         """Capture this window's current on-screen rectangle.
 
         The rect is read live (the window may have moved or been resized
         since the Window object was created). Coordinates follow the
         virtual-desktop convention documented on ``DesktopProvider.screenshot``.
+        ``max_width``/``image_format``/``quality`` are forwarded to the
+        provider — see ``DesktopProvider.screenshot``.
         """
-        return self._provider.screenshot(self.info().rect)
+        return self._provider.screenshot(
+            self.info().rect,
+            max_width=max_width,
+            image_format=image_format,
+            quality=quality,
+        )
 
     def wait_until(
         self,
@@ -772,7 +834,8 @@ class Window:
         expand, collapse
 
         **Input actions** (desktop-level, no ref):
-        type_text (``text``), keypress (``key``), hotkey (``keys`` list),
+        type_text (``text``), paste_text (``text`` — clipboard paste, IME
+        safe), keypress (``key``), hotkey (``keys`` list),
         click (``x``, ``y``), double_click (``x``, ``y``),
         right_click (``x``, ``y``), scroll (``x``, ``y``, ``dx``, ``dy``),
         drag (``start_x``, ``start_y``, ``end_x``, ``end_y``)
@@ -788,7 +851,9 @@ class Window:
         wait_for_active (``timeout``)
 
         **Observe actions**:
-        screenshot (returns image data in the result),
+        screenshot (optional ``max_width``, ``image_format``
+        "png"|"jpeg", ``quality`` — returns image data plus ``mime_type``,
+        ``scale`` and ``rect`` in the result),
         observe (returns elements)
 
         **Verify actions**:
@@ -1153,12 +1218,14 @@ class Window:
                     raise ProviderError(
                         "input would be delivered to "
                         f"{active.title if active else 'no active window'!r}, "
-                        f"not this window ({self.title!r}); activate the target "
-                        "window first or set verify_focus=False"
+                        f"not this window ({self.title!r}); re-activate the target "
+                        "window (activate_window) and retry, or set verify_focus=False"
                     )
                 result["delivered_to"] = {"window_id": active.window_id, "title": active.title}
             if action == "type_text":
                 desktop.type_text(step["text"])
+            elif action == "paste_text":
+                desktop.paste_text(step["text"])
             elif action == "keypress":
                 desktop.press_key(step["key"])
             elif action == "hotkey":
@@ -1225,8 +1292,14 @@ class Window:
             if action == "screenshot":
                 import base64
 
-                shot = self.screenshot()
+                shot = self.screenshot(
+                    max_width=step.get("max_width", 0),
+                    image_format=step.get("image_format", "png"),
+                    quality=step.get("quality", 85),
+                )
                 result["image"] = base64.b64encode(shot.png_bytes).decode("ascii")
+                result["mime_type"] = shot.mime_type
+                result["scale"] = shot.scale
                 result["rect"] = {
                     "left": shot.rect.left,
                     "top": shot.rect.top,
@@ -1344,8 +1417,20 @@ class Desktop:
             return None
         return {"window_id": info.window_id, "title": info.title}
 
-    def screenshot(self, region: Rect | None = None) -> Screenshot:
-        return self._provider.screenshot(region)
+    def screenshot(
+        self,
+        region: Rect | None = None,
+        *,
+        max_width: int = 0,
+        image_format: str = "png",
+        quality: int = 85,
+    ) -> Screenshot:
+        return self._provider.screenshot(
+            region,
+            max_width=max_width,
+            image_format=image_format,
+            quality=quality,
+        )
 
     def click(self, x: int, y: int, *, button: str = "left") -> None:
         self._provider.click(x, y, button=button)
@@ -1364,6 +1449,9 @@ class Desktop:
 
     def type_text(self, text: str) -> None:
         self._provider.type_text(text)
+
+    def paste_text(self, text: str) -> None:
+        self._provider.paste_text(text)
 
     def press_key(self, key: str) -> None:
         self._provider.press_key(key)

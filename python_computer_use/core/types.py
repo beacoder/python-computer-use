@@ -114,8 +114,18 @@ class Snapshot:
 
 @dataclass
 class Screenshot:
+    """A captured image plus the screen rect it covers.
+
+    ``rect`` is always in virtual-desktop coordinates (the space click
+    coordinates live in). When the image was downscaled to respect a
+    ``max_width`` cap, ``scale`` = image width / rect width and the encoded
+    image is smaller than ``rect`` — coordinates still map to ``rect``.
+    """
+
     png_bytes: bytes
     rect: Rect
+    mime_type: str = "image/png"
+    scale: float = 1.0
 
     @property
     def width(self) -> int:
@@ -124,3 +134,11 @@ class Screenshot:
     @property
     def height(self) -> int:
         return self.rect.height
+
+    @property
+    def image_width(self) -> int:
+        return max(1, round(self.rect.width * self.scale))
+
+    @property
+    def image_height(self) -> int:
+        return max(1, round(self.rect.height * self.scale))
