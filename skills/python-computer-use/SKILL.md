@@ -81,8 +81,11 @@ verify the document title changed or a success indicator appeared.
 
 ### 5. Recover
 
-If verification fails or the UI is unexpected, observe again and revise
-your plan. Do not blindly repeat failed actions.
+If verification fails or the UI is unexpected, read the error text first
+and act on its cause — `Unknown window_id` → re-run `list_windows`;
+`StaleRefError` → re-run `observe`; `not found within the search cap` →
+narrow the search with `mode='find'`/`mode='children'`. Then observe
+again and revise your plan. Do not blindly repeat failed actions.
 
 ## When to Use Atomic vs Batch
 
@@ -136,7 +139,9 @@ Owner-drawn controls may expose nothing useful in the tree.
 
 ```markdown
 1. `observe` mode='screenshot' to see the actual pixels.
-2. Estimate coordinates from the window rect and screenshot.
+2. Estimate coordinates from the window rect and screenshot. Screenshots
+   and `act` clicks share the same physical-pixel coordinate system — no
+   DPI conversion needed.
 3. `act` action='click' / 'type_text' / 'keypress' at coordinates.
 4. `observe` mode='screenshot' again to verify the effect.
 ```
@@ -152,6 +157,26 @@ When the full sequence is known:
 4. If any step failed, `observe` and recover.
 ```
 
+All refs in one `batch` MUST come from the same `observe` snapshot. Refs
+from an older snapshot may have been evicted and will fail mid-batch,
+which is hard to diagnose.
+
+### Pattern F: Browsers (Chrome/Edge/web apps)
+
+UIA trees of browsers are heavy and incomplete: `mode='find'` can miss
+visible controls, trees often come back `truncated: true`, and dynamic
+DOM changes stale refs fast. Prefer the keyboard path:
+
+```markdown
+1. `act` action='hotkey' (ctrl+t / ctrl+l) to reach the address bar.
+2. `act` action='type_text' the URL, then action='keypress' enter.
+3. `wait` condition='stable', then use screenshots for visual state.
+```
+
+Use `observe` mode='tree' only as a fallback for browser content, and
+interact with web pages through keyboard shortcuts or URLs whenever
+possible.
+
 ## Best Practices
 
 - **Window before element**: `activate_window` first; some apps only build
@@ -164,6 +189,9 @@ When the full sequence is known:
   round trip, per-step results.
 - **Fresh refs after navigation**: any UI transition can invalidate refs;
   re-observe rather than caching them across steps.
+- **`truncated: true` means partial**: the tree hit `max_elements`,
+  `max_depth` or its time budget — don't treat it as the full UI; raise
+  the caps or drill down with `mode='children'`/`mode='find'`.
 - **Respect the user's desktop**: this drives the REAL machine. Never close
   apps, discard documents, or click destructive buttons without the user's
   explicit instruction.
