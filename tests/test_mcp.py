@@ -20,14 +20,16 @@ class McpServerTests(unittest.TestCase):
         mcp_server._desktop = self._saved
 
     def _call(self, tool_name: str, **args):
-        from mcp.server.mcpserver.exceptions import UnexpectedToolError
+        from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
         srv = mcp_server.build_server()
         tools = {t.name: t for t in asyncio.run(srv.list_tools())}
         self.assertIn(tool_name, tools, f"tool {tool_name} not registered")
         try:
             return asyncio.run(srv.call_tool(tool_name, args))
-        except UnexpectedToolError as exc:
+        except (ToolError, UnexpectedToolError) as exc:
+            # Mirrors the real server: _handle_call_tool turns every ToolError
+            # (deliberate or crash-wrapped) into an is_error result.
             return SimpleNamespace(is_error=True, content=[SimpleNamespace(text=str(exc))])
 
     @property

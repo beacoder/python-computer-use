@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import sys
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
 from python_computer_use.core.desktop import Desktop
@@ -14,6 +16,30 @@ from python_computer_use.core.types import Point, Rect
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 _WR = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 _FOCUS = ToolAnnotations(read_only_hint=False, destructive_hint=False)
+
+
+def _keep_error_text(fn):
+    """Re-raise tool exceptions as ToolError so the cause reaches the client.
+
+    mcp 2.x hides the text of any exception that is not a ToolError: the
+    client only sees the opaque "Error executing tool <name>" while the real
+    cause (a COMError from a dead window, an unknown window_id, ...) stays in
+    the server log.  Wrapping the cause text into a deliberate ToolError
+    keeps the same is_error channel but the model can actually read and act
+    on what went wrong.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+    return wrapper
+
 
 INSTRUCTIONS = """\
 python-computer-use exposes control of the local Windows desktop to the \
@@ -95,6 +121,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_keep_error_text
     def list_windows() -> list[TextContent | ImageContent]:
         return _text([_win_dict(w) for w in _d().list_windows()])
 
@@ -105,6 +132,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_keep_error_text
     def get_active_window() -> list[TextContent | ImageContent]:
         w = _d().get_active_window()
         return _text(_win_dict(w) if w else None)
@@ -117,6 +145,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_FOCUS,
     )
+    @_keep_error_text
     def activate_window(window_id: str) -> list[TextContent | ImageContent]:
         _window(window_id).activate()
         return _text({"ok": True, "window_id": window_id})
@@ -153,6 +182,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_keep_error_text
     def observe(
         window_id: str | None = None,
         mode: str = "tree",
@@ -236,6 +266,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_WR,
     )
+    @_keep_error_text
     def act(
         action: str,
         window_id: str | None = None,
@@ -367,6 +398,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_WR,
     )
+    @_keep_error_text
     def batch(
         window_id: str, steps: str, on_error: str = "stop"
     ) -> list[TextContent | ImageContent]:
@@ -406,6 +438,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_keep_error_text
     def wait(
         condition: str,
         window_id: str | None = None,
@@ -526,6 +559,7 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_keep_error_text
     def verify(
         check: str,
         window_id: str,

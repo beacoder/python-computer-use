@@ -29,13 +29,81 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-d
 
 # --- DPI awareness must be set before any UIA/GDI call ----------------------
 
-try:
-    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
-except Exception:
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+# DPI_AWARENESS enum (winuser.h).  GetAwarenessFromDpiAwarenessContext maps
+# both PER_MONITOR_AWARE and PER_MONITOR_AWARE_V2 contexts to this value.
+_DPI_AWARENESS_PER_MONITOR = 2
+
+user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+
+
+def _thread_dpi_awareness() -> int:
+    """Effective DPI awareness of the calling thread (DPI_AWARENESS enum).
+
+    GetThreadDpiAwarenessContext/GetAwarenessFromDpiAwarenessContext
+    (Win10 1607+) read the effective context directly, so they reflect
+    whichever API or manifest set it, and unlike a GetSystemMetrics vs
+    EnumDisplaySettings comparison they do not depend on the
+    SDK-generation-dependent DEVMODEW layout.  Returns -1 when the APIs
+    are unavailable (Windows < 10 1607).
+    """
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+        ctx = user32.GetThreadDpiAwarenessContext()
+        if ctx:
+            return int(user32.GetAwarenessFromDpiAwarenessContext(ctx))
     except Exception:
-        user32.SetProcessDPIAware()
+        pass
+    return -1
+
+
+def _verify_dpi_awareness() -> None:
+    """Raise if Windows still virtualises coordinates (awareness not set).
+
+    Coordinates are physical pixels on every monitor only when the
+    effective awareness is PER_MONITOR_AWARE (which covers V2); UNAWARE or
+    SYSTEM_AWARE makes GetSystemMetrics/SendInput/mss disagree whenever
+    scaling is not 100%, so the provider refuses to start instead of
+    silently mis-clicking.  On Windows older than 10 1607 the context APIs
+    are unavailable; there the fallback chain below guarantees at least
+    SYSTEM_AWARE, whose GDI metrics are not virtualised, so the check is
+    skipped.
+    """
+    awareness = _thread_dpi_awareness()
+    if awareness not in (-1, _DPI_AWARENESS_PER_MONITOR):
+        raise ProviderError(
+            f"per-monitor DPI awareness could not be enabled: effective awareness "
+            f"level is {awareness} (0=unaware, 1=system). Launch the host process "
+            "with DPI awareness enabled (e.g. a PerMonitorV2 manifest) before "
+            "importing this provider."
+        )
+
+
+def _ensure_dpi_awareness() -> None:
+    """Make the process Per-Monitor-V2 DPI aware, verifying the result.
+
+    These APIs report failure through a FALSE return / non-S_OK HRESULT
+    rather than a raised exception (e.g. ERROR_ACCESS_DENIED when a manifest
+    or the host process already fixed the awareness), so every attempt is
+    checked explicitly; if all of them are refused, verification below has
+    the final say on whether the preset awareness is good enough.
+    """
+    if user32.SetProcessDpiAwarenessContext(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+        return
+    with contextlib.suppress(Exception):
+        shcore = ctypes.windll.shcore
+        if shcore.SetProcessDpiAwareness(2) == 0:  # S_OK; E_ACCESSDENIED -> fall through
+            return
+    if user32.SetProcessDPIAware():
+        return
+    _verify_dpi_awareness()
+
+
+_ensure_dpi_awareness()
+_verify_dpi_awareness()
 
 # --- SendInput structures ----------------------------------------------------
 
@@ -663,7 +731,15 @@ class WindowsProvider(DesktopProvider):
 
     def _root_element(self, window_id: str):
         hwnd = self._hwnd(window_id)
-        return self._get_uia().auto.ElementFromHandle(hwnd)
+        try:
+            return self._get_uia().auto.ElementFromHandle(hwnd)
+        except Exception as exc:
+            raise ElementNotFoundError(
+                f"cannot read the UIA tree root of window {window_id} (hwnd {hwnd}): "
+                f"{type(exc).__name__}: {exc}. The window may have closed or been "
+                "recreated (e.g. a browser tab change); re-run list_windows and use "
+                "the fresh window_id."
+            ) from exc
 
     def capture_tree(
         self,
