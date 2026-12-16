@@ -43,8 +43,26 @@ result — a "Playwright for Desktop" workflow. Prefer element-based tools
     `right_click`, `scroll`, `drag` (operate on focused window).
 - `batch`: Execute a sequence of known UI actions in one call. Use when
   the target elements and action sequence are already understood. Do not
-  use it to explore an unfamiliar UI. Supports `on_error` strategy
-  (stop/continue/abort) and per-step `verify`.
+  use it to explore an unfamiliar UI. Features:
+  - Actions: element (`click_element`, `set_value`, `get_value`, `toggle`,
+    `select`, `expand`, `collapse` — require `ref` or `locator`), input
+    (`type_text`, `keypress`, `hotkey`, `click`, `double_click`,
+    `right_click`, `scroll`, `drag`), inline `wait_for_*` steps
+    (self-verifying: on timeout the step is marked `failed`), plus
+    `screenshot`, `observe`, and `verify_value`/`verify_state`/
+    `verify_visible` steps.
+  - Per-step `verify` (value/state/visible) on element actions;
+    batch-level `auto_verify` (default false) runs the same readback
+    verification as `act` on element actions without explicit `verify`.
+  - Dynamic refs: a step may declare `as: 'name'` to capture the element
+    it produced (element actions and `wait_for_element` only); later
+    steps reference it as `ref: '$name'` — for UI created mid-batch
+    (e.g. dialogs opened by an earlier step) in ONE call.
+  - Batch-level params: `verify_focus` (default true — input steps fail
+    unless the target window is foreground, since SendInput goes to
+    whatever has focus) and `capture_reuse` (default true — one tree
+    walk serves all step re-locations).
+  - `on_error` strategy: stop (default) / continue / abort.
 - `wait`: Wait for a UI condition. Conditions: `element`, `hidden`,
   `enabled`, `state`, `state_change`, `value`, `stable`, `active`,
   `window`, `window_closed`. All accept `timeout` and `interval`.
@@ -95,6 +113,7 @@ again and revise your plan. Do not blindly repeat failed actions.
 | Clicking an uncertain control | `act` (single action, then `verify`) |
 | Typing into a known focused field | `batch` (`type_text` + `keypress`) |
 | Repeating predictable operations | `batch` |
+| Dialog appears mid-sequence | `batch` with an inline `wait_for_element` step + `as`/`$name` |
 | Waiting for a dynamic dialog | `wait` |
 | Checking whether an operation succeeded | `verify` |
 | Unexpected UI state | `observe` again |
@@ -133,6 +152,10 @@ Dialogs, file pickers, and loading screens appear after an action.
 3. Continue acting on the returned element's ref.
 ```
 
+If the trigger and the follow-up actions are already known, prefer ONE
+`batch` call with an inline `wait_for_element` step (capture with
+`as: 'name'`, act via `ref: '$name'`) instead of alternating `act`/`wait`.
+
 ### Pattern D: Unobservable UI
 
 Owner-drawn controls may expose nothing useful in the tree.
@@ -152,14 +175,24 @@ When the full sequence is known:
 
 ```markdown
 1. `observe` to get refs for all target elements.
-2. `batch` with steps: set_value, keypress, click_element, etc.
+2. `batch` with steps: set_value, keypress, click_element, and inline
+   `wait_for_element` steps for dialogs that appear mid-sequence.
 3. Check per-step `status` and `verification` in the result.
 4. If any step failed, `observe` and recover.
 ```
 
-All refs in one `batch` MUST come from the same `observe` snapshot. Refs
-from an older snapshot may have been evicted and will fail mid-batch,
-which is hard to diagnose.
+Ref rules in a `batch`:
+
+- Element refs from `observe` MUST come from the SAME snapshot. Refs
+  from an older snapshot may have been evicted and will fail mid-batch,
+  which is hard to diagnose.
+- For UI created mid-batch (dialogs, dynamic panes), do NOT reuse an
+  old ref: capture it with `as: 'name'` on the step that produces the
+  UI (or on an inline `wait_for_element` step), then reference it as
+  `ref: '$name'` in later steps.
+- Element actions also accept a `locator` (role/name/automation_id)
+  to resolve the element at execution time instead of a pre-computed
+  ref.
 
 ### Pattern F: Browsers (Chrome/Edge/web apps)
 
@@ -186,7 +219,9 @@ possible.
 - **Verify every write**: after `set_value`/`toggle`, confirm with
   `verify` rather than trusting `{"ok": true}`.
 - **Batch related steps**: use `batch` for multi-step form filling — one
-  round trip, per-step results.
+  round trip, per-step results; add inline `wait_for_element` steps for
+  dialogs that appear mid-sequence, and `verify` (or batch-level
+  `auto_verify`) after every write action.
 - **Fresh refs after navigation**: any UI transition can invalidate refs;
   re-observe rather than caching them across steps.
 - **`truncated: true` means partial**: the tree hit `max_elements`,
