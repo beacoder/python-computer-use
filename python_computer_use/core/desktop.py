@@ -46,6 +46,33 @@ def _normalized(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+# A leading list marker: "- ", "* ", "+ ", "1. ", "2) " (up to 3 digits).
+# The trailing \s+ requirement keeps "-5" and "1.5x" from matching.
+LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+
+
+def strip_auto_list_marker(line: str, current_line: str) -> str:
+    """Drop *line*'s leading list marker when the editor already inserted one.
+
+    Markdown editors (GitHub, GitLab, Notion) auto-continue lists: pressing
+    Enter on a "- item" line inserts a fresh "- " before the cursor, so
+    typing the next "- item" verbatim produces "- - item". When both the
+    editor's current line and the line about to be typed start with a list
+    marker, the editor's one wins and the typed prefix is stripped.
+    """
+    if LIST_MARKER_RE.match(line) and LIST_MARKER_RE.match(current_line):
+        return LIST_MARKER_RE.sub("", line, count=1)
+    return line
+
+
+# UIA CurrentValue is refreshed cross-thread and can lag the last keystroke;
+# a readback taken immediately may see the pre-typing value. Retry briefly
+# when the only complaint is "unchanged" or "missing" — real failures
+# (focus moved, control gone, mangled text) persist across retries.
+_TYPE_READBACK_SETTLE_S = 0.15
+_TYPE_READBACK_RETRIES = 3
+
+
 def _type_readback_verification(
     text: str, before: dict[str, Any] | None, after: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -1552,8 +1579,8 @@ class Desktop:
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
         self._provider.drag(start, end, button=button)
 
-    def type_text(self, text: str) -> None:
-        self._provider.type_text(text)
+    def type_text(self, text: str) -> str:
+        return self._provider.type_text(text)
 
     def type_text_with_readback(self, text: str) -> dict[str, Any]:
         """Type *text*, then verify it landed in the focused control.
@@ -1565,11 +1592,30 @@ class Desktop:
         Returns the same ``{performed, passed, detail, before, after}`` shape
         as the element-action readbacks; ``performed`` is False when there is
         no value to read back (nothing to verify against).
+
+        The after-read is retried briefly: UIA CurrentValue lags the last
+        keystroke, so an immediate read can see the pre-typing value and
+        report a false failure.
         """
         before = self._provider.focused_control()
-        self._provider.type_text(text)
+        typed = self._provider.type_text(text)
         after = self._provider.focused_control()
-        return _type_readback_verification(text, before, after)
+        result = _type_readback_verification(typed, before, after)
+        if result["passed"] or not result["performed"]:
+            return result
+        detail = result["detail"]
+        if "unchanged" not in detail and "missing" not in detail:
+            return result
+        for _ in range(_TYPE_READBACK_RETRIES):
+            time.sleep(_TYPE_READBACK_SETTLE_S)
+            after = self._provider.focused_control()
+            result = _type_readback_verification(typed, before, after)
+            if result["passed"] or not result["performed"]:
+                return result
+            detail = result["detail"]
+            if "unchanged" not in detail and "missing" not in detail:
+                return result
+        return result
 
     def press_key(self, key: str) -> None:
         self._provider.press_key(key)

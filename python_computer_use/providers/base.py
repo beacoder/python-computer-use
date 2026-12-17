@@ -203,12 +203,17 @@ class DesktopProvider(abc.ABC):
     def drag(self, start: Point, end: Point, *, button: str = "left") -> None: ...
 
     @abc.abstractmethod
-    def type_text(self, text: str) -> None:
+    def type_text(self, text: str) -> str:
         """Type *text* into the focused control.
 
         ``\\n`` must behave like pressing Enter (newline), ``\\r\\n``/``\\r``
         normalize to one newline, and ``\\t`` like Tab, so multi-line text
         arrives as multiple lines instead of being flattened or dropped.
+
+        Returns the text that was ACTUALLY typed. Providers may adapt the
+        input (e.g. dropping a list marker the editor already auto-inserted
+        after Enter); callers that verify by readback must compare against
+        this value, not the original.
         """
 
     @abc.abstractmethod

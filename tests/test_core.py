@@ -4,7 +4,10 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from python_computer_use.core.desktop import Desktop
+from python_computer_use.core.desktop import (
+    _TYPE_READBACK_RETRIES,
+    Desktop,
+)
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.state import StateManager
 from python_computer_use.core.types import (
@@ -151,6 +154,16 @@ class FakeProvider(DesktopProvider):
         self.type_mangle: str | None = None
         # when True, type_text moves keyboard focus to another control
         self.type_moves_focus = False
+        # when True, the first focused_control() read after typing returns
+        # the pre-typing value (simulates UIA CurrentValue lagging the
+        # last keystroke); later reads see the updated value
+        self.type_delayed_value = False
+        # when True, focused_control() keeps returning the pre-typing value
+        # forever (the UIA value never refreshes)
+        self.type_stuck_value = False
+        self._stale_focus: dict | None = None
+        # focused_control() call count
+        self.focused_reads = 0
         # kwargs each capture_tree call received, in call order
         self.capture_kwargs: list[dict] = []
 
@@ -340,9 +353,13 @@ class FakeProvider(DesktopProvider):
     def type_text(self, text):
         self.calls.append(("type_text", text))
         if self.focused is not None and "value" in self.focused:
+            if self.type_delayed_value or self.type_stuck_value:
+                self._stale_focus = dict(self.focused)
             appended = self.type_mangle if self.type_mangle is not None else text
             self.focused = {**self.focused, "value": self.focused["value"] + appended}
         if self.type_moves_focus:
+            # The keystrokes landed in the control that had focus BEFORE the
+            # move; the new control starts empty.
             self.focused = {
                 "role": "button",
                 "name": "Send",
@@ -355,8 +372,15 @@ class FakeProvider(DesktopProvider):
                 self.windows[wid] = WindowInfo(
                     w.window_id, w.title, w.process_name, w.rect, active, w.is_visible
                 )
+        return text
 
     def focused_control(self):
+        self.focused_reads += 1
+        if self._stale_focus is not None:
+            stale = dict(self._stale_focus)
+            if not self.type_stuck_value:
+                self._stale_focus = None
+            return stale
         return dict(self.focused) if self.focused is not None else None
 
     def press_key(self, key):
@@ -646,6 +670,71 @@ class CoreTests(unittest.TestCase):
         res = self.desktop.type_text_with_readback("hello")
         self.assertFalse(res["performed"])
         self.assertIn(("type_text", "hello"), self.desktop.provider.calls)
+
+    def test_type_text_readback_retries_on_lagged_value(self):
+        # UIA CurrentValue lags the last keystroke: the first readback sees
+        # the pre-typing value, the retry sees the real one.
+        self._focus_editor()
+        self.desktop.provider.type_delayed_value = True
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertTrue(res["performed"])
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["after"], "hello")
+        self.assertGreaterEqual(self.desktop.provider.focused_reads, 2)
+
+    def test_type_text_readback_gives_up_after_retries(self):
+        # The value never refreshes: all retries see the pre-typing value,
+        # so the result is a genuine failure after the bounded retries.
+        self._focus_editor()
+        self.desktop.provider.type_stuck_value = True
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertTrue(res["performed"])
+        self.assertFalse(res["passed"])
+        self.assertIn("unchanged", res["detail"])
+        self.assertEqual(self.desktop.provider.focused_reads, 2 + _TYPE_READBACK_RETRIES)
+
+    def test_type_text_readback_stops_retry_on_real_failure(self):
+        # First readback sees the lagged value (unchanged), the retry sees
+        # focus moved — a real failure must stop the retry loop immediately.
+        self._focus_editor()
+        self.desktop.provider.type_delayed_value = True
+        self.desktop.provider.type_moves_focus = True
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertFalse(res["passed"])
+        self.assertIn("focus moved", res["detail"])
+        self.assertEqual(self.desktop.provider.focused_reads, 3)
+
+    def test_type_text_readback_no_retry_on_focus_move(self):
+        # A real failure (focus moved) must not be retried: the value will
+        # never contain the typed text, so retrying only wastes time.
+        self._focus_editor()
+        self.desktop.provider.type_moves_focus = True
+        res = self.desktop.type_text_with_readback("hello")
+        self.assertFalse(res["passed"])
+        self.assertIn("focus moved", res["detail"])
+        self.assertEqual(self.desktop.provider.focused_reads, 2)
+
+    # ── list auto-continuation marker stripping ─────────────────────
+
+    def test_strip_auto_list_marker_both_marked(self):
+        from python_computer_use.core.desktop import strip_auto_list_marker
+
+        self.assertEqual(strip_auto_list_marker("- item", "- "), "item")
+        self.assertEqual(strip_auto_list_marker("1. next", "2. "), "next")
+        self.assertEqual(strip_auto_list_marker("* b", "+ "), "b")
+
+    def test_strip_auto_list_marker_editor_plain(self):
+        from python_computer_use.core.desktop import strip_auto_list_marker
+
+        self.assertEqual(strip_auto_list_marker("- item", ""), "- item")
+        self.assertEqual(strip_auto_list_marker("plain", "- "), "plain")
+
+    def test_strip_auto_list_marker_no_false_positives(self):
+        from python_computer_use.core.desktop import strip_auto_list_marker
+
+        # "-5" and "1.5x" are not list markers
+        self.assertEqual(strip_auto_list_marker("-5", "- "), "-5")
+        self.assertEqual(strip_auto_list_marker("1.5x", "1. "), "1.5x")
 
     # ── find budgets ────────────────────────────────────────────────
 

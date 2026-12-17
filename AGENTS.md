@@ -13,7 +13,7 @@ works with a POSIX venv — CI does not use it.
 
 ```bash
 python -m venv venv
-venv\Scripts\pip install -e ".[dev,windows]"   # POSIX: venv/bin/pip
+venv\Scripts\pip install -e ".[dev]"           # POSIX: venv/bin/pip
                                                # dev = ruff/pyright/coverage/pytest
 
 venv\Scripts\python -m unittest discover -t . -s tests -v   # NOT pytest
@@ -85,10 +85,17 @@ venv must exist at `./venv` or it cannot resolve imports.
   `observe mode='find'` defaults to 20/3000 — deeper than `mode='tree'`)
   because browser pages bury their fields below the window chrome.
 - **Text input**: `type_text` maps `\n` to Enter and `\t` to Tab (never rely
-  on `KEYEVENTF_UNICODE` for control characters) and paces lines 20ms;
-  `Desktop.type_text_with_readback()` compares the focused control's value
-  before/after when it has a value pattern. `DesktopProvider.focused_control()`
-  is an optional (non-abstract) capability; `focus_snapshot()` folds it in as
+  on `KEYEVENTF_UNICODE` for control characters) and paces lines 20ms. It
+  returns the text ACTUALLY typed: the Windows provider detects markdown
+  list auto-continuation (Enter on a `- item` line inserts a fresh `- `)
+  via `focused_control()` and strips the typed line's own marker
+  (`core.desktop.strip_auto_list_marker`), so readback compares against the
+  adapted text. `Desktop.type_text_with_readback()` compares the focused
+  control's value before/after when it has a value pattern and retries the
+  after-read up to 3×150ms when the only complaint is "unchanged"/"missing"
+  (UIA CurrentValue lags the last keystroke); real failures (focus moved,
+  control gone) are not retried. `DesktopProvider.focused_control()` is an
+  optional (non-abstract) capability; `focus_snapshot()` folds it in as
   `focused` and the MCP `act`/`batch` responses report it under `delivered_to`.
 - **MCP timing**: every dict-shaped tool payload (and batch step) carries
   `elapsed_ms` via the `@_timed` decorator in `mcp/server.py`; list-shaped

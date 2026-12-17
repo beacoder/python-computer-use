@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,windows]"
+          pip install -e ".[dev]"
 
       # Pyright is a blocking gate: any diagnostic fails the build.
       - name: Pyright

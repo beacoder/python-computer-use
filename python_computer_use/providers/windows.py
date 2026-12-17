@@ -5,6 +5,7 @@ import ctypes
 import ctypes.wintypes as wt
 import io
 import os
+import re
 import tempfile
 import time
 from collections.abc import Iterator
@@ -1295,17 +1296,32 @@ class WindowsProvider(DesktopProvider):
             ]
         )
 
-    def type_text(self, text: str) -> None:
+    def type_text(self, text: str) -> str:
         # Newlines cannot travel as KEYEVENTF_UNICODE: a U+000A/U+000D scan
         # code is ignored by most controls, so a multi-line string used to
         # collapse into one line.  Map them to real Enter/Tab keystrokes and
         # pace the lines so autocomplete popups (mention lists, markdown
         # list continuation) settle between them.
+        from python_computer_use.core.desktop import strip_auto_list_marker
+
         lines = _normalize_newlines(text).split("\n")
+        typed: list[str] = []
         for index, line in enumerate(lines):
             if index:
                 _send([_key_input(VK["enter"]), _key_input(VK["enter"], up=True)])
                 time.sleep(_TYPE_LINE_DELAY_S)
+                # Markdown editors auto-continue lists: Enter on a "- item"
+                # line inserts a fresh "- " before the cursor. Detect it via
+                # the focused control's value and drop the typed line's own
+                # marker, or the result is "- - item".
+                if line.lstrip().startswith(("-", "*", "+")) or re.match(
+                    r"\d{1,3}[.)]\s", line.lstrip()
+                ):
+                    focused = self.focused_control()
+                    if focused and "value" in focused:
+                        current_line = _normalize_newlines(focused["value"]).split("\n")[-1]
+                        line = strip_auto_list_marker(line, current_line)
+            typed.append(line)
             inputs: list[_INPUT] = []
             for ch in line:
                 if ch == "\t":
@@ -1316,6 +1332,7 @@ class WindowsProvider(DesktopProvider):
                     inputs.append(_unicode_input(ch, up=True))
             for i in range(0, len(inputs), 50):
                 _send(inputs[i : i + 50])
+        return "\n".join(typed)
 
     def press_key(self, key: str) -> None:
         parts = key.lower().split("+")

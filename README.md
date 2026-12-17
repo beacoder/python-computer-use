@@ -25,11 +25,11 @@ Generic by design: it drives *any* app through the same API (it doesn't know wha
 ## Install
 
 ```bash
-pip install python-computer-use          # core (any OS)
-pip install "python-computer-use[windows]"  # + comtypes, to actually drive Windows
+pip install python-computer-use
 ```
 
-Requires Python 3.11+ and a Windows desktop for real automation; the core API and tests import anywhere.
+Requires Python 3.11+ and a Windows desktop; the Windows UIA backend (comtypes)
+is installed automatically. The core API and tests import anywhere.
 
 ## Quick start
 

@@ -31,18 +31,15 @@ dependencies = [
     "Pillow>=10",
     "mcp>=2.0,<3",
     "psutil>=5",
+    # Windows is the only supported platform today, so the UIA backend is
+    # a hard requirement (the marker keeps the install clean on other OSes).
+    "comtypes>=1.2; sys_platform == 'win32'",
 ]
 
 [project.urls]
 Homepage = "https://github.com/beacoder/python-computer-use"
 
 [project.optional-dependencies]
-# Windows accessibility + input backend.  The core library and tests run on
-# any platform; this extra is only needed to actually drive a Windows desktop.
-windows = [
-    "comtypes>=1.2; sys_platform == 'win32'",
-]
-
 # Tooling used by CI (lint + type check + wheel build + coverage + audit).
 # Install with:  pip install -e ".[dev]"
 dev = [
