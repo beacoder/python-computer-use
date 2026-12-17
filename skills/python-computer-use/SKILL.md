@@ -17,11 +17,14 @@ from `observe`) over raw coordinate input.
 - `observe` first (tree for logic, screenshot for visual layout).
 - `act` for uncertain single steps; `batch` for known multi-step
   sequences — never put speculative actions in a batch.
-- Verify actual UI state after writes, not just `ok: true`.
-- On failure, read the error and act on its cause: `Unknown window_id`
-  → `list_windows`; `StaleRefError` → re-`observe` (do NOT retry the old
-  ref); `not found within the search cap` → `mode='find'`/`'children'`.
+- Verify important state changes, not every individual action.
+  Prefer built-in readback and lightweight verification over
+  unnecessary observations or screenshots.
+- Verify actual task outcomes after writes, not just `ok: true`.
+- On failure, inspect the error and current state before recovering.
   Never blindly repeat a failed action.
+- The MCP server handles execution and deterministic verification;
+  the agent handles intent, decisions, recovery, and task-level success.
 
 ## Tools (8)
 
@@ -30,26 +33,25 @@ from `observe`) over raw coordinate input.
 - `list_windows`: all visible top-level windows (id, title, process).
 - `get_active_window`: current foreground window.
 - `activate_window`: focus a window before element work. Self-verifying:
-  `ok=false` means focus did NOT land (provider escalates and retries);
-  `foreground` names the window that really has focus (snap assist,
-  another app).
+  `ok=false` means focus did NOT land; `foreground` names the window
+  that really has focus (snap assist, another app).
 
 ### observe
 
 Primary observation tool. Modes:
 
-- `tree` (default): pruned accessibility tree; returns `snapshot_id` and
-  element **refs**.
+- `tree` (default): pruned accessibility tree; returns `snapshot_id`
+  and element **refs**.
 - `find`: by `role`/`name`/`automation_id`; deeper default budget
   (max_depth 20 / max_elements 3000) because browser pages bury fields
-  below window chrome; raise the caps to go further. Text fields are
-  role `edit` (input/textarea), some editors `document`.
+  below window chrome; raise the caps to go further.
 - `children`: direct children of a ref. `info`: details for one ref.
 - `screenshot`: full virtual desktop. `screenshot_window`: a window's
   live rect. `screenshot_region`: arbitrary region.
 - Image options: `max_width` (default 1600 for desktop/window, 0 =
   native for region), `image_format` (`png`/`jpeg`), `quality`.
-  Coordinates are always source (virtual-desktop) space.
+- Prefer `find` or `children` over repeatedly fetching the full tree.
+  Use screenshots only when visual information is needed.
 
 ### act
 
@@ -87,8 +89,10 @@ Known sequences in one call — do not use it to explore.
   created mid-batch (dialogs) in ONE call.
 - `verify_focus` (default true — input steps fail unless the target
   window is foreground), `capture_reuse` (default true — one tree walk
-  serves all step re-locations), `on_error`: stop (default) / continue
-  / abort.
+  serves all step re-locations), `on_error`: stop (default) / continue /
+  abort.
+- Keep batches focused on one known workflow. Use `continue` only when
+  later steps are independent and safe to execute after a failure.
 
 ### wait / verify
 
@@ -96,6 +100,8 @@ Known sequences in one call — do not use it to explore.
   `state_change`, `value`, `stable`, `active`, `window`,
   `window_closed`; all accept `timeout`/`interval`.
 - `verify` checks: `value`, `state`, `visible` → `{verified: bool}`.
+- Use the cheapest reliable verification. A successful action does
+  not necessarily mean the intended application state was reached.
 
 ## act vs batch
 
@@ -118,45 +124,57 @@ ref. In a `batch`, all element refs MUST come from the SAME snapshot
 for the dialog. If the follow-up is already known, prefer ONE `batch`
 with an inline `wait_for_element` step over alternating `act`/`wait`.
 
-**Unobservable (owner-drawn) UI** — `observe mode='screenshot'`, estimate
-coordinates from the window rect, `act` at coordinates, screenshot again
-to verify. Screenshots and clicks share the same physical-pixel
-coordinate system — no DPI conversion. To read small text, crop with
-`screenshot_region` (unscaled) instead of raising the width cap.
+**Unobservable (owner-drawn) UI** — `observe mode='screenshot'`,
+estimate coordinates from the window rect, `act` at coordinates,
+screenshot again to verify. Screenshots and clicks share the same
+physical-pixel coordinate system — no DPI conversion. To read small
+text, crop with `screenshot_region` (unscaled) instead of raising the
+width cap.
 
-**Repetitive tasks** — once you recognize a repeating UI pattern (e.g.
-submitting N similar forms), complete the FIRST iteration with
+**Repetitive tasks** — once you recognize a repeating UI pattern
+(e.g. submitting N similar forms), complete the FIRST iteration with
 `act`/`observe`/`verify` to learn the flow and coordinates. Once it
-succeeds, batch
-ALL subsequent iterations: each = ONE `batch` call with the known steps
-(coordinate-based `click` steps, `type_text`, inline `wait_for_stable`),
-changing only the variable input. This cuts N×12 round-trips to 1 + N.
+succeeds, batch ALL subsequent iterations: each = ONE `batch` call
+with the known steps (coordinate-based `click` steps, `type_text`,
+inline `wait_for_stable`), changing only the variable input. This cuts
+N×12 round-trips to 1 + N.
 
 **Browsers (Chrome/Edge/web)** — UIA trees are heavy and incomplete:
 `find` can miss controls on small budgets, trees come back
 `truncated: true`, DOM changes stale refs fast.
 
 - Form fields: element path — `observe mode='find'` (`role='edit'` or
-  `automation_id`, raise caps if empty) → `set_value` + `verify_value`:
-  no keystrokes, no autocomplete/IME interference, readback proves it
-  landed. Works on Chrome inputs/textareas; contenteditable editors
-  expose no value pattern and need `type_text` (safe for whole
-  multi-line markdown bodies — list auto-continuation handled).
-- Navigation: keyboard path — `hotkey` (ctrl+t / ctrl+l) → `type_text`
-  URL → `keypress` enter → `wait condition='stable'`.
-- After `type_text`, check `delivered_to.focused` — the cheapest way to
-  catch "typed the URL into the page's search box".
-- `mode='tree'` is a fallback only; prefer keyboard shortcuts/URLs.
+  `automation_id`, raise caps if empty) → `set_value` +
+  `verify_value`: no keystrokes, no autocomplete/IME interference,
+  readback proves it landed. Works on Chrome inputs/textareas;
+  contenteditable editors expose no value pattern and need
+  `type_text` (safe for whole multi-line markdown bodies — list
+  auto-continuation handled).
+- Navigation: keyboard path — `hotkey` (ctrl+t / ctrl+l) →
+  `type_text` URL → `keypress` enter → `wait condition='stable'`.
+- After `type_text`, check `delivered_to.focused` — the cheapest way
+  to catch "typed the URL into the page's search box".
+- Fresh refs after navigation — re-observe, don't cache.
 
-## Best practices
+## Recovery and safety
 
-- `activate_window` before element work — some apps only build their
-  tree when focused.
-- Verify every write (`verify` or readback), not just `ok: true`.
-- Prefer `set_value` over `type_text` when the element has a value
-  pattern; for free-form editors type the whole body in ONE call.
-- Fresh refs after any navigation — re-observe, don't cache.
-- `truncated: true` means partial — raise caps or drill down with
-  `mode='children'`/`'find'`.
-- This drives the REAL machine: never close apps, discard documents, or
-  click destructive buttons without explicit instruction.
+- `Unknown window_id` → `list_windows`.
+- `StaleRefError` → re-`observe`; never retry the old ref.
+- `not found within the search cap` → `mode='find'` / `'children'`,
+  or raise the caps.
+- Focus mismatch → inspect `foreground` and reactivate the target.
+- Timeout or ambiguous result → inspect current state before retrying.
+- For non-idempotent actions (send, submit, delete, purchase, etc.),
+  establish whether the action already happened before attempting it
+  again. Never blindly repeat an operation because its response failed.
+- Never close apps, discard documents, or click destructive buttons
+  without explicit instruction.
+
+## Completion
+
+Before reporting success, check that the requested outcome actually
+exists. For example, after saving a document, verify the saved file or
+its resulting application state rather than relying only on a successful
+Save click.
+
+Report unresolved failures or limitations honestly.
