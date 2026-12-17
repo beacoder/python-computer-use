@@ -181,27 +181,39 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.assertGreater(info.rect.width, 0)
         self.assertGreater(info.rect.height, 0)
 
+    def _find_editor(self, role: str, timeout: float = 10.0):
+        """find_all with retries: the UWP Notepad window can appear before
+        its UIA tree is populated, so a single lookup can come back empty
+        on slow or loaded machines."""
+        deadline = time.monotonic() + timeout
+        while True:
+            els = self._run_with_timeout(
+                lambda: self.window.find_all(role=role, max_depth=12, max_elements=2000),
+                label=f"find_all({role})",
+            )
+            if els:
+                return els
+            if time.monotonic() >= deadline:
+                return els
+            time.sleep(0.5)
+
     def _editor(self):
         """The Notepad text area: the document control exposing a value pattern.
 
         Matched by pattern, not by name — the control is called "Text editor"
-        on an English Windows and "文本编辑器" on a Chinese one.
+        on an English Windows and "文本编辑器" on a Chinese one. Falls back to
+        the classic Win32 "edit" control (pre-Win11 Notepad).
         """
-        docs = self._run_with_timeout(
-            lambda: self.window.find_all(role="document", max_depth=12, max_elements=2000),
-            label="find_all",
-        )
-        for handle in docs:
-            if "value" in handle.element.patterns:
-                return handle
-        self.fail("no document control with a value pattern found in Notepad")
+        for role in ("document", "edit"):
+            for handle in self._find_editor(role):
+                if "value" in handle.element.patterns:
+                    return handle
+        self.fail("no document/edit control with a value pattern found in Notepad")
 
     def test_capture_tree_has_document(self):
         # Windows 11 Notepad is a UWP app: its text area is a "document"
         # control, not the classic Win32 "edit" control.
-        els = self._run_with_timeout(
-            lambda: self.window.find_all(role="document"), label="find_all"
-        )
+        els = self._find_editor("document", timeout=10.0)
         self.assertGreaterEqual(len(els), 1)
         e = els[0].element
         self.assertEqual(e.window_id, self.window.window_id)
@@ -223,12 +235,20 @@ class WindowsProviderSmokeTests(unittest.TestCase):
             self._run_with_timeout(
                 lambda: self.desktop.type_text("alpha\nbeta\n\ngamma"), label="type_text"
             )
-            value = self._run_with_timeout(editor.get_value, label="get_value")
+            # UIA CurrentValue can lag the last keystroke on loaded machines;
+            # retry the readback until all lines are present.
+            value = ""
+            for _ in range(10):
+                value = self._run_with_timeout(editor.get_value, label="get_value")
+                if "alpha" in value and "beta" in value and "gamma" in value:
+                    break
+                time.sleep(0.3)
         except ProviderError as exc:
             if "error 5" not in str(exc):
                 raise
             self.skipTest(f"SendInput denied in this session: {exc}")
-        lines = value.replace("\r\n", "\n").split("\n")
+        # UWP Notepad reports line breaks as bare \r; classic as \r\n.
+        lines = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.assertIn("alpha", lines)
         self.assertIn("beta", lines)
         self.assertIn("gamma", lines)
@@ -244,9 +264,11 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.assertIn("name", focused)
         self.assertIn("automation_id", focused)
 
-    def _run_with_timeout(self, fn, timeout=10, label="op"):
+    def _run_with_timeout(self, fn, timeout=10, label="op", skip_on_timeout=True):
         """Run a UIA-heavy operation in a thread so a locked-session COM
-        hang doesn't block the suite forever. Skips on timeout."""
+        hang doesn't block the suite forever. Skips on timeout by default;
+        pass skip_on_timeout=False to fail instead (for ops where a hang
+        means the environment is broken, not merely slow)."""
         import threading
 
         result: list = []
@@ -262,7 +284,10 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         t.start()
         t.join(timeout)
         if t.is_alive():
-            self.skipTest(f"{label} timed out after {timeout}s (locked session?)")
+            msg = f"{label} timed out after {timeout}s (locked session?)"
+            if skip_on_timeout:
+                self.skipTest(msg)
+            self.fail(msg)
         if exc:
             raise exc[0]
         return result[0]
