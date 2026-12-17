@@ -110,6 +110,10 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         self.desktop = Desktop(WindowsProvider())
         try:
             self.window = self._wait_for_window()
+            # UWP Notepad may not populate its UIA tree until the window is
+            # activated; bring it to the foreground so element lookups work.
+            with contextlib.suppress(Exception):
+                self.window.activate(timeout=3.0)
         except Exception:
             # setUp failed before the test ran, so tearDown never will;
             # kill the Notepad we just spawned to avoid an orphan window.
@@ -205,15 +209,18 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         the classic Win32 "edit" control (pre-Win11 Notepad).
         """
         for role in ("document", "edit"):
-            for handle in self._find_editor(role):
+            for handle in self._find_editor(role, timeout=20.0):
                 if "value" in handle.element.patterns:
                     return handle
         self.fail("no document/edit control with a value pattern found in Notepad")
 
     def test_capture_tree_has_document(self):
         # Windows 11 Notepad is a UWP app: its text area is a "document"
-        # control, not the classic Win32 "edit" control.
-        els = self._find_editor("document", timeout=10.0)
+        # control, not the classic Win32 "edit" control. Older Windows
+        # (or the classic Notepad) expose "edit" instead, so accept either.
+        els = self._find_editor("document", timeout=20.0)
+        if not els:
+            els = self._find_editor("edit", timeout=20.0)
         self.assertGreaterEqual(len(els), 1)
         e = els[0].element
         self.assertEqual(e.window_id, self.window.window_id)
