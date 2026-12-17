@@ -124,6 +124,14 @@ to verify. Screenshots and clicks share the same physical-pixel
 coordinate system — no DPI conversion. To read small text, crop with
 `screenshot_region` (unscaled) instead of raising the width cap.
 
+**Repetitive tasks** — once you recognize a repeating UI pattern (e.g.
+submitting N similar forms), complete the FIRST iteration with
+`act`/`observe`/`verify` to learn the flow and coordinates. Once it
+succeeds, batch
+ALL subsequent iterations: each = ONE `batch` call with the known steps
+(coordinate-based `click` steps, `type_text`, inline `wait_for_stable`),
+changing only the variable input. This cuts N×12 round-trips to 1 + N.
+
 **Browsers (Chrome/Edge/web)** — UIA trees are heavy and incomplete:
 `find` can miss controls on small budgets, trees come back
 `truncated: true`, DOM changes stale refs fast.
