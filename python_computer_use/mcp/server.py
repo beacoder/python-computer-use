@@ -558,9 +558,11 @@ def build_server() -> MCPServer:
             "Batch-level params: auto_verify (default false — element "
             "actions run the same readback verification as act and fail on "
             "mismatch), verify_focus (default true — input steps fail unless "
-            "this window is foreground; SendInput goes to whatever has "
-            "focus), capture_reuse (default true — one tree walk serves all "
-            "step re-locations; the provider still verifies liveness).\n\n"
+            "this window is foreground; auto-activates once on focus loss "
+            "before failing), capture_reuse (default true — one tree walk "
+            "serves all step re-locations; the provider still verifies "
+            "liveness), step_timeout (default 10s — per-step deadline), "
+            "batch_timeout (default 60s — total batch deadline).\n\n"
             "type_text steps accept multi-line text ('\\n' presses Enter, "
             "'\\t' presses Tab), so a whole markdown body can be typed in one "
             "step; for fields that expose a value pattern prefer set_value "
@@ -580,6 +582,8 @@ def build_server() -> MCPServer:
         auto_verify: bool = False,
         verify_focus: bool = True,
         capture_reuse: bool = True,
+        step_timeout: float = 10.0,
+        batch_timeout: float = 60.0,
     ) -> list[TextContent | ImageContent]:
         parsed = json.loads(steps)
         return _text(
@@ -589,6 +593,8 @@ def build_server() -> MCPServer:
                 auto_verify=auto_verify,
                 verify_focus=verify_focus,
                 capture_reuse=capture_reuse,
+                step_timeout=step_timeout,
+                batch_timeout=batch_timeout,
             )
         )
 

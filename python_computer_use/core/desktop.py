@@ -916,6 +916,8 @@ class Window:
         auto_verify: bool = False,
         verify_focus: bool = True,
         capture_reuse: bool = True,
+        step_timeout: float = 10.0,
+        batch_timeout: float = 60.0,
     ) -> dict:
         """Execute multiple actions in one call.
 
@@ -989,6 +991,11 @@ class Window:
         - ``continue``: continue executing remaining steps
         - ``abort``: stop and mark remaining steps as ``skipped``
 
+        ``step_timeout`` (default 10s) and ``batch_timeout`` (default 60s)
+        bound worst-case execution time. A step that exceeds ``step_timeout``
+        is marked failed; the batch stops scheduling new steps once
+        ``batch_timeout`` elapses (remaining steps are skipped).
+
         Returns a dict with:
         - ``status``: overall status (success, failed, aborted)
         - ``total_steps``: number of steps in the input
@@ -1017,6 +1024,10 @@ class Window:
         """
         if on_error not in _VALID_ON_ERROR:
             raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
+        if step_timeout <= 0:
+            raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
+        if batch_timeout <= 0:
+            raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
         errors = self._validate_batch_steps(steps)
         if errors:
             return {
@@ -1034,15 +1045,39 @@ class Window:
             "auto_verify": auto_verify,
             "verify_focus": verify_focus,
             "capture_reuse": capture_reuse,
-            "cache": {"elements": None},
+            "cache": {"elements": None, "snapshot": None},
+            "capture_budget": None,
         }
 
         def capture_fn(fresh: bool = False) -> list[Element]:
             if fresh or not capture_reuse or ctx["cache"]["elements"] is None:
-                ctx["cache"]["elements"] = self._capture()
+                budget = ctx.get("capture_budget") or {}
+                ctx["cache"]["elements"] = self._capture(
+                    max_depth=budget.get("max_depth", 8),
+                    max_elements=budget.get("max_elements", 500),
+                )
+                # A new capture invalidates the snapshot built from the old
+                # one: its refs point at elements that are no longer the
+                # objects the cache holds.
+                ctx["cache"]["snapshot"] = None
             return ctx["cache"]["elements"]
 
+        def snapshot_fn():
+            """Snapshot of the current capture, reused until the cache refreshes.
+
+            Locator steps need a snapshot to assign refs, but registering a
+            new snapshot per step would churn the ref index and evict the
+            snapshots the batch pinned. One snapshot per capture generation
+            keeps locator steps as cheap as ref steps.
+            """
+            snap = ctx["cache"]["snapshot"]
+            if snap is None:
+                snap = self._state.new_snapshot(self.window_id, capture_fn())
+                ctx["cache"]["snapshot"] = snap
+            return snap
+
         ctx["capture_fn"] = capture_fn
+        ctx["snapshot_fn"] = snapshot_fn
 
         def pin_ref(ref) -> None:
             if not ref or (isinstance(ref, str) and ref.startswith("$")):
@@ -1061,6 +1096,7 @@ class Window:
             results: list[dict] = []
             failed = 0
             aborted = False
+            batch_deadline = time.monotonic() + batch_timeout
             for i, step in enumerate(steps):
                 if aborted:
                     results.append(
@@ -1071,6 +1107,19 @@ class Window:
                             "status": "skipped",
                         }
                     )
+                    continue
+
+                if time.monotonic() >= batch_deadline:
+                    results.append(
+                        {
+                            "step": i,
+                            "id": step.get("id"),
+                            "action": step.get("action", ""),
+                            "status": "skipped",
+                            "error": f"batch_timeout ({batch_timeout}s) exceeded",
+                        }
+                    )
+                    aborted = True
                     continue
 
                 step, sub_error = self._substitute_captures(step, ctx["captured"])
@@ -1084,7 +1133,18 @@ class Window:
                         "error": sub_error,
                     }
                 else:
+                    step_start = time.monotonic()
+                    ctx["step_deadline"] = step_start + step_timeout
+                    ctx["batch_deadline"] = batch_deadline
                     result = self._execute_batch_step(i, step, ctx)
+                    activate_elapsed = ctx.pop("activate_elapsed", 0.0)
+                    if (
+                        result["status"] == "success"
+                        and step.get("action", "") not in _BATCH_WAIT_ACTIONS
+                        and time.monotonic() - step_start - activate_elapsed > step_timeout
+                    ):
+                        result["status"] = "failed"
+                        result["error"] = f"step_timeout ({step_timeout}s) exceeded"
                 results.append(result)
                 if result["status"] != "success":
                     failed += 1
@@ -1199,25 +1259,50 @@ class Window:
         return errors
 
     def _resolve_batch_ref(self, step: dict, action: str, ctx: dict | None = None) -> ElementHandle:
-        """Resolve a ref or locator to an ElementHandle for batch steps."""
+        """Resolve a ref or locator to an ElementHandle for batch steps.
+
+        Locator steps resolve against the batch capture (not a private
+        ``find`` walk) so they share the capture cache and the escalated
+        budget with ref steps; otherwise a deep element reachable only at
+        the find-level budget would fail for locator steps while succeeding
+        for ref steps.
+        """
         ref = step.get("ref")
         if ref:
             el = self._state.get_element(ref)
             capture = ctx["capture_fn"] if ctx else None
             return ElementHandle(self, el, capture=capture)
         locator = step.get("locator")
-        if locator:
-            return self.find(
-                role=locator.get("role"),
-                name=locator.get("name"),
-                automation_id=locator.get("automation_id"),
-            )
-        if action == "wait_for_element":
-            return self.find(
-                role=step.get("role"),
-                name=step.get("name"),
-                automation_id=step.get("automation_id"),
-            )
+        if locator or action == "wait_for_element":
+            loc = locator or step
+            capture = ctx["capture_fn"] if ctx else None
+            try:
+                snap = (
+                    ctx["snapshot_fn"]()
+                    if ctx
+                    else self._state.new_snapshot(self.window_id, self._capture())
+                )
+                el = Locator(snap.elements).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+            except LookupError:
+                if not ctx:
+                    raise
+                # The element may exist below the default capture budget
+                # (deep web/Electron trees). Escalate once, exactly like a
+                # stale ref does, instead of reporting "not found" for an
+                # element that is merely out of reach.
+                ctx["capture_budget"] = {"max_depth": 20, "max_elements": 3000}
+                ctx["capture_fn"](fresh=True)
+                snap = ctx["snapshot_fn"]()
+                el = Locator(snap.elements).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+            return ElementHandle(self, el, capture=capture)
         raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
 
     def _warm_ref(self, handle: ElementHandle, ctx: dict) -> None:
@@ -1230,12 +1315,29 @@ class Window:
         still re-locates the live control at act time, so this can never
         cause double-clicking: an exception here fails the step before any
         action runs.
+
+        If the fresh capture (default 8/500 budget) still cannot find the
+        element, escalates to find-level budget (20/3000) before declaring
+        the ref stale. This handles deep web/Electron trees where the
+        element exists but is beyond the default capture depth. The
+        escalated budget is written back into the batch cache so subsequent
+        steps benefit from the deeper capture without re-walking.
+
+        Only used with ``capture_reuse``: the escalation needs a pre-flight
+        resolve, which costs an extra capture. With ``capture_reuse=False``
+        every action already walks the tree fresh at the default budget, so
+        a pre-flight would double the walks for no benefit.
         """
         try:
             handle._resolved()
         except (ProviderError, StaleRefError):
             ctx["capture_fn"](fresh=True)
-            handle._resolved(fresh=True)
+            try:
+                handle._resolved(fresh=True)
+            except (ProviderError, StaleRefError):
+                ctx["capture_budget"] = {"max_depth": 20, "max_elements": 3000}
+                ctx["capture_fn"](fresh=True)
+                handle._resolved()
 
     def _execute_batch_step(self, i: int, step: dict, ctx: dict) -> dict:
         """Execute a single batch step and return its result dict."""
@@ -1341,12 +1443,20 @@ class Window:
             if ctx["verify_focus"]:
                 active = desktop.get_active_window()
                 if active is None or active.window_id != self.window_id:
-                    raise ProviderError(
-                        "input would be delivered to "
-                        f"{active.title if active else 'no active window'!r}, "
-                        f"not this window ({self.title!r}); re-activate the target "
-                        "window (activate_window) and retry, or set verify_focus=False"
-                    )
+                    activate_start = time.monotonic()
+                    act_result = self.activate()
+                    ctx["activate_elapsed"] = time.monotonic() - activate_start
+                    active = desktop.get_active_window()
+                    if active is None or active.window_id != self.window_id:
+                        raise ProviderError(
+                            "input would be delivered to "
+                            f"{active.title if active else 'no active window'!r}, "
+                            f"not this window ({self.title!r}); auto-activate "
+                            f"failed (attempts={act_result['attempts']}, "
+                            f"foreground={act_result.get('foreground')}); "
+                            "set verify_focus=False to bypass"
+                        )
+                    result["auto_activated"] = True
                 result["delivered_to"] = {"window_id": active.window_id, "title": active.title}
             if action == "type_text":
                 desktop.type_text(step["text"])
@@ -1371,6 +1481,17 @@ class Window:
         elif action in _BATCH_WAIT_ACTIONS:
             timeout = step.get("timeout", 10.0)
             interval = step.get("interval", 0.25)
+            # A wait step's own timeout must not outlive the step/batch
+            # budget: otherwise a single wait_for_* with timeout=60 blows
+            # through a 15s step_timeout and a 120s batch_timeout, and the
+            # post-hoc check can only report the overrun after the fact.
+            remaining = [
+                limit - time.monotonic()
+                for limit in (ctx.get("step_deadline"), ctx.get("batch_deadline"))
+                if limit is not None
+            ]
+            if remaining:
+                timeout = max(0.0, min(timeout, min(remaining)))
             if action == "wait_for_element":
                 handle = self.wait_for_element(
                     role=step.get("role") or step.get("locator", {}).get("role"),
