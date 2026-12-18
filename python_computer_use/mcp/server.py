@@ -184,7 +184,11 @@ def _timed(fn):
     return wrapper
 
 
-INSTRUCTIONS = """\
+# Usage guidance ("when to use / when NOT to use") lives here in the
+# server-level instructions rather than in each tool's description, so the
+# descriptions stay short contracts and the guidance is always in context.
+# Mirrors the per-tool ``instructions`` attribute of python_agent_harness.
+_SAFETY_INSTRUCTIONS = """\
 python-computer-use exposes control of the local Windows desktop to the \
 MCP client: it can list and focus windows, read UI accessibility trees, \
 and click, type, or act in any application, including apps containing \
@@ -194,6 +198,67 @@ files, sending messages, closing windows).
 Avoid connecting this server to clients you do not trust, and review \
 each tool call before allowing it: `act`/`batch` can reach whatever \
 window currently has focus."""
+
+_TOOL_INSTRUCTIONS = {
+    "list_windows": """\
+**When to use `list_windows`:**
+- Use this first to find the window_id of the application you want to interact with.
+- Discovering which apps are running, or a window's title/process/rect/is_active.
+""",
+    "get_active_window": """\
+**When to use `get_active_window`:**
+- To find out which window will receive keyboard input from act/batch.
+""",
+    "activate_window": """\
+**When to use `activate_window`:**
+- Before typing or using keyboard shortcuts when the target window is not
+  already in the foreground.
+
+**When ok=false:**
+- The window did NOT become foreground — do not proceed with keyboard input
+  on the assumption that focus landed. Re-activate or investigate.
+""",
+    "observe": """\
+**When to use `observe`:**
+- Always observe before acting; observe again when an action fails or the
+  UI state is unexpected.
+- mode='find': when searching for a specific control.
+- mode='children': when you only need one level (menus, list views).
+- mode='screenshot': when visual layout matters and the accessibility tree
+  doesn't capture what you need.
+""",
+    "act": """\
+**When to use `act`:**
+- Single actions where you need to verify the result before proceeding.
+
+**When NOT to use `act`:**
+- For predictable multi-step sequences → use `batch`.
+""",
+    "batch": """\
+**When to use `batch`:**
+- The target elements and action sequence are already understood.
+- Batch independent actions whenever possible.
+
+**When NOT to use `batch`:**
+- To explore an unfamiliar UI → observe first, then batch only when you
+  know the full sequence.
+""",
+    "wait": """\
+**When to use `wait`:**
+- After triggering an async operation (e.g. clicking Save), to wait for
+  the UI to reflect the change before proceeding.
+""",
+    "verify": """\
+**When to use `verify`:**
+- After an action, to check that the operation actually succeeded — don't
+  assume success just because the tool returned ok.
+
+**If verification fails:** observe again and revise your plan — don't
+blindly repeat the action.
+""",
+}
+
+INSTRUCTIONS = "\n\n".join([_SAFETY_INSTRUCTIONS, "\n".join(_TOOL_INSTRUCTIONS.values())])
 
 _desktop: Desktop | None = None
 
@@ -336,9 +401,8 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "List all visible top-level windows. Use this first to find the "
-            "window_id of the application you want to interact with. Returns "
-            "window_id, title, process_name, rect, and is_active for each."
+            "List all visible top-level windows. Returns window_id, title, "
+            "process_name, rect, and is_active for each."
         ),
         annotations=_RO,
     )
@@ -348,10 +412,7 @@ def build_server() -> MCPServer:
         return _text([_win_dict(w) for w in _d().list_windows()])
 
     @server.tool(
-        description=(
-            "Get the currently active (foreground) window. Use this to find "
-            "out which window will receive keyboard input from act/batch."
-        ),
+        description=("Get the currently active (foreground) window."),
         annotations=_RO,
     )
     @_keep_error_text
@@ -362,22 +423,18 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Activate (focus) a window by window_id. Required before typing "
-            "or using keyboard shortcuts if the target window is not already "
-            "in the foreground.\n\n"
+            "Activate (focus) a window by window_id.\n\n"
             "SELF-VERIFIED: after the activate call the server polls the "
             "foreground window, because Windows can silently refuse to move "
             "focus (foreground lock, another window stealing it back). "
             "Returns {ok, window_id, active, attempts, foreground}: ok=false "
-            "means the window did NOT become foreground within timeout — do "
-            "not proceed with keyboard input on the assumption that focus "
-            "landed; re-activate or investigate. The provider escalates "
-            "(AttachThreadInput / ALT tap / minimize+restore) and the server "
-            "retries up to 'attempts' times and requires the window to stay "
-            "foreground briefly (focus stolen right after landing counts as "
-            "a failure). 'foreground' names the window that actually has "
-            "focus, so a thief (snap assist, launcher, another app) is "
-            "visible in the result."
+            "means the window did NOT become foreground within timeout. The "
+            "provider escalates (AttachThreadInput / ALT tap / "
+            "minimize+restore) and the server retries up to 'attempts' times "
+            "and requires the window to stay foreground briefly (focus "
+            "stolen right after landing counts as a failure). 'foreground' "
+            "names the window that actually has focus, so a thief (snap "
+            "assist, launcher, another app) is visible in the result."
         ),
         annotations=_FOCUS,
     )
@@ -393,29 +450,23 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Inspect the current UI. This is the primary observation tool — "
-            "use it at the start of every task and whenever the UI state is "
-            "uncertain.\n\n"
+            "Inspect the current UI.\n\n"
             "Modes:\n"
             "- mode='tree' (default): Capture a pruned accessibility tree of "
             "the window. Returns snapshot_id and elements with refs. Refs are "
             "only valid for actions taken shortly after; the engine "
             "re-validates them on every use.\n"
             "- mode='find': Find elements by role/name/automation_id. Returns "
-            "matching elements with refs. Use when searching for a specific "
-            "control. Searches the whole window inside the app (UIA FindAll; "
-            "max_elements caps the results, default 3000), so it is far "
-            "cheaper than mode='tree'. Roles are UIA control types: text fields are 'edit', "
-            "multiline text areas usually 'edit' or 'document'.\n"
-            "- mode='children': List direct children of an element by ref. "
-            "Cheaper than a full tree when you only need one level (menus, "
-            "list views).\n"
+            "matching elements with refs. Searches the whole window inside "
+            "the app (UIA FindAll; max_elements caps the results, default "
+            "3000), so it is far cheaper than mode='tree'. Roles are UIA "
+            "control types: text fields are 'edit', multiline text areas "
+            "usually 'edit' or 'document'.\n"
+            "- mode='children': List direct children of an element by ref.\n"
             "- mode='info': Get details for a single element by ref.\n"
             "- mode='screenshot': Capture the entire virtual desktop (all "
             "monitors). Returns an image plus a metadata block "
-            "{image: {width, height, mime_type, scale, source}}. Use when "
-            "visual layout matters and the accessibility tree doesn't "
-            "capture what you need.\n"
+            "{image: {width, height, mime_type, scale, source}}.\n"
             "- mode='screenshot_window': Capture a specific window's current "
             "on-screen rect. Returns an image.\n"
             "- mode='screenshot_region': Capture an arbitrary screen region. "
@@ -434,9 +485,7 @@ def build_server() -> MCPServer:
             "space, not the downscaled image pixels.\n\n"
             "Returns elapsed_ms (wall time of the call) alongside the payload, "
             "except for list-valued find/children results whose shape stays a "
-            "bare JSON array.\n\n"
-            "When to use: Always observe before acting. If an action fails or "
-            "the UI is unexpected, observe again."
+            "bare JSON array."
         ),
         annotations=_RO,
     )
@@ -522,10 +571,7 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Perform a single atomic action on the desktop. Use this for "
-            "uncertain interactions where you need to verify each step before "
-            "proceeding. For predictable multi-step sequences, use batch "
-            "instead.\n\n"
+            "Perform a single atomic action on the desktop.\n\n"
             "SELF-VERIFIED — ok=false means the action was delivered but the "
             "expected effect was NOT observed, instead of a silent false "
             "success:\n"
@@ -575,9 +621,7 @@ def build_server() -> MCPServer:
             "- action='scroll': Scroll at position (params: x, y, optional dx, dy; "
             "dy>0 scrolls up, dx>0 right)\n"
             "- action='drag': Drag from one point to another (params: start_x, "
-            "start_y, end_x, end_y, optional button)\n\n"
-            "When to use: Single actions where you need to verify the result "
-            "before proceeding. If you know the full sequence, use batch."
+            "start_y, end_x, end_y, optional button)"
         ),
         annotations=_WR,
     )
@@ -692,10 +736,7 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Execute a sequence of known UI actions in one call. Use this "
-            "when the target elements and action sequence are already "
-            "understood. Do not use it to explore an unfamiliar UI — observe "
-            "first, then batch only when you know the full sequence.\n\n"
+            "Execute a sequence of known UI actions in one call.\n\n"
             "'steps' is a JSON array (a JSON-encoded string of the array is "
             "also accepted). Each step is an object with 'action' and "
             "action-specific "
@@ -769,9 +810,7 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Wait for a UI condition to be met. Use this after triggering an "
-            "async operation (e.g. clicking Save) to wait for the UI to "
-            "reflect the change before proceeding.\n\n"
+            "Wait for a UI condition to be met.\n\n"
             "Conditions:\n"
             "- condition='element': Wait until an element matching "
             "role/name/automation_id appears. Searches as deep as "
@@ -906,9 +945,7 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Check expected UI state after an action. Use this to verify that "
-            "an operation actually succeeded — don't assume success just "
-            "because the tool returned ok.\n\n"
+            "Check expected UI state after an action.\n\n"
             "Checks:\n"
             "- check='value': Verify element's value equals expected. "
             "Requires ref and expected.\n"
@@ -916,8 +953,7 @@ def build_server() -> MCPServer:
             "Requires ref and state.\n"
             "- check='visible': Verify element is visible (not offscreen). "
             "Requires ref.\n\n"
-            "Returns {verified: bool}. If verification fails, observe again "
-            "and revise your plan — don't blindly repeat the action."
+            "Returns {verified: bool}."
         ),
         annotations=_RO,
     )

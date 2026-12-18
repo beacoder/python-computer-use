@@ -58,6 +58,31 @@ class McpServerTests(unittest.TestCase):
         }
         self.assertEqual(tools, expected)
 
+    def test_instructions_cover_every_tool(self):
+        # Usage guidance ("when to use / when NOT to use") lives in the
+        # server-level instructions, keyed per tool; each tool's description
+        # stays a short factual contract.
+        self.assertEqual(
+            set(mcp_server._TOOL_INSTRUCTIONS),
+            {
+                "list_windows",
+                "get_active_window",
+                "activate_window",
+                "observe",
+                "act",
+                "batch",
+                "wait",
+                "verify",
+            },
+        )
+        srv = mcp_server.build_server()
+        instructions = srv.instructions
+        for name in mcp_server._TOOL_INSTRUCTIONS:
+            self.assertIn(name, instructions, f"instructions miss {name}")
+        for tool in asyncio.run(srv.list_tools()):
+            self.assertNotIn("When to use", tool.description, tool.name)
+            self.assertNotIn("When NOT to use", tool.description, tool.name)
+
     def test_discriminators_are_schema_enums(self):
         srv = mcp_server.build_server()
         tools = {t.name: t for t in asyncio.run(srv.list_tools())}
