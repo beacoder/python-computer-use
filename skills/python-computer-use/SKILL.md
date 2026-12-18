@@ -15,7 +15,7 @@ control again on every use, and most read back their effect.
 **Observe → Act → Verify → Recover.**
 
 - `observe` before acting; re-observe when the UI is not what you expect.
-- Batch every sequence you already know; use `act` when a step's
+- Batch independent actions whenever possible; Batch every sequence you already know; use `act` when a step's
   outcome decides the next one.
 - `ok: true` means the action ran and its built-in check (if any)
   passed, not that the task succeeded. Check outcomes that matter.
