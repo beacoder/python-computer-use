@@ -31,8 +31,8 @@ venv must exist at `./venv` or it cannot resolve imports.
 ## Architecture
 
 - `python_computer_use/core/` — platform-independent: `Desktop`/`Window`/
-  `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types.
-  Never touches OS APIs.
+  `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types,
+  key names/chord parsing (keys.py). Never touches OS APIs.
 - `python_computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
   (`ProviderError`, `ElementNotFoundError`, `StaleRefError`, `WaitTimeout`)
   + `retry()` helper. New platforms implement this ABC.
@@ -73,7 +73,10 @@ venv must exist at `./venv` or it cannot resolve imports.
   leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
-  against a fresh tree and raises `StaleRefError` if gone. Batched elements
+  against a fresh tree and raises `StaleRefError` if gone. Among identical
+  controls the original RuntimeId wins (otherwise `AmbiguousElementError`);
+  when the default 8/500 walk is truncated, resolution retries at the
+  find-level 20/3000 budget (`DEEP_MAX_*`). Batched elements
   (e.g. from `get_children`) must be registered in ONE snapshot, not one per
   element (the snapshot history is bounded, so per-element snapshots evict
   useful history fast). Ref lookup is O(1) via a ref index; snapshots expire

@@ -117,27 +117,44 @@ class StateManager:
 
         `capture` is a zero-arg callable returning list[Element] for the
         window. Raises StaleRefError if the element can no longer be found.
+
+        Among elements sharing the identity, the one with the original
+        RuntimeId wins; several matches without it raise
+        AmbiguousElementError instead of acting on the first one.
         """
-        from python_computer_use.providers.base import StaleRefError
+        from python_computer_use.providers.base import AmbiguousElementError, StaleRefError
 
         original = self.get_element(ref)
         if original.window_id and original.window_id != window_id:
             raise StaleRefError(
                 f"Ref {ref} belongs to window {original.window_id!r}, not {window_id!r}"
             )
-        fresh = capture()
-        for el in fresh:
-            if el.identity and el.identity == original.identity:
-                # Carry the original ref onto the live element: callers use
-                # the resolved element's ref (e.g. get_children sets it as
-                # the children's parent_ref), and a ref="" here would
-                # silently break those links.
-                el.ref = original.ref
-                return el
+        matches = [el for el in capture() if el.identity and el.identity == original.identity]
+        if original.runtime_id:
+            same = [el for el in matches if el.runtime_id == original.runtime_id]
+            if same:
+                matches = same[:1]
+            elif self._had_duplicates(ref, original):
+                # The ref was one of several identical controls; without its
+                # RuntimeId, a survivor may be a different one of them.
+                matches = []
+        if len(matches) > 1:
+            raise AmbiguousElementError(
+                f"Ref {ref} ({original.role}/{original.name!r}): {len(matches)} live elements "
+                "match and none carries the original RuntimeId; re-observe and use a fresh ref"
+            )
+        if matches:
+            # Keep the original ref: callers use it (e.g. as children's parent_ref).
+            matches[0].ref = original.ref
+            return matches[0]
         raise StaleRefError(
             f"Ref {ref} ({original.role}/{original.name!r}) is stale: "
             "element no longer found in the window"
         )
+
+    def _had_duplicates(self, ref: str, original: Element) -> bool:
+        snap = self._snapshots[self._ref_index[ref][0]]
+        return sum(1 for e in snap.elements if e.identity == original.identity) > 1
 
     def _expire(self, max_age: float | None = None) -> None:
         limit = self._max_age if max_age is None else max_age

@@ -16,6 +16,12 @@ from python_computer_use.providers.base import (
     WaitTimeout,
 )
 
+# Search budget for targeted lookups (MCP find, wait_for_element) and the
+# fallback when a default-budget walk is truncated: browser pages bury their
+# fields far below the window chrome.
+DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS = 20, 3000
+_DEEP_BUDGET = {"max_depth": DEEP_MAX_DEPTH, "max_elements": DEEP_MAX_ELEMENTS}
+
 
 def _validate_wait_args(timeout: float, interval: float) -> None:
     if timeout < 0:
@@ -73,6 +79,21 @@ _TYPE_READBACK_SETTLE_S = 0.15
 _TYPE_READBACK_RETRIES = 3
 
 
+def _inserted_text(before: str, after: str) -> str:
+    """The part of *after* not shared with *before* as a common prefix/suffix.
+
+    Text already in the field must not count as typed: otherwise dropped
+    keystrokes pass whenever the field already contained the same words.
+    """
+    p = 0
+    while p < min(len(before), len(after)) and before[p] == after[p]:
+        p += 1
+    s = 0
+    while s < min(len(before), len(after)) - p and before[-1 - s] == after[-1 - s]:
+        s += 1
+    return after[p : len(after) - s]
+
+
 def _type_readback_verification(
     text: str, before: dict[str, Any] | None, after: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -114,8 +135,9 @@ def _type_readback_verification(
     if after_value == before["value"]:
         return _result(True, False, "value unchanged after typing (the input had no effect)")
     after_norm = _normalized(after_value)
+    inserted = _inserted_text(_normalized(before["value"]), after_norm)
     missing = [
-        line for line in _normalized(text).split("\n") if line.strip() and line not in after_norm
+        line for line in _normalized(text).split("\n") if line.strip() and line not in inserted
     ]
     if missing:
         return _result(True, False, f"typed text missing from the field: {missing[:3]!r}")
@@ -247,11 +269,7 @@ class ElementHandle:
                 self._window.window_id,
                 lambda: capture_fn(fresh=fresh),
             )
-        return self._window._state.resolve(
-            self._element.ref,
-            self._window.window_id,
-            lambda: self._window._capture(),
-        )
+        return self._window._resolve(self._element.ref)
 
     def click(self) -> None:
         self._window._provider.click_element(self._resolved())
@@ -383,6 +401,30 @@ class Window:
             max_elements=max_elements,
             include_offscreen=include_offscreen,
         ).elements
+
+    def _resolve(self, ref: str) -> Element:
+        """Resolve *ref* at the default budget, then at the deep one if that walk was truncated.
+
+        Refs from a deep ``find`` would otherwise go stale on every action.
+        """
+        truncated = False
+
+        def shallow() -> list[Element]:
+            nonlocal truncated
+            cap = self._provider.capture_tree(self.window_id, max_depth=8, max_elements=500)
+            truncated = cap.truncated
+            return cap.elements
+
+        try:
+            return self._state.resolve(ref, self.window_id, shallow)
+        except StaleRefError:
+            if not truncated:
+                raise
+        return self._state.resolve(
+            ref,
+            self.window_id,
+            lambda: self._capture(max_depth=DEEP_MAX_DEPTH, max_elements=DEEP_MAX_ELEMENTS),
+        )
 
     def observe(
         self,
@@ -668,6 +710,8 @@ class Window:
         enabled: bool | None = None,
         timeout: float = 10.0,
         interval: float = 0.25,
+        max_depth: int = 8,
+        max_elements: int = 500,
     ) -> ElementHandle:
         """Poll until an element matching the locator appears.
 
@@ -681,7 +725,7 @@ class Window:
         while True:
             raw: list[Element] = []
             try:
-                raw = self._capture()
+                raw = self._capture(max_depth=max_depth, max_elements=max_elements)
                 els = Locator(raw).find(
                     role=role,
                     name=name,
@@ -727,18 +771,13 @@ class Window:
         _validate_wait_args(timeout, interval)
 
         def _check(w: Window) -> bool:
+            # Track the ref itself: an identical sibling must not keep it "visible".
             try:
-                els = Locator(w._capture()).find(
-                    role=element.element.role,
-                    name=element.element.name,
-                    automation_id=element.element.automation_id,
-                )
+                return w._resolve(element.element.ref).offscreen
+            except StaleRefError:
+                return True
             except ProviderError:
                 return False
-            if not els:
-                return True
-            # Still present: hidden only if every match is offscreen.
-            return all(e.offscreen for e in els)
 
         return self.wait_until(_check, timeout=timeout, interval=interval)
 
@@ -754,7 +793,7 @@ class Window:
 
         def _check(w: Window) -> bool:
             try:
-                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+                resolved = w._resolve(element.element.ref)
                 return resolved.enabled
             except (ProviderError, StaleRefError):
                 return False
@@ -783,7 +822,7 @@ class Window:
         def _check(w: Window) -> bool:
             nonlocal seen_from
             try:
-                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+                resolved = w._resolve(element.element.ref)
             except (ProviderError, StaleRefError):
                 return False
             if from_state in resolved.states:
@@ -874,7 +913,7 @@ class Window:
 
         def _check(w: Window) -> bool:
             try:
-                resolved = w._state.resolve(element.element.ref, w.window_id, lambda: w._capture())
+                resolved = w._resolve(element.element.ref)
                 return state in resolved.states
             except (ProviderError, StaleRefError):
                 return False
@@ -891,9 +930,7 @@ class Window:
     def verify_state(self, element: ElementHandle, state: str) -> bool:
         """Check (once, no retry) that *state* is in the element's states."""
         try:
-            resolved = self._state.resolve(
-                element.element.ref, self.window_id, lambda: self._capture()
-            )
+            resolved = self._resolve(element.element.ref)
             return state in resolved.states
         except (ProviderError, StaleRefError):
             return False
@@ -901,9 +938,7 @@ class Window:
     def verify_visible(self, element: ElementHandle) -> bool:
         """Check (once, no retry) that the element is onscreen."""
         try:
-            resolved = self._state.resolve(
-                element.element.ref, self.window_id, lambda: self._capture()
-            )
+            resolved = self._resolve(element.element.ref)
             return not resolved.offscreen
         except (ProviderError, StaleRefError):
             return False
@@ -1294,7 +1329,7 @@ class Window:
                 # (deep web/Electron trees). Escalate once, exactly like a
                 # stale ref does, instead of reporting "not found" for an
                 # element that is merely out of reach.
-                ctx["capture_budget"] = {"max_depth": 20, "max_elements": 3000}
+                ctx["capture_budget"] = dict(_DEEP_BUDGET)
                 ctx["capture_fn"](fresh=True)
                 snap = ctx["snapshot_fn"]()
                 el = Locator(snap.elements).find_one(
@@ -1335,7 +1370,7 @@ class Window:
             try:
                 handle._resolved(fresh=True)
             except (ProviderError, StaleRefError):
-                ctx["capture_budget"] = {"max_depth": 20, "max_elements": 3000}
+                ctx["capture_budget"] = dict(_DEEP_BUDGET)
                 ctx["capture_fn"](fresh=True)
                 handle._resolved()
 
@@ -1377,6 +1412,8 @@ class Window:
                         self._state.pin(sid)
                         ctx["pinned"].append(sid)
             if result.pop("_auto_verify_failed", False) and result["status"] == "success":
+                result["status"] = "verification_failed"
+            if result.get("verified") is False:
                 result["status"] = "verification_failed"
             verify = step.get("verify")
             if verify:
@@ -1500,6 +1537,8 @@ class Window:
                     or step.get("locator", {}).get("automation_id"),
                     timeout=timeout,
                     interval=interval,
+                    max_depth=step.get("max_depth", DEEP_MAX_DEPTH),
+                    max_elements=step.get("max_elements", DEEP_MAX_ELEMENTS),
                 )
                 result["_handle"] = handle
                 result["element"] = handle.element.to_dict()

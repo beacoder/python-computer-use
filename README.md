@@ -17,7 +17,7 @@ One core, three faces:
 | Face | Use it for |
 |---|---|
 | **Library** — `from python_computer_use import Desktop` | Script desktop automation in Python |
-| **MCP server** — 29 tools on stdio | Let agents (python-agent-harness, Claude Code, ...) drive the desktop |
+| **MCP server** — 8 tools on stdio | Let agents (python-agent-harness, Claude Code, ...) drive the desktop |
 | **CLI** — `python-computer-use ...` | Manual debugging: windows, UI tree, screenshots, input |
 
 Generic by design: it drives *any* app through the same API (it doesn't know what Excel "means"). Windows today (UIA); macOS/Linux planned.
@@ -83,14 +83,16 @@ If the launcher isn't on PATH, point `command` at the venv script explicitly:
 }
 ```
 
-**python-agent-harness** (`~/.config/python-agent-harness/config.json`):
+**python-agent-harness** (`%APPDATA%\python-agent-harness\config.json`; needs the harness's `[mcp]` extra):
 
 ```json
 {
-  "mcpServers": {
-    "python-computer-use": {
-      "command": "python-computer-use",
-      "args": ["mcp"]
+  "mcp": {
+    "servers": {
+      "python-computer-use": {
+        "command": "python-computer-use",
+        "args": ["mcp"]
+      }
     }
   }
 }
@@ -98,7 +100,7 @@ If the launcher isn't on PATH, point `command` at the venv script explicitly:
 
 > Windows only: the client host (Claude, the harness) must run on the same Windows machine as the target apps.
 
-Tool groups: **windows** (`list_windows`, `get_active_window`, `activate_window`, `get_window_info`) · **accessibility** (`observe`, `find_elements`, `get_children`, `get_element_info`) · **element actions** (`click_element`, `set_value`, `get_value`, `toggle_element`, `select_element`, `expand_element`, `collapse_element`, `batch`) · **wait/verify** (`wait_for_element`, `verify_value`, `verify_state`, `verify_visible`) · **vision/input** (`screenshot`, `click`, `right_click`, `double_click`, `type_text`, `keypress`, `hotkey`, `scroll`, `drag`).
+Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · **`observe`** (tree / find / children / info / screenshots) · **`act`** (element actions and raw input) · **`batch`** (known multi-step sequences) · **`wait`** · **`verify`**. `mode` / `action` / `condition` / `check` are schema enums; a call missing a parameter its mode needs fails with an error naming the missing parameters.
 
 ## How it works
 

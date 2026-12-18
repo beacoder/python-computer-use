@@ -80,8 +80,10 @@ Known sequences in one call — do not use it to explore.
 - Steps: all `act` actions (element steps take `ref` or a `locator`
   resolved at execution time), inline `wait_for_*` (self-verifying:
   timeout marks the step `failed`), plus `screenshot`, `observe`,
-  `verify_value`/`verify_state`/`verify_visible`. `type_text` steps
-  accept multi-line text.
+  `verify_value`/`verify_state`/`verify_visible` (`verified: false`
+  marks the step `verification_failed`). `type_text` steps accept
+  multi-line text. `screenshot` steps (1600px cap by default) return
+  image blocks after the JSON; the step carries `image_index`.
 - Per-step `verify` (value/state/visible); batch-level `auto_verify`
   (default false) runs `act`-style readback on element actions.
 - Dynamic refs: a step declares `as: 'name'` (element actions and
@@ -98,7 +100,8 @@ Known sequences in one call — do not use it to explore.
 
 - `wait` conditions: `element`, `hidden`, `enabled`, `state`,
   `state_change`, `value`, `stable`, `active`, `window`,
-  `window_closed`; all accept `timeout`/`interval`.
+  `window_closed`; all accept `timeout`/`interval`. `element` searches
+  as deep as `observe mode='find'`.
 - `verify` checks: `value`, `state`, `visible` → `{verified: bool}`.
 - Use the cheapest reliable verification. A successful action does
   not necessarily mean the intended application state was reached.

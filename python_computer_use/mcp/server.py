@@ -5,18 +5,125 @@ import functools
 import json
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
-from python_computer_use.core.desktop import Desktop, ElementHandle
+from python_computer_use.core.desktop import (
+    DEEP_MAX_DEPTH,
+    DEEP_MAX_ELEMENTS,
+    Desktop,
+    ElementHandle,
+)
 from python_computer_use.core.types import Point, Rect
 
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 _WR = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 _FOCUS = ToolAnnotations(read_only_hint=False, destructive_hint=False)
+
+# Literal types put the allowed values into the JSON schema as an enum.
+ObserveMode = Literal[
+    "tree", "find", "children", "info", "screenshot", "screenshot_window", "screenshot_region"
+]
+ActAction = Literal[
+    "click_element",
+    "set_value",
+    "get_value",
+    "toggle",
+    "select",
+    "expand",
+    "collapse",
+    "type_text",
+    "keypress",
+    "hotkey",
+    "click",
+    "double_click",
+    "right_click",
+    "scroll",
+    "drag",
+]
+WaitCondition = Literal[
+    "element",
+    "hidden",
+    "enabled",
+    "state",
+    "state_change",
+    "value",
+    "stable",
+    "active",
+    "window",
+    "window_closed",
+]
+VerifyCheck = Literal["value", "state", "visible"]
+ImageFormat = Literal["png", "jpeg"]
+MouseButton = Literal["left", "right", "middle"]
+OnError = Literal["stop", "continue", "abort"]
+
+
+# Required parameters per mode/action, checked at the top of each tool.
+# The asserts left in the branches only narrow types for pyright.
+_EL = ("window_id", "ref")
+_XY = ("x", "y")
+_OBSERVE_REQUIRES: dict[str, tuple[str, ...]] = {
+    "tree": ("window_id",),
+    "find": ("window_id",),
+    "children": _EL,
+    "info": ("ref",),
+    "screenshot": (),
+    "screenshot_window": ("window_id",),
+    "screenshot_region": ("left", "top", "width", "height"),
+}
+_ACT_REQUIRES: dict[str, tuple[str, ...]] = {
+    "click_element": _EL,
+    "set_value": (*_EL, "value"),
+    "get_value": _EL,
+    "toggle": _EL,
+    "select": _EL,
+    "expand": _EL,
+    "collapse": _EL,
+    "type_text": ("text",),
+    "keypress": ("key",),
+    "hotkey": ("keys",),
+    "click": _XY,
+    "double_click": _XY,
+    "right_click": _XY,
+    "scroll": _XY,
+    "drag": ("start_x", "start_y", "end_x", "end_y"),
+}
+_WAIT_REQUIRES: dict[str, tuple[str, ...]] = {
+    "element": ("window_id",),
+    "hidden": _EL,
+    "enabled": _EL,
+    "state": (*_EL, "state"),
+    "state_change": (*_EL, "from_state", "to_state"),
+    "value": (*_EL, "expected"),
+    "stable": ("window_id",),
+    "active": ("window_id",),
+    "window": ("title",),
+    "window_closed": ("window_id",),
+}
+_VERIFY_REQUIRES: dict[str, tuple[str, ...]] = {
+    "value": ("expected",),
+    "state": ("state",),
+    "visible": (),
+}
+
+
+def _require(context: str, names: tuple[str, ...], args: dict[str, Any]) -> None:
+    """Raise a ValueError naming every missing parameter, so the model can fix the call."""
+    missing = [n for n in names if args.get(n) is None]
+    if missing:
+        raise ValueError(f"{context} requires {', '.join(missing)}")
+
+
+def _parse_steps(steps: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
+    """Accept batch steps as a JSON array or a JSON-encoded string of one."""
+    parsed = json.loads(steps) if isinstance(steps, str) else steps
+    if not isinstance(parsed, list) or not all(isinstance(s, dict) for s in parsed):
+        raise ValueError("steps must be a JSON array of step objects")
+    return parsed
 
 
 def _keep_error_text(fn):
@@ -139,7 +246,7 @@ _TREE_MAX_DEPTH, _TREE_MAX_ELEMENTS = 8, 500
 # model, so it can afford a deeper/wider budget than the tree view: browser
 # pages nest their fields far below the window chrome (Chrome's release-notes
 # textarea sits ~20 levels down, past the first 500 nodes).
-_FIND_MAX_DEPTH, _FIND_MAX_ELEMENTS = 20, 3000
+_FIND_MAX_DEPTH, _FIND_MAX_ELEMENTS = DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS
 
 
 def _window(window_id: str):
@@ -163,6 +270,20 @@ def _win_dict(w) -> dict:
         },
         "is_active": i.is_active,
     }
+
+
+def _batch_content(result: dict) -> list[TextContent | ImageContent]:
+    """Move screenshot steps' base64 out of the JSON into image blocks.
+
+    Each such step keeps ``image_index``: its position among the image blocks.
+    """
+    images: list[ImageContent] = []
+    for step in result.get("results", []):
+        data = step.pop("image", None)
+        if data is not None:
+            step["image_index"] = len(images)
+            images.append(ImageContent(type="image", data=data, mime_type=step["mime_type"]))
+    return [*_text(result), *images]
 
 
 def build_server() -> MCPServer:
@@ -288,7 +409,7 @@ def build_server() -> MCPServer:
     @_timed
     def observe(
         window_id: str | None = None,
-        mode: str = "tree",
+        mode: ObserveMode = "tree",
         ref: str | None = None,
         role: str | None = None,
         name: str | None = None,
@@ -301,9 +422,10 @@ def build_server() -> MCPServer:
         width: int | None = None,
         height: int | None = None,
         max_width: int | None = None,
-        image_format: str = "png",
+        image_format: ImageFormat = "png",
         quality: int = 85,
     ) -> list[TextContent | ImageContent]:
+        _require(f"observe mode={mode!r}", _OBSERVE_REQUIRES[mode], locals())
         mw = max_width if max_width is not None else 0
         if mode == "screenshot":
             if max_width is None:
@@ -321,8 +443,8 @@ def build_server() -> MCPServer:
                 )
             )
         elif mode == "screenshot_region":
-            if left is None or top is None or width is None or height is None:
-                raise ValueError("screenshot_region requires left, top, width, height")
+            assert left is not None and top is not None
+            assert width is not None and height is not None
             return _image(
                 _d().screenshot(
                     Rect(left, top, width, height),
@@ -406,7 +528,8 @@ def build_server() -> MCPServer:
             "- action='type_text': Type text into focused control (param: "
             "text). '\\n' presses Enter (multi-line text works in one call) "
             "and '\\t' presses Tab\n"
-            "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s' "
+            "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s', "
+            "'backspace', 'win+d', 'ctrl++', 'num5', 'f13' "
             "(param: key)\n"
             "- action='hotkey': Press keys together (param: keys list, e.g. "
             "['ctrl','shift','s'])\n"
@@ -426,7 +549,7 @@ def build_server() -> MCPServer:
     @_keep_error_text
     @_timed
     def act(
-        action: str,
+        action: ActAction,
         window_id: str | None = None,
         ref: str | None = None,
         value: str | None = None,
@@ -435,7 +558,7 @@ def build_server() -> MCPServer:
         keys: list[str] | None = None,
         x: int | None = None,
         y: int | None = None,
-        button: str = "left",
+        button: MouseButton = "left",
         dx: int = 0,
         dy: int = 0,
         start_x: int | None = None,
@@ -443,6 +566,7 @@ def build_server() -> MCPServer:
         end_x: int | None = None,
         end_y: int | None = None,
     ) -> list[TextContent | ImageContent]:
+        _require(f"act action={action!r}", _ACT_REQUIRES[action], locals())
         d = _d()
         if action in ("click_element", "set_value", "toggle", "select", "expand", "collapse"):
             assert window_id is not None and ref is not None
@@ -535,7 +659,9 @@ def build_server() -> MCPServer:
             "when the target elements and action sequence are already "
             "understood. Do not use it to explore an unfamiliar UI — observe "
             "first, then batch only when you know the full sequence.\n\n"
-            "Each step is a JSON object with 'action' and action-specific "
+            "'steps' is a JSON array (a JSON-encoded string of the array is "
+            "also accepted). Each step is an object with 'action' and "
+            "action-specific "
             "params. Supported actions: click_element, set_value, get_value, "
             "toggle, select, expand, collapse, type_text, keypress, hotkey, "
             "click, double_click, right_click, scroll, drag, wait_for_element, "
@@ -569,7 +695,9 @@ def build_server() -> MCPServer:
             "(one call, no keystrokes, read back by verify_value).\n\n"
             "Returns per-step status (success/failed/verification_failed/"
             "skipped), action_ok, verification results, delivered_to for "
-            "input steps, elapsed_ms per step, and captured names."
+            "input steps, elapsed_ms per step, and captured names. "
+            "screenshot steps (max_width default 1600) return their image as "
+            "an image block after the JSON; the step carries image_index."
         ),
         annotations=_WR,
     )
@@ -577,16 +705,19 @@ def build_server() -> MCPServer:
     @_timed
     def batch(
         window_id: str,
-        steps: str,
-        on_error: str = "stop",
+        steps: list[dict[str, Any]] | str,
+        on_error: OnError = "stop",
         auto_verify: bool = False,
         verify_focus: bool = True,
         capture_reuse: bool = True,
         step_timeout: float = 10.0,
         batch_timeout: float = 60.0,
     ) -> list[TextContent | ImageContent]:
-        parsed = json.loads(steps)
-        return _text(
+        parsed = [
+            {"max_width": _DEFAULT_MAX_WIDTH, **s} if s.get("action") == "screenshot" else s
+            for s in _parse_steps(steps)
+        ]
+        return _batch_content(
             _window(window_id).batch(
                 parsed,
                 on_error=on_error,
@@ -605,8 +736,9 @@ def build_server() -> MCPServer:
             "reflect the change before proceeding.\n\n"
             "Conditions:\n"
             "- condition='element': Wait until an element matching "
-            "role/name/automation_id appears. Returns the element or raises "
-            "on timeout.\n"
+            "role/name/automation_id appears. Searches as deep as "
+            "observe mode='find' (max_depth/max_elements override). Returns "
+            "the element or raises on timeout.\n"
             "- condition='hidden': Wait until the element (by ref) disappears "
             "or goes offscreen. Returns {hidden: bool}.\n"
             "- condition='enabled': Wait until the element (by ref) becomes "
@@ -634,7 +766,7 @@ def build_server() -> MCPServer:
     @_keep_error_text
     @_timed
     def wait(
-        condition: str,
+        condition: WaitCondition,
         window_id: str | None = None,
         ref: str | None = None,
         role: str | None = None,
@@ -648,12 +780,21 @@ def build_server() -> MCPServer:
         timeout: float = 10.0,
         interval: float = 0.25,
         settle: float = 0.5,
+        max_depth: int | None = None,
+        max_elements: int | None = None,
     ) -> list[TextContent | ImageContent]:
+        _require(f"wait condition={condition!r}", _WAIT_REQUIRES[condition], locals())
         d = _d()
         if condition == "element":
             assert window_id is not None
             handle = _window(window_id).wait_for_element(
-                role=role, name=name, automation_id=automation_id, timeout=timeout
+                role=role,
+                name=name,
+                automation_id=automation_id,
+                timeout=timeout,
+                interval=interval,
+                max_depth=_FIND_MAX_DEPTH if max_depth is None else max_depth,
+                max_elements=_FIND_MAX_ELEMENTS if max_elements is None else max_elements,
             )
             return _text(handle.element.to_dict())
         elif condition == "hidden":
@@ -746,12 +887,13 @@ def build_server() -> MCPServer:
     @_keep_error_text
     @_timed
     def verify(
-        check: str,
+        check: VerifyCheck,
         window_id: str,
         ref: str,
         expected: str | None = None,
         state: str | None = None,
     ) -> list[TextContent | ImageContent]:
+        _require(f"verify check={check!r}", _VERIFY_REQUIRES[check], locals())
         el = _d().state.get_element(ref)
         handle = ElementHandle(_window(window_id), el)
         w = _window(window_id)

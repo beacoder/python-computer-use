@@ -58,6 +58,58 @@ class McpServerTests(unittest.TestCase):
         }
         self.assertEqual(tools, expected)
 
+    def test_discriminators_are_schema_enums(self):
+        srv = mcp_server.build_server()
+        tools = {t.name: t for t in asyncio.run(srv.list_tools())}
+        cases = {
+            ("observe", "mode"): mcp_server._OBSERVE_REQUIRES,
+            ("act", "action"): mcp_server._ACT_REQUIRES,
+            ("wait", "condition"): mcp_server._WAIT_REQUIRES,
+            ("verify", "check"): mcp_server._VERIFY_REQUIRES,
+        }
+        for (tool, param), table in cases.items():
+            enum = tools[tool].input_schema["properties"][param]["enum"]
+            self.assertEqual(set(enum), set(table), f"{tool}.{param}")
+        props = {
+            ("observe", "image_format"): {"png", "jpeg"},
+            ("act", "button"): {"left", "right", "middle"},
+            ("batch", "on_error"): {"stop", "continue", "abort"},
+        }
+        for (tool, param), values in props.items():
+            enum = tools[tool].input_schema["properties"][param]["enum"]
+            self.assertEqual(set(enum), values, f"{tool}.{param}")
+
+    def test_invalid_discriminator_is_rejected(self):
+        result = self._call("observe", window_id="w1", mode="bogus")
+        self.assertTrue(result.is_error)
+        self.assertIn("mode", result.content[0].text)
+
+    def test_missing_params_are_named_in_the_error(self):
+        cases = [
+            ("observe", {"mode": "find"}, "observe mode='find' requires window_id"),
+            ("observe", {"mode": "children"}, "requires window_id, ref"),
+            ("observe", {"mode": "screenshot_region", "left": 0}, "requires top, width, height"),
+            ("act", {"action": "set_value", "window_id": "w1", "ref": "r"}, "requires value"),
+            ("act", {"action": "drag", "start_x": 1}, "requires start_y, end_x, end_y"),
+            ("act", {"action": "hotkey"}, "act action='hotkey' requires keys"),
+            ("wait", {"condition": "state_change", "window_id": "w1"}, "ref, from_state"),
+            ("wait", {"condition": "window"}, "wait condition='window' requires title"),
+            ("verify", {"check": "value", "window_id": "w1", "ref": "r"}, "requires expected"),
+        ]
+        for tool, args, message in cases:
+            with self.subTest(tool=tool, args=args):
+                result = self._call(tool, **args)
+                self.assertTrue(result.is_error)
+                text = result.content[0].text
+                self.assertIn(message, text)
+                self.assertNotIn("AssertionError", text)
+
+    def test_validation_runs_before_any_input(self):
+        before = list(self.desktop.provider.calls)
+        result = self._call("act", action="click", x=10)
+        self.assertTrue(result.is_error)
+        self.assertEqual(self.desktop.provider.calls, before)
+
     # ── Window management ────────────────────────────────────────────
 
     def test_list_windows(self):
@@ -422,6 +474,27 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(parsed["results"][0]["action_ok"])
         self.assertTrue(parsed["results"][1]["action_ok"])
         self.assertEqual(parsed["results"][1]["value"], "fake-value")
+
+    def test_batch_accepts_steps_as_array(self):
+        found = self._call("observe", window_id="w1", mode="find", role="edit")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        steps = [{"action": "get_value", "ref": ref}]
+        result = self._call("batch", window_id="w1", steps=steps)
+        self.assertFalse(result.is_error, result.content[0].text)
+        parsed = json.loads(result.content[0].text)
+        self.assertEqual(parsed["status"], "success")
+        self.assertEqual(parsed["results"][0]["value"], "fake-value")
+
+    def test_batch_rejects_non_array_steps(self):
+        # The SDK rejects these during argument validation.
+        for steps in ('{"action": "click"}', "[1, 2]"):
+            result = self._call("batch", window_id="w1", steps=steps)
+            self.assertTrue(result.is_error)
+            self.assertIn("steps", result.content[0].text)
+        self.assertEqual(mcp_server._parse_steps('[{"action": "click"}]'), [{"action": "click"}])
+        for bad in ('{"action": "click"}', "[1]", [1]):
+            with self.assertRaisesRegex(ValueError, "steps must be a JSON array"):
+                mcp_server._parse_steps(bad)  # type: ignore[arg-type]
 
     def test_batch_auto_verify_param(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")

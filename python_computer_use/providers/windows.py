@@ -14,6 +14,7 @@ from typing import Any
 
 from PIL import Image
 
+from python_computer_use.core.keys import EXTENDED_VKS, VK, parse_chord, utf16_units
 from python_computer_use.core.types import (
     Element,
     Point,
@@ -139,7 +140,7 @@ MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN = 0x0004, 0x0008
 MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL = 0x0010, 0x0800
 MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MIDDLEDOWN = 0x8000, 0x0020
 MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_HWHEEL = 0x0040, 0x0100
-KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0001, 0x0002, 0x0004
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 # Bounds for _locate's identity search.  A stale ref must fail fast rather
@@ -165,52 +166,6 @@ MOUSE_BUTTONS = {
     "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
-
-VK = {
-    "tab": 0x09,
-    "return": 0x0D,
-    "enter": 0x0D,
-    "shift": 0x10,
-    "ctrl": 0x11,
-    "control": 0x11,
-    "alt": 0x12,
-    "pause": 0x13,
-    "esc": 0x1B,
-    "escape": 0x1B,
-    "space": 0x20,
-    "pageup": 0x21,
-    "pagedown": 0x22,
-    "end": 0x23,
-    "home": 0x24,
-    "left": 0x25,
-    "up": 0x26,
-    "right": 0x27,
-    "down": 0x28,
-    "printscreen": 0x2C,
-    "insert": 0x2D,
-    "delete": 0x2E,
-    "lwin": 0x5B,
-    "rwin": 0x5C,
-    "apps": 0x5D,
-    "numlock": 0x90,
-    "scrolllock": 0x91,
-    "f1": 0x70,
-    "f2": 0x71,
-    "f3": 0x72,
-    "f4": 0x73,
-    "f5": 0x74,
-    "f6": 0x75,
-    "f7": 0x76,
-    "f8": 0x77,
-    "f9": 0x78,
-    "f10": 0x79,
-    "f11": 0x7A,
-    "f12": 0x7B,
-}
-for _i in range(10):
-    VK[str(_i)] = 0x30 + _i
-for _i, _c in enumerate("abcdefghijklmnopqrstuvwxyz"):
-    VK[_c] = 0x41 + _i
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -262,14 +217,15 @@ def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
 
 def _key_input(vk: int, up: bool = False) -> _INPUT:
     inp = _INPUT(type=INPUT_KEYBOARD)
-    inp.union.ki = _KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, None)
+    flags = (KEYEVENTF_KEYUP if up else 0) | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)
+    inp.union.ki = _KEYBDINPUT(vk, 0, flags, 0, None)
     return inp
 
 
-def _unicode_input(ch: str, up: bool = False) -> _INPUT:
+def _unicode_input(unit: int, up: bool = False) -> _INPUT:
     inp = _INPUT(type=INPUT_KEYBOARD)
-    code = ord(ch)
-    inp.union.ki = _KEYBDINPUT(0, code, KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0), 0, None)
+    flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if up else 0)
+    inp.union.ki = _KEYBDINPUT(0, unit, flags, 0, None)
     return inp
 
 
@@ -311,6 +267,7 @@ def _hwnd_at(x: int, y: int) -> int:
 
 
 user32.PostMessageW.restype = wt.BOOL  # type: ignore[attr-defined]
+user32.VkKeyScanW.restype = ctypes.c_short  # type: ignore[attr-defined]
 
 
 def _post(hwnd: int, msg: int, wparam: int, lparam: int) -> None:
@@ -1328,23 +1285,33 @@ class WindowsProvider(DesktopProvider):
                     inputs.append(_key_input(VK["tab"]))
                     inputs.append(_key_input(VK["tab"], up=True))
                 elif ch != "\r":
-                    inputs.append(_unicode_input(ch, up=False))
-                    inputs.append(_unicode_input(ch, up=True))
+                    # Characters above U+FFFF (emoji) go as a surrogate pair.
+                    for unit in utf16_units(ch):
+                        inputs.append(_unicode_input(unit, up=False))
+                        inputs.append(_unicode_input(unit, up=True))
             for i in range(0, len(inputs), 50):
                 _send(inputs[i : i + 50])
         return "\n".join(typed)
 
     def press_key(self, key: str) -> None:
-        parts = key.lower().split("+")
-        inputs: list[_INPUT] = []
+        try:
+            parts = parse_chord(key)
+        except ValueError as exc:
+            raise ProviderError(str(exc)) from None
+        vks: list[int] = []
         for p in parts:
             vk = VK.get(p)
+            if vk is None and len(p) == 1:
+                # Other punctuation depends on the keyboard layout; ask it.
+                scan = user32.VkKeyScanW(ord(p))
+                if scan != -1:
+                    vk = scan & 0xFF
+                    if scan & 0x100 and VK["shift"] not in vks:
+                        vks.append(VK["shift"])
             if vk is None:
                 raise ProviderError(f"Unknown key: {p!r}")
-            inputs.append(_key_input(vk))
-        for p in reversed(parts):
-            inputs.append(_key_input(VK[p], up=True))
-        _send(inputs)
+            vks.append(vk)
+        _send([_key_input(vk) for vk in vks] + [_key_input(vk, up=True) for vk in reversed(vks)])
 
     def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None:
         # WM_MOUSEWHEEL/HWHEEL: delta in HIWORD(wParam), screen coords in lParam.
