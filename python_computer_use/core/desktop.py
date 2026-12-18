@@ -223,7 +223,7 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button"}),
     "wait_for_element": _WAIT_KEYS
     | {"role", "name", "automation_id", "locator"}
-    | {"max_depth", "max_elements"},
+    | {"max_depth", "max_elements", "include_offscreen"},
     "wait_for_hidden": _EL_KEYS | _WAIT_KEYS,
     "wait_for_enabled": _EL_KEYS | _WAIT_KEYS,
     "wait_for_state": _EL_KEYS | _WAIT_KEYS | {"state"},
@@ -832,8 +832,17 @@ class Window:
         interval: float = 0.25,
         max_depth: int = 8,
         max_elements: int = 500,
+        include_offscreen: bool = True,
     ) -> ElementHandle:
         """Poll until an element matching the locator appears.
+
+        "Appears" means the element exists in the UI tree, whether or not
+        it is currently scrolled into view: offscreen elements are matched
+        by default (``include_offscreen=True``) so a wait does not burn its
+        whole timeout on a below-the-fold control. The matched element's
+        ``offscreen`` flag (exposed via ``element.to_dict()``) tells the
+        caller whether it must scroll into view before acting. Pass
+        ``include_offscreen=False`` to require on-screen visibility.
 
         Transient provider failures (UIA COM errors mid-poll) are treated as
         "not yet" and retried; only a deadline expiry raises WaitTimeout.
@@ -845,7 +854,15 @@ class Window:
         while True:
             raw: list[Element] = []
             try:
-                raw = self._search(role, name, automation_id, parent_ref, max_depth, max_elements)
+                raw = self._search(
+                    role,
+                    name,
+                    automation_id,
+                    parent_ref,
+                    max_depth,
+                    max_elements,
+                    include_offscreen,
+                )
                 els = Locator(raw).find(
                     role=role,
                     name=name,
@@ -1712,6 +1729,7 @@ class Window:
                     interval=interval,
                     max_depth=step.get("max_depth", DEEP_MAX_DEPTH),
                     max_elements=step.get("max_elements", DEEP_MAX_ELEMENTS),
+                    include_offscreen=step.get("include_offscreen", True),
                 )
                 result["_handle"] = handle
                 result["element"] = handle.element.to_dict()

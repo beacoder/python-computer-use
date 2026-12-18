@@ -210,8 +210,11 @@ class FakeProvider(DesktopProvider):
         # return fresh copies so ref assignment doesn't mutate the fixture
         self.capture_count += 1
         self.capture_kwargs.append(dict(_kw))
+        include_offscreen = _kw.get("include_offscreen", False)
         copies = []
         for e in self.tree[window_id]:
+            if e.offscreen and not include_offscreen:
+                continue
             enabled = e.enabled
             states = e.states
             if e.identity == ("button", "Save", "FileSave"):
@@ -508,6 +511,39 @@ class CoreTests(unittest.TestCase):
         excel = self.desktop.connect("Excel")
         with self.assertRaises(WaitTimeout):
             excel.wait_for_element(role="button", name="Nonexistent", timeout=0.5)
+
+    def _add_offscreen_button(self) -> None:
+        self.desktop.provider.tree["w2"].append(
+            Element(
+                "x",
+                "button",
+                "Publish",
+                "btnPublish",
+                True,
+                Rect(10, 2000, 60, 20),
+                None,
+                "w2",
+                ("button", "Publish", "btnPublish"),
+                offscreen=True,
+            )
+        )
+
+    def test_wait_for_element_finds_offscreen_by_default(self):
+        self._add_offscreen_button()
+        excel = self.desktop.connect("Excel")
+        handle = excel.wait_for_element(role="button", name="Publish", timeout=2.0)
+        self.assertTrue(handle.element.offscreen)
+        self.assertTrue(handle.element.to_dict()["offscreen"])
+
+    def test_wait_for_element_can_require_on_screen(self):
+        from python_computer_use.providers.base import WaitTimeout
+
+        self._add_offscreen_button()
+        excel = self.desktop.connect("Excel")
+        with self.assertRaises(WaitTimeout):
+            excel.wait_for_element(
+                role="button", name="Publish", timeout=0.5, include_offscreen=False
+            )
 
     def test_verify_value(self):
         notepad = self.desktop.connect("Notepad")
@@ -1359,6 +1395,40 @@ class CoreTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "success")
         self.assertIn("element", result["results"][0])
+
+    def test_batch_wait_for_element_offscreen(self):
+        self._add_offscreen_button()
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {
+                    "action": "wait_for_element",
+                    "role": "button",
+                    "name": "Publish",
+                    "timeout": 2.0,
+                }
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["element"]["offscreen"])
+
+    def test_batch_wait_for_element_rejects_offscreen(self):
+        self._add_offscreen_button()
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {
+                    "action": "wait_for_element",
+                    "role": "button",
+                    "name": "Publish",
+                    "timeout": 0.5,
+                    "include_offscreen": False,
+                }
+            ],
+            on_error="continue",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("not found within", result["results"][0].get("error", ""))
 
     def test_batch_wait_for_stable(self):
         excel = self.desktop.connect("Excel")

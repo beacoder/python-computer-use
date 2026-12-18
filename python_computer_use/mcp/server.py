@@ -814,8 +814,12 @@ def build_server() -> MCPServer:
             "Conditions:\n"
             "- condition='element': Wait until an element matching "
             "role/name/automation_id appears. Searches as deep as "
-            "observe mode='find' (max_depth/max_elements override). Returns "
-            "the element or raises on timeout.\n"
+            "observe mode='find' (max_depth/max_elements override). An "
+            "element that exists but is scrolled out of view counts as "
+            "appeared (pass include_offscreen=false to require on-screen "
+            "visibility); when the match is offscreen the returned element "
+            "carries offscreen: true — scroll it into view before acting. "
+            "Returns the element or raises on timeout.\n"
             "- condition='hidden': Wait until the element (by ref) disappears "
             "or goes offscreen. Returns {hidden: bool}.\n"
             "- condition='enabled': Wait until the element (by ref) becomes "
@@ -859,6 +863,7 @@ def build_server() -> MCPServer:
         settle: float = 0.5,
         max_depth: int | None = None,
         max_elements: int | None = None,
+        include_offscreen: bool = True,
     ) -> list[TextContent | ImageContent]:
         _require(f"wait condition={condition!r}", _WAIT_REQUIRES[condition], locals())
         d = _d()
@@ -872,6 +877,7 @@ def build_server() -> MCPServer:
                 interval=interval,
                 max_depth=_FIND_MAX_DEPTH if max_depth is None else max_depth,
                 max_elements=_FIND_MAX_ELEMENTS if max_elements is None else max_elements,
+                include_offscreen=include_offscreen,
             )
             return _text(handle.element.to_dict())
         elif condition == "hidden":
