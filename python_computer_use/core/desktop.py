@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import re
 import time
 from collections.abc import Callable
@@ -9,9 +10,11 @@ from python_computer_use.core.locator import Locator
 from python_computer_use.core.state import StateManager
 from python_computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
 from python_computer_use.providers.base import (
+    AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
+    SearchCapError,
     StaleRefError,
     WaitTimeout,
 )
@@ -79,21 +82,6 @@ _TYPE_READBACK_SETTLE_S = 0.15
 _TYPE_READBACK_RETRIES = 3
 
 
-def _inserted_text(before: str, after: str) -> str:
-    """The part of *after* not shared with *before* as a common prefix/suffix.
-
-    Text already in the field must not count as typed: otherwise dropped
-    keystrokes pass whenever the field already contained the same words.
-    """
-    p = 0
-    while p < min(len(before), len(after)) and before[p] == after[p]:
-        p += 1
-    s = 0
-    while s < min(len(before), len(after)) - p and before[-1 - s] == after[-1 - s]:
-        s += 1
-    return after[p : len(after) - s]
-
-
 def _type_readback_verification(
     text: str, before: dict[str, Any] | None, after: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -135,9 +123,14 @@ def _type_readback_verification(
     if after_value == before["value"]:
         return _result(True, False, "value unchanged after typing (the input had no effect)")
     after_norm = _normalized(after_value)
-    inserted = _inserted_text(_normalized(before["value"]), after_norm)
+    before_norm = _normalized(before["value"])
+    # A typed line must occur more often than before typing: text already in
+    # the field doesn't count, and a replaced selection (even one sharing a
+    # prefix with the new text) does.
     missing = [
-        line for line in _normalized(text).split("\n") if line.strip() and line not in inserted
+        line
+        for line in _normalized(text).split("\n")
+        if line.strip() and after_norm.count(line) <= before_norm.count(line)
     ]
     if missing:
         return _result(True, False, f"typed text missing from the field: {missing[:3]!r}")
@@ -213,6 +206,37 @@ _BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
         "wait_for_value",
     }
 )
+# Keys each step may carry; anything else (usually a typo) fails validation.
+_EL_KEYS = frozenset({"ref", "locator", "parent_ref"})
+_WAIT_KEYS = frozenset({"timeout", "interval"})
+_XY_KEYS = frozenset({"x", "y"})
+_STEP_KEYS: dict[str, frozenset[str]] = {
+    **{a: _EL_KEYS for a in _BATCH_ELEMENT_ACTIONS},
+    "set_value": _EL_KEYS | {"value"},
+    "type_text": frozenset({"text"}),
+    "keypress": frozenset({"key"}),
+    "hotkey": frozenset({"keys"}),
+    "click": _XY_KEYS | {"button"},
+    "double_click": _XY_KEYS,
+    "right_click": _XY_KEYS,
+    "scroll": _XY_KEYS | {"dx", "dy"},
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button"}),
+    "wait_for_element": _WAIT_KEYS
+    | {"role", "name", "automation_id", "locator"}
+    | {"max_depth", "max_elements"},
+    "wait_for_hidden": _EL_KEYS | _WAIT_KEYS,
+    "wait_for_enabled": _EL_KEYS | _WAIT_KEYS,
+    "wait_for_state": _EL_KEYS | _WAIT_KEYS | {"state"},
+    "wait_for_state_change": _EL_KEYS | _WAIT_KEYS | {"from_state", "to_state"},
+    "wait_for_value": _EL_KEYS | _WAIT_KEYS | {"expected"},
+    "wait_for_stable": _WAIT_KEYS | {"settle"},
+    "wait_for_active": _WAIT_KEYS,
+    "screenshot": frozenset({"max_width", "image_format", "quality"}),
+    "observe": frozenset(),
+    "verify_value": _EL_KEYS | {"expected"},
+    "verify_state": _EL_KEYS | {"state"},
+    "verify_visible": _EL_KEYS,
+}
 _VALID_VERIFY_TYPES = frozenset({"value", "state", "visible"})
 _VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
 # Steps that produce exactly one element, so their ref can be captured via
@@ -262,6 +286,9 @@ class ElementHandle:
         return self._element
 
     def _resolved(self, fresh: bool = False) -> Element:
+        live = self._window._read(self._element.ref)
+        if live is not None:
+            return live
         capture_fn = self._capture_fn
         if capture_fn is not None:
             return self._window._state.resolve(
@@ -402,11 +429,76 @@ class Window:
             include_offscreen=include_offscreen,
         ).elements
 
-    def _resolve(self, ref: str) -> Element:
-        """Resolve *ref* at the default budget, then at the deep one if that walk was truncated.
+    def _read(self, ref: str) -> Element | None:
+        """Re-read *ref*'s element through the provider, without a tree walk.
 
-        Refs from a deep ``find`` would otherwise go stale on every action.
+        None when the provider has no ``read_element``; callers then walk.
         """
+        original = self._state.get_element(ref)
+        if original.window_id and original.window_id != self.window_id:
+            raise StaleRefError(
+                f"Ref {ref} belongs to window {original.window_id!r}, not {self.window_id!r}"
+            )
+        fast = self._desktop._fast
+        if fast.get("read") is False:
+            return None
+        try:
+            live = self._provider.read_element(original)
+        except NotImplementedError:
+            fast["read"] = False
+            return None
+        except (SearchCapError, AmbiguousElementError):
+            raise
+        except ElementNotFoundError as exc:
+            raise StaleRefError(
+                f"Ref {ref} ({original.role}/{original.name!r}) is stale: {exc}"
+            ) from None
+        fast["read"] = True
+        if (
+            original.runtime_id
+            and live.runtime_id != original.runtime_id
+            and self._state._had_duplicates(ref, original)
+        ):
+            # One of several identical controls vanished; the survivor is another one.
+            raise StaleRefError(f"Ref {ref} ({original.role}/{original.name!r}) is stale")
+        live.ref, live.parent_ref = original.ref, original.parent_ref
+        return live
+
+    def _fast_find(
+        self,
+        *,
+        role: str | None,
+        name: str | None,
+        automation_id: str | None,
+        include_offscreen: bool = False,
+        max_results: int = DEEP_MAX_ELEMENTS,
+    ) -> list[Element] | None:
+        """In-app search through the provider; None when it has no ``find_elements``."""
+        fast = self._desktop._fast
+        if fast.get("find") is False:
+            return None
+        try:
+            els = self._provider.find_elements(
+                self.window_id,
+                role=role,
+                name=name,
+                automation_id=automation_id,
+                include_offscreen=include_offscreen,
+                max_results=max_results,
+            )
+        except NotImplementedError:
+            fast["find"] = False
+            return None
+        fast["find"] = True
+        return els
+
+    def _resolve(self, ref: str) -> Element:
+        """Resolve *ref*: provider read if available, else a walk at the default
+        budget, then at the deep one if that walk was truncated.
+        """
+        live = self._read(ref)
+        if live is not None:
+            return live
         truncated = False
 
         def shallow() -> list[Element]:
@@ -469,8 +561,8 @@ class Window:
         than 500 nodes, so a field deep in a page is only reachable by
         raising it rather than by assuming the element does not exist.
         """
-        raw = self._capture(
-            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+        raw = self._search(
+            role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
         )
         snap = self._state.new_snapshot(self.window_id, raw)
         el = Locator(snap.elements).find_one(
@@ -481,6 +573,34 @@ class Window:
             enabled=enabled,
         )
         return ElementHandle(self, el)
+
+    def _search(
+        self,
+        role: str | None,
+        name: str | None,
+        automation_id: str | None,
+        parent_ref: str | None,
+        max_depth: int,
+        max_elements: int,
+        include_offscreen: bool = False,
+    ) -> list[Element]:
+        """Candidates for a locator: in-app search when possible, else a tree walk.
+
+        parent_ref needs parent links, which only a walk provides.
+        """
+        if parent_ref is None:
+            els = self._fast_find(
+                role=role,
+                name=name,
+                automation_id=automation_id,
+                include_offscreen=include_offscreen,
+                max_results=max_elements,
+            )
+            if els is not None:
+                return els
+        return self._capture(
+            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+        )
 
     def find_all(
         self,
@@ -494,8 +614,8 @@ class Window:
         max_elements: int = 500,
         include_offscreen: bool = False,
     ) -> list[ElementHandle]:
-        raw = self._capture(
-            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+        raw = self._search(
+            role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
         )
         snap = self._state.new_snapshot(self.window_id, raw)
         els = Locator(snap.elements).find(
@@ -725,7 +845,7 @@ class Window:
         while True:
             raw: list[Element] = []
             try:
-                raw = self._capture(max_depth=max_depth, max_elements=max_elements)
+                raw = self._search(role, name, automation_id, parent_ref, max_depth, max_elements)
                 els = Locator(raw).find(
                     role=role,
                     name=name,
@@ -1080,17 +1200,20 @@ class Window:
             "auto_verify": auto_verify,
             "verify_focus": verify_focus,
             "capture_reuse": capture_reuse,
-            "cache": {"elements": None, "snapshot": None},
+            "cache": {"elements": None, "snapshot": None, "truncated": False},
             "capture_budget": None,
         }
 
         def capture_fn(fresh: bool = False) -> list[Element]:
             if fresh or not capture_reuse or ctx["cache"]["elements"] is None:
                 budget = ctx.get("capture_budget") or {}
-                ctx["cache"]["elements"] = self._capture(
+                cap = self._provider.capture_tree(
+                    self.window_id,
                     max_depth=budget.get("max_depth", 8),
                     max_elements=budget.get("max_elements", 500),
                 )
+                ctx["cache"]["elements"] = cap.elements
+                ctx["cache"]["truncated"] = cap.truncated
                 # A new capture invalidates the snapshot built from the old
                 # one: its refs point at elements that are no longer the
                 # objects the cache holds.
@@ -1247,6 +1370,17 @@ class Window:
                     f"step {i}: unknown action {action!r}. Supported: {sorted(_BATCH_ALL_ACTIONS)}"
                 )
                 continue
+            # "as" and "verify" get their own, more specific errors below.
+            allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify"}
+            if "verify" in step:
+                allowed = allowed | {"expected"}
+            for key in sorted(set(step) - allowed):
+                close = difflib.get_close_matches(key, allowed, n=1)
+                hint = f" (did you mean {close[0]!r}?)" if close else ""
+                errors.append(
+                    f"step {i}: unknown key {key!r} for {action!r}{hint}; "
+                    f"allowed: {sorted(allowed)}"
+                )
             required = _BATCH_REQUIRED.get(action, frozenset())
             for key in required:
                 if key not in step:
@@ -1266,6 +1400,11 @@ class Window:
                 else:
                     errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
             verify = step.get("verify")
+            if verify is not None and action not in _AS_CAPABLE_ACTIONS:
+                errors.append(
+                    f"step {i}: 'verify' is not supported for action {action!r} "
+                    f"(supported: {sorted(_AS_CAPABLE_ACTIONS)}); add a verify_* step instead"
+                )
             if verify is not None and verify not in _VALID_VERIFY_TYPES:
                 errors.append(
                     f"step {i}: verify must be one of {sorted(_VALID_VERIFY_TYPES)}, got {verify!r}"
@@ -1311,33 +1450,51 @@ class Window:
         if locator or action == "wait_for_element":
             loc = locator or step
             capture = ctx["capture_fn"] if ctx else None
+
+            def find_one(snap) -> Element:
+                return Locator(snap.elements).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+
+            found = self._fast_find(
+                role=loc.get("role"), name=loc.get("name"), automation_id=loc.get("automation_id")
+            )
+            if found is not None:
+                el = Locator(found).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+                sid = ctx.get("fast_snapshot") if ctx else None
+                if sid and sid in self._state._snapshots:
+                    self._state.extend_snapshot(sid, [el])
+                else:
+                    sid = self._state.new_snapshot(self.window_id, [el]).snapshot_id
+                    if ctx:
+                        ctx["fast_snapshot"] = sid
+                        self._state.pin(sid)
+                        ctx["pinned"].append(sid)
+                return ElementHandle(self, el, capture=capture)
+            if not ctx:
+                return ElementHandle(
+                    self, find_one(self._state.new_snapshot(self.window_id, self._capture()))
+                )
             try:
-                snap = (
-                    ctx["snapshot_fn"]()
-                    if ctx
-                    else self._state.new_snapshot(self.window_id, self._capture())
-                )
-                el = Locator(snap.elements).find_one(
-                    role=loc.get("role"),
-                    name=loc.get("name"),
-                    automation_id=loc.get("automation_id"),
-                )
-            except LookupError:
-                if not ctx:
+                return ElementHandle(self, find_one(ctx["snapshot_fn"]()), capture=capture)
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous"):
                     raise
-                # The element may exist below the default capture budget
-                # (deep web/Electron trees). Escalate once, exactly like a
-                # stale ref does, instead of reporting "not found" for an
-                # element that is merely out of reach.
-                ctx["capture_budget"] = dict(_DEEP_BUDGET)
-                ctx["capture_fn"](fresh=True)
-                snap = ctx["snapshot_fn"]()
-                el = Locator(snap.elements).find_one(
-                    role=loc.get("role"),
-                    name=loc.get("name"),
-                    automation_id=loc.get("automation_id"),
-                )
-            return ElementHandle(self, el, capture=capture)
+            # Missing from the cache: the UI may have changed (a dialog opened),
+            # so re-walk at the current budget; go deep only if that walk was cut off.
+            ctx["capture_fn"](fresh=True)
+            try:
+                return ElementHandle(self, find_one(ctx["snapshot_fn"]()), capture=capture)
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous") or not self._escalate(ctx):
+                    raise
+            return ElementHandle(self, find_one(ctx["snapshot_fn"]()), capture=capture)
         raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
 
     def _warm_ref(self, handle: ElementHandle, ctx: dict) -> None:
@@ -1352,7 +1509,7 @@ class Window:
         action runs.
 
         If the fresh capture (default 8/500 budget) still cannot find the
-        element, escalates to find-level budget (20/3000) before declaring
+        element and that walk was truncated, escalates to find-level budget (20/3000) before declaring
         the ref stale. This handles deep web/Electron trees where the
         element exists but is beyond the default capture depth. The
         escalated budget is written back into the batch cache so subsequent
@@ -1366,13 +1523,22 @@ class Window:
         try:
             handle._resolved()
         except (ProviderError, StaleRefError):
-            ctx["capture_fn"](fresh=True)
+            if self._desktop._fast.get("read"):
+                raise  # the provider read the live control; a re-walk can't help
             try:
                 handle._resolved(fresh=True)
             except (ProviderError, StaleRefError):
-                ctx["capture_budget"] = dict(_DEEP_BUDGET)
-                ctx["capture_fn"](fresh=True)
+                if not self._escalate(ctx):
+                    raise
                 handle._resolved()
+
+    def _escalate(self, ctx: dict) -> bool:
+        """Re-walk at the deep budget if the last walk was truncated; False if pointless."""
+        if not ctx["cache"]["truncated"] or ctx.get("capture_budget") == _DEEP_BUDGET:
+            return False
+        ctx["capture_budget"] = dict(_DEEP_BUDGET)
+        ctx["capture_fn"](fresh=True)
+        return True
 
     def _execute_batch_step(self, i: int, step: dict, ctx: dict) -> dict:
         """Execute a single batch step and return its result dict."""
@@ -1478,13 +1644,17 @@ class Window:
         elif action in _BATCH_INPUT_ACTIONS:
             desktop = self._desktop
             if ctx["verify_focus"]:
+
+                def on_target(win: Window | None) -> bool:
+                    return desktop.receives_input_for(self.window_id, win and win.window_id)
+
                 active = desktop.get_active_window()
-                if active is None or active.window_id != self.window_id:
+                if not on_target(active):
                     activate_start = time.monotonic()
                     act_result = self.activate()
                     ctx["activate_elapsed"] = time.monotonic() - activate_start
                     active = desktop.get_active_window()
-                    if active is None or active.window_id != self.window_id:
+                    if not on_target(active):
                         raise ProviderError(
                             "input would be delivered to "
                             f"{active.title if active else 'no active window'!r}, "
@@ -1494,9 +1664,12 @@ class Window:
                             "set verify_focus=False to bypass"
                         )
                     result["auto_activated"] = True
-                result["delivered_to"] = {"window_id": active.window_id, "title": active.title}
+            result["delivered_to"] = desktop.focus_snapshot()
             if action == "type_text":
-                desktop.type_text(step["text"])
+                verification = desktop.type_text_with_readback(step["text"])
+                result["verification"] = verification
+                if verification["performed"] and not verification["passed"]:
+                    result["_auto_verify_failed"] = True
             elif action == "keypress":
                 desktop.press_key(step["key"])
             elif action == "hotkey":
@@ -1614,6 +1787,8 @@ class Desktop:
             provider = create_provider()
         self._provider = provider
         self._state = StateManager()
+        # Optional provider capabilities, learned on first use: None = untried.
+        self._fast: dict[str, bool | None] = {"read": None, "find": None}
 
     @property
     def provider(self) -> DesktopProvider:
@@ -1687,6 +1862,24 @@ class Desktop:
         return _check()
 
     # --- Raw input / vision (desktop-level) --------------------------------
+
+    def receives_input_for(self, window_id: str, active_id: str | None) -> bool:
+        """True when *active_id* is *window_id* or a window it owns (e.g. its modal dialog).
+
+        Input to an owned dialog is input to the app the caller targeted;
+        any other foreground window is a focus steal.
+        """
+        current = active_id
+        for _ in range(8):  # owner chains are short; the cap guards against cycles
+            if current is None:
+                return False
+            if current == window_id:
+                return True
+            try:
+                current = self._provider.owner_window_id(current)
+            except ProviderError:
+                return False
+        return False
 
     def focus_snapshot(self) -> dict | None:
         """The window — and control — that would receive desktop input now.

@@ -187,7 +187,9 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(self.desktop.provider.screenshot_opts[-1]["max_width"], 1600)
         meta = json.loads(result.content[1].text)
-        self.assertEqual(meta["image"]["source"], {"width": 800, "height": 600})
+        self.assertEqual(
+            meta["image"]["source"], {"left": 0, "top": 0, "width": 800, "height": 600}
+        )
         self.assertEqual(meta["image"]["scale"], 1.0)
 
     def test_observe_screenshot_region_unscaled_by_default(self):
@@ -543,14 +545,14 @@ class McpServerTests(unittest.TestCase):
         ref = json.loads(found.content[0].text)[0]["ref"]
         result = self._call("wait", condition="hidden", window_id="w2", ref=ref, timeout=0.2)
         self.assertFalse(result.is_error)
-        self.assertIn('"hidden": false', result.content[0].text)
+        self.assertIs(json.loads(result.content[0].text)["hidden"], False)
 
     def test_wait_enabled(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
         ref = json.loads(found.content[0].text)[0]["ref"]
         result = self._call("wait", condition="enabled", window_id="w2", ref=ref, timeout=0.2)
         self.assertFalse(result.is_error)
-        self.assertIn('"enabled": true', result.content[0].text)
+        self.assertIs(json.loads(result.content[0].text)["enabled"], True)
 
     def test_wait_state_change(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
@@ -569,12 +571,12 @@ class McpServerTests(unittest.TestCase):
     def test_wait_stable(self):
         result = self._call("wait", condition="stable", window_id="w2", timeout=0.5, settle=0.1)
         self.assertFalse(result.is_error)
-        self.assertIn('"stable": true', result.content[0].text)
+        self.assertIs(json.loads(result.content[0].text)["stable"], True)
 
     def test_wait_active(self):
         result = self._call("wait", condition="active", window_id="w2", timeout=0.2)
         self.assertFalse(result.is_error)
-        self.assertIn('"active": false', result.content[0].text)
+        self.assertIs(json.loads(result.content[0].text)["active"], False)
 
     def test_wait_window(self):
         result = self._call("wait", condition="window", title="excel", timeout=0.5)
@@ -589,7 +591,7 @@ class McpServerTests(unittest.TestCase):
     def test_wait_window_closed(self):
         result = self._call("wait", condition="window_closed", window_id="w2", timeout=0.2)
         self.assertFalse(result.is_error)
-        self.assertIn('"closed": false', result.content[0].text)
+        self.assertIs(json.loads(result.content[0].text)["closed"], False)
 
     def test_wait_unknown_condition_errors(self):
         result = self._call("wait", condition="bogus")

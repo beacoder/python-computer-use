@@ -24,9 +24,11 @@ from python_computer_use.core.types import (
     WindowInfo,
 )
 from python_computer_use.providers.base import (
+    AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
+    SearchCapError,
 )
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
@@ -127,6 +129,9 @@ user32.BringWindowToTop.restype = wt.BOOL
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.restype = wt.BOOL
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+user32.GetWindow.restype = wt.HWND
+GW_OWNER = 4
 user32.ShowWindow.restype = wt.BOOL
 kernel32.GetCurrentThreadId.restype = wt.DWORD
 
@@ -459,6 +464,86 @@ def _cached_root(uia: _Uia, root: Any) -> tuple[Any, bool]:
 _LABELED_BY_ROLES = frozenset(
     {"edit", "combobox", "checkbox", "radiobutton", "slider", "spinner", "list", "document"}
 )
+_ROLE_IDS = {v: k for k, v in UIA_CONTROL_TYPE_NAMES.items()}
+_TREE_SCOPE_SUBTREE = 7  # element + all descendants
+_UIA_CONTROL_TYPE, _UIA_NAME, _UIA_AUTOMATION_ID, _UIA_IS_OFFSCREEN = 30003, 30005, 30011, 30022
+
+
+def _search_condition(
+    uia: _Uia,
+    role: str | None,
+    name: str | None,
+    aid: str | None,
+    include_offscreen: bool,
+    use_name: bool = True,
+) -> tuple[Any, bool, bool]:
+    """UIA condition for an in-app search.
+
+    Returns (condition, or None if nothing can match; name_in_condition;
+    aid_in_condition). The caller filters what is not in the condition.
+    Name goes in only for roles whose reported name is the raw UIA Name (for
+    the others it may come from LabeledBy) and only with a cache request,
+    since uncached props apply LabeledBy to every role. Empty strings stay
+    out: a provider may report a missing property as empty rather than "".
+    """
+    auto = uia.auto
+    conds = [auto.ControlViewCondition]
+    if role is not None:
+        ctype = _ROLE_IDS.get(role)
+        if ctype is None and role.startswith("control_") and role[8:].isdigit():
+            ctype = int(role[8:])
+        if ctype is None:
+            return None, False, False
+        conds.append(auto.CreatePropertyCondition(_UIA_CONTROL_TYPE, ctype))
+    aid_in = bool(aid)
+    if aid_in:
+        conds.append(auto.CreatePropertyCondition(_UIA_AUTOMATION_ID, aid))
+    name_in = (
+        use_name
+        and bool(name)
+        and role is not None
+        and role not in _LABELED_BY_ROLES
+        and uia.cache is not None
+    )
+    if name_in:
+        conds.append(auto.CreatePropertyCondition(_UIA_NAME, name))
+    if not include_offscreen:
+        conds.append(auto.CreatePropertyCondition(_UIA_IS_OFFSCREEN, False))
+    cond = conds[0]
+    for c in conds[1:]:
+        cond = auto.CreateAndCondition(cond, c)
+    return cond, name_in, aid_in
+
+
+def _find_all(uia: _Uia, root: Any, cond: Any) -> tuple[list[Any], bool]:
+    """Run FindAll inside the target process; returns (nodes, cached)."""
+    arr, cached = None, False
+    if uia.cache is not None:
+        with contextlib.suppress(Exception):
+            arr, cached = root.FindAllBuildCache(_TREE_SCOPE_SUBTREE, cond, uia.cache), True
+    if arr is None:
+        arr, cached = root.FindAll(_TREE_SCOPE_SUBTREE, cond), False
+    return [arr.GetElement(i) for i in range(arr.Length)] if arr else [], cached
+
+
+def _to_element(props: dict[str, Any], window_id: str, parent_ref: str | None = None) -> Element:
+    return Element(
+        ref="",
+        role=props["role"],
+        name=props["name"],
+        automation_id=props["aid"],
+        enabled=props["enabled"],
+        rect=props["rect"],
+        parent_ref=parent_ref,
+        window_id=window_id,
+        identity=_identity(props["role"], props["name"], props["aid"]),
+        runtime_id=props["runtime_id"],
+        patterns=props["patterns"],
+        value=props["value"],
+        states=props["states"],
+        help_text=props["help_text"],
+        offscreen=props["offscreen"],
+    )
 
 
 def _pat_prop(pat: Any, name: str, cached: bool) -> Any:
@@ -739,6 +824,10 @@ class WindowsProvider(DesktopProvider):
                 result.append(info)
         return result
 
+    def owner_window_id(self, window_id: str) -> str | None:
+        owner = user32.GetWindow(self._hwnd(window_id), GW_OWNER)
+        return self._register_hwnd(owner) if owner else None
+
     def get_active_window(self) -> WindowInfo | None:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -855,6 +944,88 @@ class WindowsProvider(DesktopProvider):
         return TreeCapture(elements=elements, truncated=truncated[0])
 
     def _locate(self, root: Any, element: Element):
+        """Re-locate *element*: an in-app FindAll on its identity, else a tree walk.
+
+        FindAll runs inside the target process and returns only the few nodes
+        sharing the identity, instead of reading every node over COM.
+        """
+        try:
+            return self._locate_fast(root, element)
+        except (AmbiguousElementError, ElementNotFoundError):
+            raise
+        except Exception:
+            pass  # FindAll unavailable or failed: walk instead
+        return self._locate_walk(root, element)
+
+    def _locate_fast(self, root: Any, element: Element):
+        uia = self._get_uia()
+        role, name, aid = element.identity
+        cond, _, _ = _search_condition(uia, role, name, aid, include_offscreen=True, use_name=False)
+        if cond is None:
+            raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
+        nodes, cached = _find_all(uia, root, cond)
+        matches: list[Any] = []
+        for node in nodes:
+            props = _element_props(node, uia.mod, cached)
+            if props is None or (props["role"], props["name"], props["aid"]) != element.identity:
+                continue
+            if element.runtime_id and props["runtime_id"] == element.runtime_id:
+                return node
+            matches.append(node)
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise AmbiguousElementError(
+                f"{len(matches)} live elements match {element.role}/{element.name!r} "
+                f"(aid={element.automation_id!r}) and none carries the original "
+                "RuntimeId; refusing to guess which one was meant"
+            )
+        raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
+
+    def read_element(self, element: Element) -> Element:
+        uia = self._get_uia()
+        node = self._locate(self._root_element(element.window_id), element)
+        # Cached props, like capture_tree: uncached reads apply LabeledBy to
+        # every role, so the identity (and the next _locate) would differ.
+        node, cached = _cached_root(uia, node)
+        props = _element_props(node, uia.mod, cached)
+        if props is None:
+            raise ElementNotFoundError(f"Element {element.role}/{element.name!r} no longer in tree")
+        return _to_element(props, element.window_id, element.parent_ref)
+
+    def find_elements(
+        self,
+        window_id: str,
+        *,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        include_offscreen: bool = False,
+        max_results: int = 3000,
+    ) -> list[Element]:
+        uia = self._get_uia()
+        cond, name_in, aid_in = _search_condition(uia, role, name, automation_id, include_offscreen)
+        if cond is None:
+            return []
+        nodes, cached = _find_all(uia, self._root_element(window_id), cond)
+        out: list[Element] = []
+        for node in nodes:
+            props = _element_props(node, uia.mod, cached)
+            if (
+                props is None
+                or (name is not None and not name_in and props["name"] != name)
+                or (automation_id is not None and not aid_in and props["aid"] != automation_id)
+            ):
+                continue
+            r = props["rect"]
+            if not include_offscreen and (r.width <= 0 or r.height <= 0):
+                continue
+            out.append(_to_element(props, window_id))
+            if len(out) >= max_results:
+                break
+        return out
+
+    def _locate_walk(self, root: Any, element: Element):
         """Re-locate a snapshot element against the live UIA tree.
 
         Two-stage matching:
@@ -893,7 +1064,8 @@ class WindowsProvider(DesktopProvider):
                 hit_cap = True
                 break
             try:
-                if (getattr(node, pre + "Name") or "") == want_name and (
+                # A raw Name of "" may still match: the stored name can come from LabeledBy.
+                if (getattr(node, pre + "Name") or "") in (want_name, "") and (
                     getattr(node, pre + "AutomationId") or ""
                 ) == want_aid:
                     props = _element_props(node, uia.mod, cached)
@@ -946,7 +1118,7 @@ class WindowsProvider(DesktopProvider):
             # The walk stopped at the element/depth cap before exhausting the
             # tree, so "not found" is not proven — say so, because the
             # element may exist beyond the cap.
-            raise ElementNotFoundError(
+            raise SearchCapError(
                 f"Element {element.role}/{element.name!r} not found within the "
                 f"search cap ({_LOCATE_MAX_ELEMENTS} nodes / {_LOCATE_TIMEOUT_S:.0f}s); "
                 "it may exist deeper in the tree"
@@ -1302,12 +1474,14 @@ class WindowsProvider(DesktopProvider):
         for p in parts:
             vk = VK.get(p)
             if vk is None and len(p) == 1:
-                # Other punctuation depends on the keyboard layout; ask it.
+                # A character: ask the active layout which key (and which
+                # Shift/Ctrl/Alt state; AltGr = Ctrl+Alt) produces it.
                 scan = user32.VkKeyScanW(ord(p))
                 if scan != -1:
                     vk = scan & 0xFF
-                    if scan & 0x100 and VK["shift"] not in vks:
-                        vks.append(VK["shift"])
+                    for bit, mod in ((0x100, "shift"), (0x200, "ctrl"), (0x400, "alt")):
+                        if scan & bit and VK[mod] not in vks:
+                            vks.append(VK[mod])
             if vk is None:
                 raise ProviderError(f"Unknown key: {p!r}")
             vks.append(vk)

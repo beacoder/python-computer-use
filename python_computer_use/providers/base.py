@@ -27,6 +27,10 @@ class StaleRefError(ProviderError):
     pass
 
 
+class SearchCapError(ElementNotFoundError):
+    """The element search hit its size/time cap: "not found" is not proven."""
+
+
 class AmbiguousElementError(ProviderError):
     """Raised when a re-locate matches multiple live elements.
 
@@ -227,6 +231,39 @@ class DesktopProvider(abc.ABC):
         return at least ``{"role", "name", "automation_id"}`` and, when the
         focused control exposes a value pattern, ``"value"`` (the text an
         agent is about to overwrite or has just typed into).
+        """
+        return None
+
+    def read_element(self, element: Element) -> Element:
+        """Re-read one element's live state (states, value, rect) without a tree walk.
+
+        Optional capability: raise NotImplementedError and callers fall back to
+        a tree walk. Must fail like the actions do: ElementNotFoundError when it
+        is gone, AmbiguousElementError when identical controls can't be told apart.
+        """
+        raise NotImplementedError
+
+    def find_elements(
+        self,
+        window_id: str,
+        *,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        include_offscreen: bool = False,
+        max_results: int = 3000,
+    ) -> list[Element]:
+        """Search the window for matching elements inside the target app.
+
+        Optional capability: raise NotImplementedError and callers fall back to
+        a tree walk plus filtering. Matches are exact; results carry no parent link.
+        """
+        raise NotImplementedError
+
+    def owner_window_id(self, window_id: str) -> str | None:
+        """The window that owns *window_id* (a dialog's parent window), or None.
+
+        Optional capability; the default reports no owner.
         """
         return None
 

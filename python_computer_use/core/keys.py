@@ -50,16 +50,13 @@ VK: dict[str, int] = {
     "volumemute": 0xAD,
     "volumedown": 0xAE,
     "volumeup": 0xAF,
-    # Layout-independent punctuation keys (VK_OEM_PLUS/COMMA/MINUS/PERIOD).
-    # Other punctuation is layout-dependent and resolved by the provider.
+    # Physical keys by name (VK_OEM_PLUS/COMMA/MINUS/PERIOD): "ctrl+plus"
+    # zooms on any layout. Single characters ("+", "@", ";") are not listed:
+    # the provider resolves them through the active keyboard layout.
     "plus": 0xBB,
-    "+": 0xBB,
     "comma": 0xBC,
-    ",": 0xBC,
     "minus": 0xBD,
-    "-": 0xBD,
     "period": 0xBE,
-    ".": 0xBE,
 }
 for _i in range(10):
     VK[str(_i)] = 0x30 + _i

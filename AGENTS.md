@@ -73,7 +73,11 @@ venv must exist at `./venv` or it cannot resolve imports.
   leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
-  against a fresh tree and raises `StaleRefError` if gone. Among identical
+  and raises `StaleRefError` if gone. Providers may implement the optional
+  `read_element` / `find_elements` (Windows: UIA FindAll inside the target
+  process); the core uses them instead of tree walks and falls back to
+  walking when they raise `NotImplementedError` (`Desktop._fast`).
+  Otherwise resolution walks a fresh tree. Among identical
   controls the original RuntimeId wins (otherwise `AmbiguousElementError`);
   when the default 8/500 walk is truncated, resolution retries at the
   find-level 20/3000 budget (`DEEP_MAX_*`). Batched elements
@@ -100,6 +104,8 @@ venv must exist at `./venv` or it cannot resolve imports.
   control gone) are not retried. `DesktopProvider.focused_control()` is an
   optional (non-abstract) capability; `focus_snapshot()` folds it in as
   `focused` and the MCP `act`/`batch` responses report it under `delivered_to`.
+- **MCP payloads** are compact JSON; empty optional element fields are
+  dropped (`_slim` in `mcp/server.py`).
 - **MCP timing**: every dict-shaped tool payload (and batch step) carries
   `elapsed_ms` via the `@_timed` decorator in `mcp/server.py`; list-shaped
   payloads are left untouched.

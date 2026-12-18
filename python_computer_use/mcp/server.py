@@ -16,8 +16,10 @@ from python_computer_use.core.desktop import (
     DEEP_MAX_ELEMENTS,
     Desktop,
     ElementHandle,
+    Window,
 )
 from python_computer_use.core.types import Point, Rect
+from python_computer_use.providers.base import ElementNotFoundError
 
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 _WR = ToolAnnotations(read_only_hint=False, destructive_hint=True)
@@ -203,10 +205,38 @@ def _d() -> Desktop:
     return _desktop
 
 
+# Element fields omitted when empty: on a 500-element tree they are ~40% of
+# the payload. ref/role/name/enabled/rect are always present.
+_ELEMENT_OPTIONAL = {
+    "automation_id": "",
+    "parent_ref": None,
+    "patterns": [],
+    "value": None,
+    "states": [],
+    "help_text": "",
+    "offscreen": False,
+}
+
+
+def _slim(obj: Any) -> Any:
+    """Drop empty optional fields from every element dict in *obj*."""
+    if isinstance(obj, list):
+        return [_slim(v) for v in obj]
+    if not isinstance(obj, dict):
+        return obj
+    is_element = "ref" in obj and "role" in obj and "rect" in obj
+    return {
+        k: _slim(v)
+        for k, v in obj.items()
+        if not (is_element and k in _ELEMENT_OPTIONAL and v == _ELEMENT_OPTIONAL[k])
+    }
+
+
 def _text(payload: Any) -> list[TextContent | ImageContent]:
     if isinstance(payload, str):
         return [TextContent(type="text", text=payload)]
-    return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+    text = json.dumps(_slim(payload), separators=(",", ":"), ensure_ascii=False, default=str)
+    return [TextContent(type="text", text=text)]
 
 
 def _image(shot) -> list[TextContent | ImageContent]:
@@ -223,7 +253,12 @@ def _image(shot) -> list[TextContent | ImageContent]:
             "height": shot.image_height,
             "mime_type": shot.mime_type,
             "scale": shot.scale,
-            "source": {"width": shot.rect.width, "height": shot.rect.height},
+            "source": {
+                "left": shot.rect.left,
+                "top": shot.rect.top,
+                "width": shot.rect.width,
+                "height": shot.rect.height,
+            },
         }
     }
     return [
@@ -249,11 +284,12 @@ _TREE_MAX_DEPTH, _TREE_MAX_ELEMENTS = 8, 500
 _FIND_MAX_DEPTH, _FIND_MAX_ELEMENTS = DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS
 
 
-def _window(window_id: str):
-    for w in _d().list_windows():
-        if w.window_id == window_id:
-            return w
-    raise LookupError(f"Unknown window_id: {window_id}")
+def _window(window_id: str) -> Window:
+    """One window by id: a single provider lookup, not a full window enumeration."""
+    try:
+        return Window(_d(), _d().provider.get_window_info(window_id))
+    except (KeyError, ElementNotFoundError) as exc:
+        raise LookupError(f"Unknown window_id: {window_id} ({exc})") from None
 
 
 def _win_dict(w) -> dict:
@@ -367,10 +403,9 @@ def build_server() -> MCPServer:
             "re-validates them on every use.\n"
             "- mode='find': Find elements by role/name/automation_id. Returns "
             "matching elements with refs. Use when searching for a specific "
-            "control. Walks deeper than mode='tree' by default (max_depth 20, "
-            "max_elements 3000) because browser pages put their fields far "
-            "below the window chrome; pass max_depth/max_elements to go "
-            "further. Roles are UIA control types: text fields are 'edit', "
+            "control. Searches the whole window inside the app (UIA FindAll; "
+            "max_elements caps the results, default 3000), so it is far "
+            "cheaper than mode='tree'. Roles are UIA control types: text fields are 'edit', "
             "multiline text areas usually 'edit' or 'document'.\n"
             "- mode='children': List direct children of an element by ref. "
             "Cheaper than a full tree when you only need one level (menus, "
@@ -500,8 +535,8 @@ def build_server() -> MCPServer:
             "select/expand/collapse require the target state. verification "
             "reports {performed, passed, detail, before, after}.\n"
             "- Input actions (type_text, keypress, hotkey, click, ...) "
-            "accept an optional window_id as the INTENDED target: if that "
-            "window is not the foreground window the input is refused with "
+            "accept an optional window_id as the INTENDED target: if neither "
+            "that window nor a dialog it owns is foreground, the input is refused with "
             "ok=false (this catches focus-steal bugs). The response always "
             "reports delivered_to: the window that actually has focus plus "
             "its focused control (role/name/automation_id and a value "
@@ -594,7 +629,9 @@ def build_server() -> MCPServer:
             # window_id on an input action, treat it as the intended target
             # and fail fast if it would not receive the input.
             focus = d.focus_snapshot()
-            if window_id is not None and (focus is None or focus["window_id"] != window_id):
+            if window_id is not None and not d.receives_input_for(
+                window_id, focus["window_id"] if focus else None
+            ):
                 return _text(
                     {
                         "ok": False,
@@ -684,12 +721,13 @@ def build_server() -> MCPServer:
             "Batch-level params: auto_verify (default false — element "
             "actions run the same readback verification as act and fail on "
             "mismatch), verify_focus (default true — input steps fail unless "
-            "this window is foreground; auto-activates once on focus loss "
-            "before failing), capture_reuse (default true — one tree walk "
+            "this window or a dialog it owns is foreground; auto-activates "
+            "once on focus loss before failing), capture_reuse (default true — one tree walk "
             "serves all step re-locations; the provider still verifies "
             "liveness), step_timeout (default 10s — per-step deadline), "
             "batch_timeout (default 60s — total batch deadline).\n\n"
-            "type_text steps accept multi-line text ('\\n' presses Enter, "
+            "Unknown step keys fail validation (nothing runs). type_text "
+            "steps read the focused control back like act and accept multi-line text ('\\n' presses Enter, "
             "'\\t' presses Tab), so a whole markdown body can be typed in one "
             "step; for fields that expose a value pattern prefer set_value "
             "(one call, no keystrokes, read back by verify_value).\n\n"
@@ -800,23 +838,20 @@ def build_server() -> MCPServer:
         elif condition == "hidden":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
-            ok = _window(window_id).wait_for_hidden(
-                ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
-            )
+            w = _window(window_id)
+            ok = w.wait_for_hidden(ElementHandle(w, el), timeout=timeout, interval=interval)
             return _text({"ref": ref, "hidden": ok})
         elif condition == "enabled":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
-            ok = _window(window_id).wait_for_enabled(
-                ElementHandle(_window(window_id), el), timeout=timeout, interval=interval
-            )
+            w = _window(window_id)
+            ok = w.wait_for_enabled(ElementHandle(w, el), timeout=timeout, interval=interval)
             return _text({"ref": ref, "enabled": ok})
         elif condition == "state":
             assert window_id is not None and ref is not None and state is not None
             el = d.state.get_element(ref)
-            ok = _window(window_id).wait_for_state(
-                ElementHandle(_window(window_id), el), state, timeout=timeout, interval=interval
-            )
+            w = _window(window_id)
+            ok = w.wait_for_state(ElementHandle(w, el), state, timeout=timeout, interval=interval)
             return _text({"ref": ref, "has_state": ok})
         elif condition == "state_change":
             assert (
@@ -826,8 +861,9 @@ def build_server() -> MCPServer:
                 and to_state is not None
             )
             el = d.state.get_element(ref)
-            ok = _window(window_id).wait_for_state_change(
-                ElementHandle(_window(window_id), el),
+            w = _window(window_id)
+            ok = w.wait_for_state_change(
+                ElementHandle(w, el),
                 from_state,
                 to_state,
                 timeout=timeout,
@@ -837,8 +873,9 @@ def build_server() -> MCPServer:
         elif condition == "value":
             assert window_id is not None and ref is not None and expected is not None
             el = d.state.get_element(ref)
-            ok = _window(window_id).wait_for_value(
-                ElementHandle(_window(window_id), el), expected, timeout=timeout, interval=interval
+            w = _window(window_id)
+            ok = w.wait_for_value(
+                ElementHandle(w, el), expected, timeout=timeout, interval=interval
             )
             return _text({"ref": ref, "value_matches": ok})
         elif condition == "stable":
@@ -895,8 +932,8 @@ def build_server() -> MCPServer:
     ) -> list[TextContent | ImageContent]:
         _require(f"verify check={check!r}", _VERIFY_REQUIRES[check], locals())
         el = _d().state.get_element(ref)
-        handle = ElementHandle(_window(window_id), el)
         w = _window(window_id)
+        handle = ElementHandle(w, el)
         if check == "value":
             assert expected is not None
             ok = w.verify_value(handle, expected)

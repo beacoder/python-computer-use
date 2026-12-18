@@ -394,6 +394,211 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             self._run_with_timeout(lambda: self.desktop.press_key("not-a-key"), label="press_key")
 
+    # ── Keys, typing readback, owned dialogs ────────────────────────────
+
+    def _input(self, fn, label):
+        """Run an input call; skip when SendInput is denied (locked/headless session)."""
+        try:
+            return self._run_with_timeout(fn, label=label)
+        except ProviderError as exc:
+            if "error 5" in str(exc):
+                self.skipTest(f"SendInput denied in this session: {exc}")
+            raise
+
+    def _focused_editor(self):
+        editor = self._editor()
+        self._run_with_timeout(lambda: editor.set_value(""), label="set_value")
+        self._run_with_timeout(lambda: editor.click(), label="click")
+        self._run_with_timeout(lambda: self.window.activate(timeout=3.0), label="activate")
+        return editor
+
+    def _value_until(self, editor, predicate, tries=10):
+        value = ""
+        for _ in range(tries):
+            value = self._run_with_timeout(editor.get_value, label="get_value")
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+            if predicate(value):
+                break
+            time.sleep(0.3)
+        return value
+
+    def test_backspace_and_navigation_keys(self):
+        # Home/End are "extended" keys: without the flag they can arrive as
+        # numpad 7/1 (digits when NumLock is on).
+        editor = self._focused_editor()
+        self._input(lambda: self.desktop.type_text("abc"), "type_text")
+        self._input(lambda: self.desktop.press_key("home"), "home")
+        self._input(lambda: self.desktop.type_text("X"), "type_text")
+        self._input(lambda: self.desktop.press_key("end"), "end")
+        self._input(lambda: self.desktop.press_key("backspace"), "backspace")
+        self.assertEqual(self._value_until(editor, lambda v: v == "Xab"), "Xab")
+
+    def test_layout_resolved_punctuation_keys(self):
+        # Single characters go through the keyboard layout, including the
+        # Shift (+, @ on US) or AltGr (@ on German) they need.
+        editor = self._focused_editor()
+        for char in (";", "+", "-", "@"):
+            self._input(lambda c=char: self.desktop.press_key(c), f"press_key({char})")
+        self.assertEqual(self._value_until(editor, lambda v: v == ";+-@"), ";+-@")
+
+    def test_type_text_emoji_surrogate_pair(self):
+        editor = self._focused_editor()
+        self._input(lambda: self.desktop.type_text("a😀b"), "type_text")
+        self.assertEqual(self._value_until(editor, lambda v: v == "a😀b"), "a😀b")
+
+    def test_type_text_readback_passes_on_real_editor(self):
+        self._focused_editor()
+        result = self._input(
+            lambda: self.desktop.type_text_with_readback("readback\nworks"), "type_text"
+        )
+        if not result["performed"]:
+            self.skipTest(f"focused control exposes no value: {result['detail']}")
+        self.assertTrue(result["passed"], result)
+
+    def _open_save_as(self):
+        """Open Notepad's Save As dialog (ctrl+shift+s); closed again on cleanup."""
+        self._run_with_timeout(lambda: self.window.activate(timeout=3.0), label="activate")
+        self._input(lambda: self.desktop.press_key("ctrl+shift+s"), "ctrl+shift+s")
+        try:
+            dialog = self._run_with_timeout(
+                lambda: self.desktop.wait_for_window("save as", timeout=8.0), label="wait dialog"
+            )
+        except Exception as exc:
+            self.skipTest(f"Save As dialog did not open: {exc}")
+
+        def close():
+            with contextlib.suppress(Exception):
+                dialog.activate(timeout=2.0)
+                self.desktop.press_key("esc")
+                self.desktop.wait_for_window_closed(dialog.window_id, timeout=5.0)
+
+        self.addCleanup(close)
+        return dialog
+
+    def test_save_as_dialog_is_owned_by_notepad(self):
+        dialog = self._open_save_as()
+        self.assertNotEqual(dialog.window_id, self.window.window_id)
+        self.assertTrue(
+            self.desktop.receives_input_for(self.window.window_id, dialog.window_id),
+            f"owner of {dialog.title!r} is "
+            f"{self.desktop.provider.owner_window_id(dialog.window_id)!r}, "
+            f"expected Notepad {self.window.window_id!r}",
+        )
+
+    def test_batch_types_into_owned_dialog(self):
+        dialog = self._open_save_as()
+        result = self._run_with_timeout(
+            lambda: self.window.batch([{"action": "type_text", "text": "cu-dialog-name"}]),
+            label="batch",
+        )
+        step = result["results"][0]
+        self.assertEqual(result["status"], "success", step)
+        self.assertEqual(step["delivered_to"]["window_id"], dialog.window_id)
+        self.assertFalse(step.get("auto_activated", False), "focus should not leave the dialog")
+
+    # ── In-app search and single-element reads ──────────────────────────
+
+    def test_find_elements_matches_tree_walk(self):
+        """The in-app search (UIA FindAll) finds the same controls as a walk + filter."""
+        from python_computer_use.core.locator import Locator
+
+        provider = self.desktop.provider
+        wid = self.window.window_id
+        for role in ("document", "edit", "button"):
+            fast = self._run_with_timeout(
+                lambda r=role: provider.find_elements(wid, role=r), label=f"find_elements({role})"
+            )
+            walked = self._run_with_timeout(
+                lambda: provider.capture_tree(wid, max_depth=40, max_elements=5000).elements,
+                label="capture_tree",
+            )
+            slow = Locator(walked).find(role=role)
+            self.assertEqual(
+                sorted(e.identity for e in fast), sorted(e.identity for e in slow), role
+            )
+
+    def test_read_element_sees_live_value(self):
+        editor = self._editor()
+        self._run_with_timeout(lambda: editor.set_value("live read"), label="set_value")
+        live = self._run_with_timeout(
+            lambda: self.desktop.provider.read_element(editor.element), label="read_element"
+        )
+        self.assertEqual((live.value or "").replace("\r", ""), "live read")
+        self.assertEqual(live.runtime_id, editor.element.runtime_id)
+
+    def test_read_element_of_closed_window_is_not_found(self):
+        from python_computer_use.providers.base import ElementNotFoundError
+
+        editor = self._editor()
+        self._kill_notepad()
+        time.sleep(1.0)
+        with self.assertRaises((ElementNotFoundError, ProviderError)):
+            self.desktop.provider.read_element(editor.element)
+
+    def test_timing_report(self):
+        """Prints walk vs in-app search vs single-element read times (always passes).
+
+        Compare these numbers before/after changes, and on a browser window:
+        set PCU_TIMING_TITLE to a window title substring (e.g. "Chrome").
+        """
+        import sys
+
+        provider = self.desktop.provider
+        target = self.window
+        title = os.environ.get("PCU_TIMING_TITLE")
+        if title:
+            target = self.desktop.connect(title)
+        wid = target.window_id
+
+        def timed(fn, label):
+            start = time.perf_counter()
+            out = self._run_with_timeout(fn, timeout=60, label=label)
+            return out, (time.perf_counter() - start) * 1000
+
+        walk, t_walk = timed(
+            lambda: provider.capture_tree(wid, max_depth=20, max_elements=3000), "walk"
+        )
+        found, t_find = timed(lambda: provider.find_elements(wid, role="button"), "find")
+        lines = [
+            f"window: {target.title!r}",
+            f"tree walk 20/3000:      {t_walk:8.1f} ms  ({len(walk.elements)} elements, "
+            f"truncated={walk.truncated})",
+            f"find_elements(button):  {t_find:8.1f} ms  ({len(found)} matches)",
+        ]
+        if found:
+            el = found[0]
+            _, t_read = timed(lambda: provider.read_element(el), "read")
+            _, t_walk_locate = timed(
+                lambda: provider._locate_walk(provider._root_element(wid), el), "walk locate"
+            )
+            lines += [
+                f"read_element:           {t_read:8.1f} ms",
+                f"walk locate (old path): {t_walk_locate:8.1f} ms",
+            ]
+        print("\n[timing] " + "\n[timing] ".join(lines), file=sys.stderr)
+
+    def test_dialog_controls_in_owner_tree(self):
+        """Probe: are an owned dialog's controls part of the owner's UIA tree?
+
+        Pass = element steps (set_value on the file-name box) work in a batch
+        on the main window. Fail = they need a batch on the dialog's own
+        window_id; only keyboard input reaches the dialog from the owner's batch.
+        """
+        from python_computer_use.core.desktop import DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS
+
+        dialog = self._open_save_as()
+        budget = {"max_depth": DEEP_MAX_DEPTH, "max_elements": DEEP_MAX_ELEMENTS}
+        # 1148 = the common file dialog's file-name box (locale-independent).
+        in_dialog = self._run_with_timeout(
+            lambda: dialog.find_all(automation_id="1148", **budget), label="find in dialog"
+        )
+        if not in_dialog:
+            self.skipTest("file-name box (automation_id 1148) not found in the dialog itself")
+        in_owner = self._run_with_timeout(
+            lambda: self.window.find_all(automation_id="1148", **budget), label="find in owner"
+        )
+        self.assertTrue(in_owner, "dialog controls are NOT in the owner's tree")
+
 
 if __name__ == "__main__":
     unittest.main()

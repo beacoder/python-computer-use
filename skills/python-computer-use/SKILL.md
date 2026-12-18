@@ -1,183 +1,191 @@
 ---
 name: python-computer-use
-description: 'Expert-level Windows desktop automation using the python-computer-use MCP server. Use for driving native apps and desktop UIs: inspecting accessibility trees, acting on UI elements, executing multi-step action sequences, waiting for UI conditions, and verifying results.'
+description: 'Windows desktop automation through the python-computer-use MCP server. Use to drive native apps and desktop UIs: read accessibility trees, act on controls, run multi-step batches, wait for UI conditions, and verify results.'
 license: MIT
 ---
 
-# Python Computer Use Agent
+# Python Computer Use
 
-"Playwright for Desktop": discover apps, read their UIA accessibility
-trees, act on controls, verify results. Prefer element-based tools (refs
-from `observe`) over raw coordinate input.
+Drive any Windows app through its UIA accessibility tree. Prefer
+element actions (refs or locators) over raw coordinates: they find the
+control again on every use, and most read back their effect.
 
 ## Core loop
 
-**Observe → Plan → Act → Verify → Recover.**
+**Observe → Act → Verify → Recover.**
 
-- `observe` first (tree for logic, screenshot for visual layout).
-- `act` for uncertain single steps; `batch` for known multi-step
-  sequences — never put speculative actions in a batch.
-- Verify important state changes, not every individual action.
-  Prefer built-in readback and lightweight verification over
-  unnecessary observations or screenshots.
-- Verify actual task outcomes after writes, not just `ok: true`.
-- On failure, inspect the error and current state before recovering.
-  Never blindly repeat a failed action.
-- The MCP server handles execution and deterministic verification;
-  the agent handles intent, decisions, recovery, and task-level success.
+- `observe` before acting; re-observe when the UI is not what you expect.
+- Batch every sequence you already know; use `act` when a step's
+  outcome decides the next one.
+- `ok: true` means the action ran and its built-in check (if any)
+  passed, not that the task succeeded. Check outcomes that matter.
+- On failure, read the error and the current state before retrying.
 
-## Tools (8)
+## Tools
 
-### Window management
+### Windows
 
-- `list_windows`: all visible top-level windows (id, title, process).
-- `get_active_window`: current foreground window.
-- `activate_window`: focus a window before element work. Self-verifying:
-  `ok=false` means focus did NOT land; `foreground` names the window
-  that really has focus (snap assist, another app).
+- `list_windows`: visible top-level windows (`window_id`, title,
+  process, rect, `is_active`). Other tools take the `window_id`.
+- `get_active_window`: the foreground window (receives keyboard input).
+- `activate_window`: focus a window before keyboard or mouse input.
+  `ok=false` means focus did not land; `foreground` names the window
+  that has it.
 
 ### observe
 
-Primary observation tool. Modes:
-
-- `tree` (default): pruned accessibility tree; returns `snapshot_id`
-  and element **refs**.
-- `find`: by `role`/`name`/`automation_id`; deeper default budget
-  (max_depth 20 / max_elements 3000) because browser pages bury fields
-  below window chrome; raise the caps to go further.
-- `children`: direct children of a ref. `info`: details for one ref.
-- `screenshot`: full virtual desktop. `screenshot_window`: a window's
-  live rect. `screenshot_region`: arbitrary region.
-- Image options: `max_width` (default 1600 for desktop/window, 0 =
-  native for region), `image_format` (`png`/`jpeg`), `quality`.
-- Prefer `find` or `children` over repeatedly fetching the full tree.
-  Use screenshots only when visual information is needed.
+- `tree` (default): pruned tree (depth 8, 500 elements) with
+  `snapshot_id` and element refs. `truncated: true` means part of the
+  UI was not walked: use `find`.
+- `find`: elements matching `role` / `name` / `automation_id` (exact
+  match), searched inside the app across the whole window; returns up to
+  `max_elements` (3000). Much cheaper than `tree`: use it to locate controls.
+- `children`: direct children of `ref`. `info`: the stored record for
+  `ref` (not re-read).
+- Element fields that are empty (`automation_id`, `value`, `states`,
+  `patterns`, `help_text`, `parent_ref`, `offscreen: false`) are omitted.
+- `screenshot` (whole desktop), `screenshot_window`, `screenshot_region`
+  (`left`/`top`/`width`/`height`). Desktop and window shots are capped at
+  1600px wide; regions stay at full resolution, so crop to read small
+  text. `image_format` `png`/`jpeg`, `quality`.
+- Coordinates are physical screen pixels (negative left of the primary
+  monitor). Image point → screen: `source.left + x / scale`,
+  `source.top + y / scale` (from the image metadata).
 
 ### act
 
-Single atomic action; self-verifying.
+One action per call. Element actions need `window_id` + `ref`:
 
-- Element (need `window_id` + `ref`): `click_element`, `set_value`,
-  `get_value`, `toggle`, `select`, `expand`, `collapse`.
-- Input (focused window; optional `window_id` verifies the target):
-  `type_text`, `keypress`, `hotkey`, `click`, `double_click`,
-  `right_click`, `scroll`, `drag`.
-- `type_text`: multi-line in one call (`\n` = Enter, `\t` = Tab).
-  Response carries `delivered_to` (the focused control that actually
-  received input) and, when it exposes a value, a readback — typed
-  lines must appear or `ok` is false. Readback retries 3×150ms on a
-  lagging UIA value only; real failures (focus moved, control gone) are
-  not retried. Markdown list auto-continuation is handled: if the
-  editor inserts `- ` after Enter, the typed line's own marker is
-  dropped (no `- - item`), and readback compares against the text
-  actually typed.
-- Every response carries `elapsed_ms`.
+| Action | Built-in check (`ok=false` if it fails) |
+|---|---|
+| `set_value` | value read back equals `value` |
+| `toggle` | toggle state changed |
+| `select` / `expand` / `collapse` | element reports selected / expanded / collapsed |
+| `click_element` | none (`performed: false`): verify the effect yourself |
+| `get_value` | returns `value` |
+
+Input actions go to the focused window: `type_text`, `keypress`
+(`enter`, `backspace`, `ctrl+s`, `ctrl++`, `win+d`, `f5`, `num5`, ...),
+`hotkey` (`keys` list), `click` / `double_click` / `right_click` (`x`, `y`),
+`scroll` (`x`, `y`, `dy` > 0 up), `drag` (`start_x`/`start_y` →
+`end_x`/`end_y`).
+
+- Pass `window_id` to refuse input unless that window, or a dialog it
+  owns, is in front.
+- Every input response names the receiving window and control
+  (`delivered_to`) and reports a focus steal (`focus_changed_to`).
+- `type_text` reads the focused control back when it exposes a value:
+  every typed line must appear in the changed text. `\n` = Enter,
+  `\t` = Tab. Markdown list continuation is handled (no `- - item`).
+- Other input actions have no check beyond focus. Some apps ignore
+  posted mouse clicks: if a click has no visible effect, use an
+  element action or keyboard instead of repeating it.
 
 ### batch
 
-Known sequences in one call — do not use it to explore.
+The main speed lever: one call instead of one per step. `steps` is a
+JSON array:
 
-- Steps: all `act` actions (element steps take `ref` or a `locator`
-  resolved at execution time), inline `wait_for_*` (self-verifying:
-  timeout marks the step `failed`), plus `screenshot`, `observe`,
-  `verify_value`/`verify_state`/`verify_visible` (`verified: false`
-  marks the step `verification_failed`). `type_text` steps accept
-  multi-line text. `screenshot` steps (1600px cap by default) return
-  image blocks after the JSON; the step carries `image_index`.
-- Per-step `verify` (value/state/visible); batch-level `auto_verify`
-  (default false) runs `act`-style readback on element actions.
-- Dynamic refs: a step declares `as: 'name'` (element actions and
-  `wait_for_element` only); later steps use `ref: '$name'` — for UI
-  created mid-batch (dialogs) in ONE call.
-- `verify_focus` (default true — input steps fail unless the target
-  window is foreground), `capture_reuse` (default true — one tree walk
-  serves all step re-locations), `on_error`: stop (default) / continue /
-  abort.
-- Keep batches focused on one known workflow. Use `continue` only when
-  later steps are independent and safe to execute after a failure.
+```json
+[
+  {"action": "set_value", "locator": {"automation_id": "edtTitle"},
+   "value": "Q3 report", "verify": "value", "expected": "Q3 report"},
+  {"action": "click_element", "locator": {"role": "button", "name": "Save"}},
+  {"action": "wait_for_element", "role": "button", "name": "OK", "timeout": 5, "as": "ok"},
+  {"action": "click_element", "ref": "$ok"},
+  {"action": "wait_for_hidden", "ref": "$ok"}
+]
+```
+
+- **Steps.** Every `act` action, `wait_for_element` / `_hidden` /
+  `_enabled` / `_state` / `_state_change` / `_value` / `_stable` /
+  `_active`, `verify_value` / `_state` / `_visible`, `screenshot`,
+  `observe`.
+- **Targeting.** `ref`, or a `locator` (`role` / `name` /
+  `automation_id`, exact and unique) resolved when the step runs.
+  Locators need no prior `observe` and keep working after re-renders.
+  For UI that appears mid-batch, name it with `as` (element actions,
+  `wait_for_element`) and use `ref: "$name"` later.
+- **Check each effect in the batch.** `set_value` + `verify: "value"`;
+  `click_element` + a wait for its effect. `type_text` steps read back
+  like `act`. A failed check stops the batch before later steps run on
+  the wrong state. `auto_verify: true` gives every element action the
+  `act` check. Unknown step keys fail validation, so nothing runs.
+- **Options.** Per step: `verify` on element actions and
+  `wait_for_element` (`value` / `state` / `visible`, value or state name
+  in `expected`), `timeout` / `interval` on waits,
+  `settle` on `wait_for_stable`, `id` (echoed). Per batch:
+  `step_timeout` (10s), `batch_timeout` (60s; raise for long batches),
+  `on_error` (`stop` default; `abort` also marks the rest `skipped`;
+  `continue` only for independent steps).
+- **Focus.** With `verify_focus` (default on), input steps go to the
+  batch window or a dialog it owns (Save As, a message box); otherwise
+  the window is activated once, and the step fails if focus still isn't
+  there. `delivered_to` names the receiving window and control.
+- **Finish with what you need next**: a `verify_*` step or `screenshot`
+  (image block after the JSON, step has `image_index`). Avoid `observe`
+  steps on large trees.
+- **On failure** (`status` `failed` / `aborted`): the first step whose
+  `status` isn't `success` has the `error`. Earlier steps already ran:
+  re-observe and resume from the failed step; never re-run a send,
+  submit or delete.
 
 ### wait / verify
 
-- `wait` conditions: `element`, `hidden`, `enabled`, `state`,
-  `state_change`, `value`, `stable`, `active`, `window`,
-  `window_closed`; all accept `timeout`/`interval`. `element` searches
-  as deep as `observe mode='find'`.
-- `verify` checks: `value`, `state`, `visible` → `{verified: bool}`.
-- Use the cheapest reliable verification. A successful action does
-  not necessarily mean the intended application state was reached.
-
-## act vs batch
-
-| Situation | Use |
-|---|---|
-| Unfamiliar app / uncertain control | `observe`, then `act` + `verify` |
-| Known multi-step sequence, form filling | `batch` (one round trip, per-step results) |
-| Dialog appears mid-sequence | `batch` with inline `wait_for_element` + `as`/`$name` |
-| Waiting for a dynamic dialog | `wait` |
-| Unexpected UI state | `observe` again |
+- `wait` polls until the condition holds or `timeout` (10s) expires:
+  `element` (role/name/automation_id, searches like `find`; returns the
+  element), `hidden`, `enabled`, `state` (`state`), `state_change`
+  (`from_state` → `to_state`), `value` (`expected`), `stable`
+  (`settle`), `active`, `window` (`title` substring), `window_closed`.
+  `false` means the condition was not met; on timeout `element` fails
+  and `window` returns `error`.
+- `verify` checks once: `value` (`expected`), `state` (`state`),
+  `visible` → `verified`. `false` also when the element is gone:
+  re-observe to tell the two apart.
 
 ## Patterns
 
-**Stale refs** — refs are re-validated against a fresh tree on every
-action; a re-render makes them stale. Re-`observe`, never retry the old
-ref. In a `batch`, all element refs MUST come from the SAME snapshot
-(older ones may be evicted mid-batch).
+**Refs** are re-located by role, name, automation_id and UIA RuntimeId,
+so they survive redraws but go stale when the element is removed or
+renamed. Use `locator` steps for elements that come and go.
 
-**Modal / slow UI** — trigger the action, then `wait condition='element'`
-for the dialog. If the follow-up is already known, prefer ONE `batch`
-with an inline `wait_for_element` step over alternating `act`/`wait`.
+**Owner-drawn UI** (no useful tree): screenshot, compute coordinates
+(see observe), `click` / `type_text`, screenshot again to confirm.
 
-**Unobservable (owner-drawn) UI** — `observe mode='screenshot'`,
-estimate coordinates from the window rect, `act` at coordinates,
-screenshot again to verify. Screenshots and clicks share the same
-physical-pixel coordinate system — no DPI conversion. To read small
-text, crop with `screenshot_region` (unscaled) instead of raising the
-width cap.
+**Repetitive tasks** (N similar forms): do the first iteration with
+`act` / `observe` / `verify` to learn each control's `automation_id` or
+name. Then run each later iteration as ONE batch of `locator` steps
+ending in a check: one call per iteration instead of one per step. Use
+one iteration per batch when it submits or sends, so a failure stops
+after one item.
 
-**Repetitive tasks** — once you recognize a repeating UI pattern
-(e.g. submitting N similar forms), complete the FIRST iteration with
-`act`/`observe`/`verify` to learn the flow and coordinates. Once it
-succeeds, batch ALL subsequent iterations: each = ONE `batch` call
-with the known steps (coordinate-based `click` steps, `type_text`,
-inline `wait_for_stable`), changing only the variable input. This cuts
-N×12 round-trips to 1 + N.
+**Browsers** (Chrome/Edge): trees are deep and change often.
 
-**Browsers (Chrome/Edge/web)** — UIA trees are heavy and incomplete:
-`find` can miss controls on small budgets, trees come back
-`truncated: true`, DOM changes stale refs fast.
-
-- Form fields: element path — `observe mode='find'` (`role='edit'` or
-  `automation_id`, raise caps if empty) → `set_value` +
-  `verify_value`: no keystrokes, no autocomplete/IME interference,
-  readback proves it landed. Works on Chrome inputs/textareas;
-  contenteditable editors expose no value pattern and need
-  `type_text` (safe for whole multi-line markdown bodies — list
-  auto-continuation handled).
-- Navigation: keyboard path — `hotkey` (ctrl+t / ctrl+l) →
-  `type_text` URL → `keypress` enter → `wait condition='stable'`.
-- After `type_text`, check `delivered_to.focused` — the cheapest way
-  to catch "typed the URL into the page's search box".
-- Fresh refs after navigation — re-observe, don't cache.
+- Form fields: `find` (`role='edit'` or `automation_id`) → `set_value`
+  + `verify_value`: no keystrokes, no autocomplete interference.
+  Contenteditable editors have no value pattern: use `type_text`.
+- Navigation: `keypress` `ctrl+l` → `type_text` URL → `keypress` `enter` →
+  `wait condition='stable'`. Check `delivered_to.focused` to catch
+  typing into the wrong box.
+- Re-observe after navigation; old refs point at the previous page.
 
 ## Recovery and safety
 
 - `Unknown window_id` → `list_windows`.
-- `StaleRefError` → re-`observe`; never retry the old ref.
-- `not found within the search cap` → `mode='find'` / `'children'`,
-  or raise the caps.
-- Focus mismatch → inspect `foreground` and reactivate the target.
-- Timeout or ambiguous result → inspect current state before retrying.
-- For non-idempotent actions (send, submit, delete, purchase, etc.),
-  establish whether the action already happened before attempting it
-  again. Never blindly repeat an operation because its response failed.
-- Never close apps, discard documents, or click destructive buttons
+- `StaleRefError` → re-observe; never retry the old ref.
+- `AmbiguousElementError` / "Ambiguous locator" → several identical
+  controls: re-observe and use the ref of the one you mean, or add
+  `automation_id` to the locator.
+- `not found within the search cap` → the element is too deep to act
+  on by ref: use the keyboard, or `click` at the center of its `rect`.
+- Focus refused → read `foreground`, re-activate the target.
+- Non-idempotent actions (send, submit, delete, purchase): confirm
+  whether it already happened before trying again.
+- Never close apps, discard documents or click destructive buttons
   without explicit instruction.
 
 ## Completion
 
-Before reporting success, check that the requested outcome actually
-exists. For example, after saving a document, verify the saved file or
-its resulting application state rather than relying only on a successful
-Save click.
-
-Report unresolved failures or limitations honestly.
+Before reporting success, confirm the requested outcome exists (the
+saved file, the sent message, the changed setting), not just that the
+last click returned `ok`. Report unresolved failures honestly.

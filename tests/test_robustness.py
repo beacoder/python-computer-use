@@ -11,7 +11,13 @@ from python_computer_use.core.keys import EXTENDED_VKS, VK, parse_chord, utf16_u
 from python_computer_use.core.state import StateManager
 from python_computer_use.core.types import Element, Rect
 from python_computer_use.mcp import server as mcp_server
-from python_computer_use.providers.base import AmbiguousElementError, StaleRefError, WaitTimeout
+from python_computer_use.providers.base import (
+    AmbiguousElementError,
+    ElementNotFoundError,
+    SearchCapError,
+    StaleRefError,
+    WaitTimeout,
+)
 from tests.test_core import FakeProvider
 
 
@@ -209,6 +215,20 @@ class TypeReadbackTests(unittest.TestCase):
             with self.subTest(before=before):
                 self.assertFalse(self._readback(before, typed, received)["passed"])
 
+    def test_replaced_selection_sharing_a_prefix_passes(self):
+        provider = FakeProvider()
+        provider.focused = {"role": "edit", "name": "F", "automation_id": "f", "value": "cu-a.txt"}
+        desktop = Desktop(provider)
+        original = provider.type_text
+
+        def replace_selection(text):
+            original(text)
+            provider.focused = {**provider.focused, "value": text}
+            return text
+
+        provider.type_text = replace_selection  # type: ignore[method-assign]
+        self.assertTrue(desktop.type_text_with_readback("cu-dialog")["passed"])
+
     def test_complete_input_passes_even_if_repeated(self):
         self.assertTrue(self._readback("aa", "a", "a")["passed"])
         self.assertTrue(self._readback("x", "line1\nline2", "line1\nline2")["passed"])
@@ -231,8 +251,11 @@ class KeyTests(unittest.TestCase):
                 parse_chord(bad)
 
     def test_key_names(self):
-        for name in ("backspace", "capslock", "win", "num5", "f24", "+", "minus", "pgdn"):
+        for name in ("backspace", "capslock", "win", "num5", "f24", "plus", "minus", "pgdn"):
             self.assertIn(name, VK)
+        # Single characters are resolved through the keyboard layout instead.
+        for char in ("+", "-", ",", ".", ";"):
+            self.assertNotIn(char, VK)
         self.assertEqual(VK["f1"], 0x70)
         self.assertEqual(VK["f12"], 0x7B)
         self.assertIn(VK["left"], EXTENDED_VKS)
@@ -245,3 +268,273 @@ class KeyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BatchImprovementTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = FakeProvider()
+        self.provider.w2_active = True
+        self.provider.focused = {"role": "edit", "name": "File", "automation_id": "fn", "value": ""}
+        self.desktop = Desktop(self.provider)
+        self.excel = self.desktop.connect("Excel")
+
+    def _add_dialog(self, owner):
+        from python_computer_use.core.types import WindowInfo
+
+        self.provider.windows["w3"] = WindowInfo(
+            "w3", "Save As", "excel.exe", Rect(200, 200, 400, 300), True, True
+        )
+        self.provider.w2_active = False
+        w1 = self.provider.windows["w1"]
+        self.provider.windows["w1"] = WindowInfo(*[*vars(w1).values()][:4], False, True)
+        self.provider.owner_window_id = lambda wid: owner if wid == "w3" else None  # type: ignore[method-assign]
+
+    def test_type_text_step_reads_back(self):
+        self.provider.type_mangle = "rep"
+        result = self.excel.batch(
+            [{"action": "type_text", "text": "report"}, {"action": "keypress", "key": "enter"}]
+        )
+        self.assertEqual(result["results"][0]["status"], "verification_failed")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertNotIn(("press_key", "enter"), self.provider.calls)
+
+    def test_input_step_reports_focused_control(self):
+        result = self.excel.batch([{"action": "keypress", "key": "enter"}])
+        self.assertEqual(result["results"][0]["delivered_to"]["focused"]["name"], "File")
+
+    def test_unknown_step_key_is_rejected_with_hint(self):
+        result = self.excel.batch([{"action": "wait_for_stable", "timout": 1}])
+        self.assertEqual(result["completed_steps"], 0)
+        self.assertIn("did you mean 'timeout'", result["validation_errors"][0])
+
+    def test_expected_only_allowed_with_verify(self):
+        steps = [{"action": "click_element", "locator": {"name": "Save"}, "expected": "x"}]
+        self.assertTrue(self.excel.batch(steps)["validation_errors"])
+
+    def test_owned_dialog_receives_input(self):
+        self._add_dialog(owner="w2")
+        result = self.excel.batch([{"action": "type_text", "text": "a"}])
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w3")
+        self.assertEqual(self.provider.activate_calls, 0)
+
+    def test_unowned_foreground_window_is_refused(self):
+        self._add_dialog(owner=None)
+        result = self.excel.batch([{"action": "type_text", "text": "a"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertNotIn(("type_text", "a"), self.provider.calls)
+
+    def test_owner_cycle_terminates(self):
+        self.provider.owner_window_id = lambda wid: "w9" if wid == "w8" else "w8"  # type: ignore[method-assign]
+        self.assertFalse(self.desktop.receives_input_for("w2", "w8"))
+
+    def test_act_accepts_owned_dialog(self):
+        self._add_dialog(owner="w2")
+        saved = mcp_server._desktop
+        mcp_server._desktop = self.desktop
+        try:
+            srv = mcp_server.build_server()
+            result = asyncio.run(
+                srv.call_tool("act", {"action": "keypress", "key": "enter", "window_id": "w2"})
+            )
+        finally:
+            mcp_server._desktop = saved
+        payload = json.loads(getattr(result, "content", result)[0].text)
+        self.assertTrue(payload["ok"], payload)
+
+    def test_locator_for_new_ui_rewalks_at_normal_budget(self):
+        original = self.provider.click_element
+
+        def click(el):
+            original(el)
+            self.provider.show_late_btn = True
+
+        self.provider.click_element = click  # type: ignore[method-assign]
+        result = self.excel.batch(
+            [
+                {"action": "click_element", "locator": {"name": "Save"}},
+                {"action": "click_element", "locator": {"automation_id": "lateBtn"}},
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        budgets = {k.get("max_elements") for k in self.provider.capture_kwargs}
+        self.assertEqual(budgets, {500})
+
+    def test_locator_escalates_when_walk_truncated(self):
+        provider = DeepProvider()
+        window = Desktop(provider).connect("Notepad")
+        result = window.batch(
+            [{"action": "get_value", "locator": {"automation_id": "deep"}}], verify_focus=False
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertIn(DEEP_MAX_ELEMENTS, [k.get("max_elements") for k in provider.capture_kwargs])
+
+
+class FastProvider(FakeProvider):
+    """FakeProvider with read_element/find_elements; counts full tree walks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.walks = 0
+        self.list_calls = 0
+        self.cap_hit = False
+
+    def capture_tree(self, window_id, **kw):
+        self.walks += 1
+        return super().capture_tree(window_id, **kw)
+
+    def list_windows(self):
+        self.list_calls += 1
+        return super().list_windows()
+
+    def _live(self, window_id):
+        # FakeProvider.capture_tree directly: not counted as a core-requested walk.
+        return super().capture_tree(window_id).elements
+
+    def read_element(self, element):
+        if self.cap_hit:
+            raise SearchCapError("cap")
+        matches = [e for e in self._live(element.window_id) if e.identity == element.identity]
+        if not matches:
+            raise ElementNotFoundError("gone")
+        if len(matches) > 1:
+            raise AmbiguousElementError("ambiguous")
+        live = matches[0]
+        live.states = self.chk_states or live.states if live.role == "checkbox" else live.states
+        return live
+
+    def find_elements(self, window_id, *, role=None, name=None, automation_id=None, **_kw):
+        return [
+            e
+            for e in self._live(window_id)
+            if (role is None or e.role == role)
+            and (name is None or e.name == name)
+            and (automation_id is None or e.automation_id == automation_id)
+        ]
+
+
+class FastPathTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = FastProvider()
+        self.provider.w2_active = True
+        self.provider.mutate_states = True
+        self.desktop = Desktop(self.provider)
+        self.excel = self.desktop.connect("Excel")
+
+    def test_actions_verify_and_waits_do_no_tree_walks(self):
+        title = self.excel.find(automation_id="edtTitle")
+        chk = self.excel.find(role="checkbox")
+        self.provider.walks = 0
+        self.assertTrue(self.excel.verified_element_action("set_value", title, value="v")["ok"])
+        self.assertTrue(self.excel.verified_element_action("toggle", chk)["ok"])
+        self.assertTrue(self.excel.verify_value(title, "v"))
+        self.assertTrue(self.excel.wait_for_state(chk, "checked", timeout=0))
+        self.assertTrue(self.excel.wait_for_enabled(chk, timeout=0))
+        self.excel.wait_for_element(automation_id="edtTitle", timeout=0)
+        self.assertEqual(self.provider.walks, 0)
+
+    def test_batch_locators_do_no_tree_walks(self):
+        self.provider.walks = 0
+        result = self.excel.batch(
+            [
+                {"action": "set_value", "locator": {"automation_id": "edtTitle"}, "value": "a"},
+                {
+                    "action": "verify_value",
+                    "locator": {"automation_id": "edtTitle"},
+                    "expected": "a",
+                },
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(self.provider.walks, 0)
+
+    def test_gone_element_is_stale(self):
+        save = self.excel.find(name="Save")
+        self.provider.tree["w2"] = [e for e in self.provider.tree["w2"] if e.name != "Save"]
+        with self.assertRaises(StaleRefError):
+            save.click()
+        self.assertTrue(self.excel.wait_for_hidden(save, timeout=0))
+
+    def test_search_cap_is_not_reported_as_hidden(self):
+        save = self.excel.find(name="Save")
+        self.provider.cap_hit = True
+        self.assertFalse(self.excel.wait_for_hidden(save, timeout=0))
+
+    def test_parent_ref_filter_still_walks(self):
+        root = self.excel.find(role="window")
+        self.provider.walks = 0
+        self.excel.find_all(parent_ref=root.element.ref)
+        self.assertEqual(self.provider.walks, 1)
+
+    def test_providers_without_fast_paths_still_work(self):
+        plain = Desktop(FakeProvider()).connect("Excel")
+        handle = plain.find(automation_id="edtTitle")
+        handle.set_value("x")
+        self.assertEqual(handle.get_value(), "x")
+        self.assertIs(plain._desktop._fast["read"], False)
+
+
+class McpPayloadTests(unittest.TestCase):
+    def setUp(self):
+        self._saved = mcp_server._desktop
+        self.provider = FastProvider()
+        mcp_server._desktop = Desktop(self.provider)
+        self.srv = mcp_server.build_server()
+
+    def tearDown(self):
+        mcp_server._desktop = self._saved
+
+    def _text(self, name, **args):
+        result = asyncio.run(self.srv.call_tool(name, args))
+        return getattr(result, "content", result)[0].text
+
+    def test_payload_is_compact_and_drops_empty_fields(self):
+        text = self._text("observe", window_id="w2")
+        self.assertNotIn("\n", text)
+        elements = json.loads(text)["elements"]
+        save = next(e for e in elements if e["name"] == "Save")
+        self.assertEqual(save["automation_id"], "FileSave")
+        for key in ("help_text", "value", "states", "offscreen"):
+            self.assertNotIn(key, save)
+        self.assertIn("enabled", save)
+        chk = next(e for e in elements if e["role"] == "checkbox")
+        self.assertEqual(chk["states"], ["unchecked"])
+
+    def test_window_tools_do_not_enumerate_windows(self):
+        self.provider.list_calls = 0
+        self._text("observe", window_id="w2", mode="find", role="button")
+        self._text("wait", condition="active", window_id="w2", timeout=0)
+        self.assertEqual(self.provider.list_calls, 0)
+
+    def test_unknown_window_still_errors(self):
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(self.srv.call_tool("observe", {"window_id": "nope"}))
+        self.assertIn("Unknown window_id", str(ctx.exception))
+
+
+class ReviewFixTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = FastProvider()
+        self.provider.w2_active = True
+        self.desktop = Desktop(self.provider)
+        self.excel = self.desktop.connect("Excel")
+
+    def test_verify_option_on_input_step_is_rejected(self):
+        result = self.excel.batch([{"action": "keypress", "key": "enter", "verify": "visible"}])
+        self.assertIn("'verify' is not supported", result["validation_errors"][0])
+        self.assertNotIn(("press_key", "enter"), self.provider.calls)
+
+    def test_long_locator_batch_keeps_earlier_refs(self):
+        old = self.excel.find(name="Save").element.ref
+        step = {"action": "get_value", "locator": {"automation_id": "edtTitle"}}
+        self.assertEqual(self.excel.batch([step] * 40)["status"], "success")
+        self.desktop.state.get_element(old)  # not evicted
+
+    def test_repeated_registration_is_not_a_duplicate(self):
+        state = StateManager()
+        snap = state.new_snapshot("w1", [_el("button", "OK", "", (1,))])
+        state.extend_snapshot(snap.snapshot_id, [_el("button", "OK", "", (1,))])
+        ref = snap.elements[0].ref
+        # Same control re-rendered with a new RuntimeId: still resolvable.
+        resolved = state.resolve(ref, "w1", lambda: [_el("button", "OK", "", (9,))])
+        self.assertEqual(resolved.ref, ref)

@@ -967,7 +967,8 @@ class CoreTests(unittest.TestCase):
             verify_focus=False,
         )
         self.assertEqual(result["status"], "success")
-        self.assertNotIn("delivered_to", result["results"][0])
+        # Not enforced, but still reported: the input went to Notepad.
+        self.assertEqual(result["results"][0]["delivered_to"]["window_id"], "w1")
         self.assertIn(("type_text", "hi"), self.desktop.provider.calls)
 
     def test_batch_auto_verify_fails_without_state_change(self):

@@ -64,6 +64,19 @@ class StateManager:
         self._evict_oldest()
         return snap
 
+    def extend_snapshot(self, snapshot_id: str, elements: list[Element]) -> None:
+        """Register more elements in an existing snapshot (refs assigned in place).
+
+        Lets a batch register many single-element lookups without creating a
+        snapshot per lookup, which would evict the caller's older snapshots.
+        """
+        snap = self._snapshots[snapshot_id]
+        for e in elements:
+            e.ref = f"e{next(self._ref_counter)}"
+            e._parent = None
+            snap.elements.append(e)
+            self._ref_index[e.ref] = (snapshot_id, e)
+
     def get_snapshot(self, snapshot_id: str) -> Snapshot:
         try:
             return self._snapshots[snapshot_id]
@@ -154,7 +167,9 @@ class StateManager:
 
     def _had_duplicates(self, ref: str, original: Element) -> bool:
         snap = self._snapshots[self._ref_index[ref][0]]
-        return sum(1 for e in snap.elements if e.identity == original.identity) > 1
+        same = [e for e in snap.elements if e.identity == original.identity]
+        # Count distinct controls: a batch may register the same one repeatedly.
+        return len({e.runtime_id for e in same}) > 1 if original.runtime_id else len(same) > 1
 
     def _expire(self, max_age: float | None = None) -> None:
         limit = self._max_age if max_age is None else max_age
