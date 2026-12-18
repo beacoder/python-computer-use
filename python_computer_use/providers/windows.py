@@ -391,7 +391,8 @@ _CACHED_PROPERTY_IDS = (
 # "Error executing tool".  Stopping early and reporting ``truncated`` is
 # strictly more useful.
 _TREE_TIMEOUT_S = 20.0
-_LOCATE_TIMEOUT_S = 10.0
+# Healthy UIA FindAll finishes in ms; past 5s the tree is pathological, fail fast.
+_LOCATE_TIMEOUT_S = 5.0
 # Pause after the Enter sent between typed lines (see type_text): gives
 # autocomplete / list-continuation handlers time to settle.
 _TYPE_LINE_DELAY_S = 0.02
