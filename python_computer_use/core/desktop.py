@@ -7,8 +7,16 @@ from collections.abc import Callable
 from typing import Any
 
 from python_computer_use.core.locator import Locator
+from python_computer_use.core.monitors import monitor_away_from, monitor_for, placement
 from python_computer_use.core.state import StateManager
-from python_computer_use.core.types import Element, Point, Rect, Screenshot, WindowInfo
+from python_computer_use.core.types import (
+    Element,
+    Monitor,
+    Point,
+    Rect,
+    Screenshot,
+    WindowInfo,
+)
 from python_computer_use.providers.base import (
     AmbiguousElementError,
     DesktopProvider,
@@ -359,6 +367,7 @@ class Window:
         interval: float = 0.1,
         attempts: int = 3,
         stable_ms: int = 200,
+        prefer_free_monitor: bool = True,
     ) -> dict:
         """Activate this window and verify the focus actually landed.
 
@@ -375,6 +384,14 @@ class Window:
         result carries ``foreground`` — the window that actually has focus —
         so the caller can see who stole it instead of guessing.
 
+        ``prefer_free_monitor`` moves the window off the monitor the terminal
+        that drives this engine is on (multi-monitor hosts only; a maximized
+        window stays maximized on the new screen) so the person watching can
+        still see both the terminal and the automation. When a relocation was
+        attempted the result carries ``monitor`` — ``{"moved", "monitor",
+        "detail"?}`` — and the activation still proceeds even if the move
+        failed.
+
         Returns ``{"window_id", "active", "attempts", "foreground"}`` where
         ``foreground`` is ``{"window_id", "title"}`` or None.
         """
@@ -383,21 +400,30 @@ class Window:
             raise ValueError(f"attempts must be >= 1, got {attempts}")
         if stable_ms < 0:
             raise ValueError(f"stable_ms must be >= 0, got {stable_ms}")
+        relocation = (
+            self._desktop.move_to_free_monitor(self.window_id) if prefer_free_monitor else None
+        )
         for attempt in range(1, attempts + 1):
             self._provider.activate_window(self.window_id)
             if self._wait_active_stable(timeout=timeout, interval=interval, stable_ms=stable_ms):
-                return {
+                result = {
                     "window_id": self.window_id,
                     "active": True,
                     "attempts": attempt,
                     "foreground": self._desktop.focus_snapshot(),
                 }
-        return {
+                if relocation is not None:
+                    result["monitor"] = relocation
+                return result
+        result = {
             "window_id": self.window_id,
             "active": False,
             "attempts": attempts,
             "foreground": self._desktop.focus_snapshot(),
         }
+        if relocation is not None:
+            result["monitor"] = relocation
+        return result
 
     def _wait_active_stable(self, *, timeout: float, interval: float, stable_ms: int) -> bool:
         """True once this window is foreground and stays there for *stable_ms*."""
@@ -1919,6 +1945,74 @@ class Desktop:
         if focused is not None:
             snap["focused"] = _preview_control(focused)
         return snap
+
+    # --- Monitors ----------------------------------------------------------
+
+    def list_monitors(self) -> list[Monitor]:
+        """The physical monitors ([] when the provider cannot enumerate them).
+
+        A provider failure (e.g. EnumDisplayMonitors failing) is swallowed:
+        monitor placement is a convenience and callers must never see it break
+        activation.
+        """
+        try:
+            return self._provider.list_monitors()
+        except (NotImplementedError, ProviderError):
+            return []
+
+    def terminal_rect(self) -> Rect | None:
+        """Screen rect of the terminal/IDE hosting this process (None = unknown)."""
+        try:
+            window_id = self._provider.terminal_window_id()
+        except (NotImplementedError, ProviderError):
+            return None
+        if not window_id:
+            return None
+        try:
+            return self._provider.get_window_info(window_id).rect
+        except ProviderError:
+            return None
+
+    def move_to_free_monitor(self, window_id: str) -> dict[str, Any] | None:
+        """Move *window_id* off the monitor the terminal sits on.
+
+        Multi-monitor convenience so the user can watch the automation work
+        instead of the controlled window covering the terminal. Returns None
+        when nothing has to change — a single monitor, no terminal window
+        found, the provider cannot enumerate monitors or move windows, or the
+        window already lives on a monitor without the terminal. Otherwise
+        returns ``{"moved": bool, "monitor": {...}, "detail"?: str}``; the
+        window's maximize state is preserved and the move is re-read and
+        retried once before being reported as failed.
+        """
+        monitors = self.list_monitors()
+        if len(monitors) < 2:
+            return None
+        try:
+            current = self._provider.get_window_info(window_id).rect
+        except ProviderError:
+            return None
+        target = monitor_away_from(monitors, avoid=self.terminal_rect(), current=current)
+        if target is None:
+            return None
+        desired = placement(current, target)
+        detail = "window did not land on the target monitor"
+        for _ in range(2):
+            try:
+                self._provider.move_window(window_id, desired)
+            except NotImplementedError:
+                return None
+            except ProviderError as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                break
+            try:
+                moved = self._provider.get_window_info(window_id).rect
+            except ProviderError as exc:
+                detail = f"the window could not be re-read after the move: {exc}"
+                break
+            if monitor_for(moved, monitors) is target:
+                return {"moved": True, "monitor": target.to_dict()}
+        return {"moved": False, "monitor": target.to_dict(), "detail": detail}
 
     def screenshot(
         self,

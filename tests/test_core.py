@@ -9,9 +9,16 @@ from python_computer_use.core.desktop import (
     Desktop,
 )
 from python_computer_use.core.locator import Locator
+from python_computer_use.core.monitors import (
+    monitor_away_from,
+    monitor_for,
+    overlap_area,
+    placement,
+)
 from python_computer_use.core.state import StateManager
 from python_computer_use.core.types import (
     Element,
+    Monitor,
     Point,
     Rect,
     Screenshot,
@@ -166,6 +173,14 @@ class FakeProvider(DesktopProvider):
         self.focused_reads = 0
         # kwargs each capture_tree call received, in call order
         self.capture_kwargs: list[dict] = []
+        # multi-monitor fixture: None -> list_monitors() is unsupported
+        self.monitors: list[Monitor] | None = None
+        # window_id of the terminal hosting the engine, None -> undetectable
+        self.terminal_window: str | None = None
+        self.move_calls: list[tuple[str, Rect]] = []
+        self.move_unsupported = False
+        self.move_fails = False
+        self.move_noop = False
 
     @property
     def platform_name(self) -> str:
@@ -183,6 +198,8 @@ class FakeProvider(DesktopProvider):
         return None
 
     def get_window_info(self, window_id):
+        if window_id not in self.windows:
+            raise ElementNotFoundError(f"Window {window_id} not found or hidden")
         if self.window_gone and window_id == "w2":
             raise ElementNotFoundError(f"Window {window_id} not found or hidden")
         info = self.windows[window_id]
@@ -205,6 +222,27 @@ class FakeProvider(DesktopProvider):
             and self.activate_calls >= self.activate_succeeds_after
         ):
             self.w2_active = True
+
+    def list_monitors(self):
+        if self.monitors is None:
+            raise NotImplementedError
+        return list(self.monitors)
+
+    def terminal_window_id(self):
+        return self.terminal_window
+
+    def move_window(self, window_id, rect, *, maximize=None):
+        if self.move_unsupported:
+            raise NotImplementedError
+        self.move_calls.append((window_id, rect))
+        if self.move_fails:
+            raise ProviderError("SetWindowPos refused")
+        if self.move_noop:
+            return
+        info = self.windows[window_id]
+        self.windows[window_id] = WindowInfo(
+            info.window_id, info.title, info.process_name, rect, info.is_active, info.is_visible
+        )
 
     def capture_tree(self, window_id, **_kw):
         # return fresh copies so ref assignment doesn't mutate the fixture
@@ -391,6 +429,14 @@ class FakeProvider(DesktopProvider):
 
     def scroll(self, x, y, *, dx=0, dy=0):
         self.calls.append(("scroll", x, y, dx, dy))
+
+
+class BareMonitorProvider(FakeProvider):
+    """Leaves the optional monitor capabilities at their provider defaults."""
+
+    list_monitors = DesktopProvider.list_monitors
+    move_window = DesktopProvider.move_window
+    terminal_window_id = DesktopProvider.terminal_window_id
 
 
 class CoreTests(unittest.TestCase):
@@ -624,6 +670,159 @@ class CoreTests(unittest.TestCase):
             excel.activate(stable_ms=-1)
         with self.assertRaises(ValueError):
             excel.activate(timeout=-1)
+
+    # ── multi-monitor: keep the terminal visible ─────────────────────
+
+    def _two_monitors(self):
+        provider = self.desktop.provider
+        provider.monitors = [
+            Monitor(Rect(0, 0, 1920, 1080), True, "left"),
+            Monitor(Rect(1920, 0, 1920, 1080), False, "right"),
+        ]
+        return provider
+
+    def test_activate_moves_window_off_the_terminal_monitor(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"  # Notepad lives on the primary monitor
+        provider.activate_succeeds_after = 1
+        excel = self.desktop.connect("Excel")  # Excel does too
+        res = excel.activate(timeout=0.1, interval=0.01, stable_ms=0)
+        self.assertTrue(res["active"])
+        self.assertTrue(res["monitor"]["moved"])
+        self.assertEqual(res["monitor"]["monitor"]["left"], 1920)
+        self.assertFalse(res["monitor"]["monitor"]["is_primary"])
+        self.assertEqual(provider.move_calls[0][0], "w2")
+        self.assertGreaterEqual(provider.move_calls[0][1].left, 1920)
+
+    def test_activate_leaves_window_already_on_a_free_monitor(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.windows["w2"] = WindowInfo(
+            "w2", "Excel", "excel.exe", Rect(2020, 100, 1000, 700), False, True
+        )
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_activate_without_monitor_support_does_not_move(self):
+        provider = self.desktop.provider
+        provider.terminal_window = "w1"
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_single_monitor_does_not_relocate(self):
+        provider = self.desktop.provider
+        provider.monitors = [Monitor(Rect(0, 0, 2560, 1600), True, "only")]
+        provider.terminal_window = "w1"
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_undetectable_terminal_does_not_relocate(self):
+        provider = self._two_monitors()
+        provider.terminal_window = None
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_terminal_window_gone_does_not_relocate(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "gone"
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_prefer_free_monitor_false_keeps_the_window_put(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        res = self.desktop.connect("Excel").activate(
+            prefer_free_monitor=False, timeout=0.05, interval=0.01, stable_ms=0
+        )
+        self.assertNotIn("monitor", res)
+        self.assertEqual(provider.move_calls, [])
+
+    def test_refused_move_is_reported_but_activation_proceeds(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.move_fails = True
+        provider.activate_succeeds_after = 1
+        res = self.desktop.connect("Excel").activate(timeout=0.1, interval=0.01, stable_ms=0)
+        self.assertTrue(res["active"])
+        self.assertFalse(res["monitor"]["moved"])
+        self.assertIn("SetWindowPos", res["monitor"]["detail"])
+        self.assertEqual(len(provider.move_calls), 1)
+
+    def test_move_that_does_not_land_is_retried_once(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.move_noop = True
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertFalse(res["monitor"]["moved"])
+        self.assertIn("did not land", res["monitor"]["detail"])
+        self.assertEqual(len(provider.move_calls), 2)
+
+    def test_provider_without_move_capability_is_skipped(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.move_unsupported = True
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+
+    def test_relocation_also_runs_on_failed_activation(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertFalse(res["active"])
+        self.assertTrue(res["monitor"]["moved"])
+
+    def test_move_to_free_monitor_reports_missing_window_as_none(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        self.assertIsNone(self.desktop.move_to_free_monitor("gone"))
+        self.assertEqual(provider.move_calls, [])
+
+    def test_move_to_free_monitor_reports_gone_after_move(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        real = provider.get_window_info
+        calls = {"n": 0}
+
+        def vanish_after_move(window_id):
+            if window_id == "w2" and provider.move_calls:
+                calls["n"] += 1
+                raise ElementNotFoundError("window closed mid-move")
+            return real(window_id)
+
+        provider.get_window_info = vanish_after_move
+        result = self.desktop.move_to_free_monitor("w2")
+        self.assertFalse(result["moved"])
+        self.assertEqual(calls["n"], 1)
+
+    def test_optional_monitor_capabilities_default_to_unsupported(self):
+        desktop = Desktop(BareMonitorProvider())
+        self.assertEqual(desktop.list_monitors(), [])
+        self.assertIsNone(desktop.terminal_rect())
+        self.assertIsNone(desktop.move_to_free_monitor("w2"))
+        res = desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertNotIn("monitor", res)
+
+    def test_monitor_enumeration_failure_does_not_break_activation(self):
+        # A provider-side failure (e.g. EnumDisplayMonitors failing) must be
+        # swallowed: relocation is a convenience and never may turn the
+        # always-succeeding legacy activation into a hard error.
+        provider = self.desktop.provider
+        provider.terminal_window = "w1"
+
+        def broken():
+            raise ProviderError("EnumDisplayMonitors failed")
+
+        provider.list_monitors = broken
+        self.assertEqual(self.desktop.list_monitors(), [])
+        self.assertIsNone(self.desktop.move_to_free_monitor("w2"))
+        res = self.desktop.connect("Excel").activate(timeout=0.05, interval=0.01, stable_ms=0)
+        self.assertEqual(provider.activate_calls, 3)  # activation ran normally
+        self.assertNotIn("monitor", res)
 
     # ── focus snapshot + focused control ────────────────────────────
 
@@ -2057,6 +2256,82 @@ class CoreTests(unittest.TestCase):
         out = list(_walk(Uia(), Node(), 8, 500, True, truncated, True, deadline=-1.0))  # type: ignore[arg-type]
         self.assertEqual(out, [])
         self.assertTrue(truncated[0])
+
+
+class MonitorGeometryTests(unittest.TestCase):
+    LEFT = Monitor(Rect(0, 0, 1920, 1080), True, "left")
+    RIGHT = Monitor(Rect(1920, 0, 1920, 1080), False, "right")
+
+    def test_overlap_area(self):
+        self.assertEqual(overlap_area(Rect(0, 0, 100, 100), Rect(50, 50, 100, 100)), 2500)
+        self.assertEqual(overlap_area(Rect(0, 0, 100, 100), Rect(100, 0, 100, 100)), 0)
+        self.assertEqual(overlap_area(Rect(0, 0, 100, 100), Rect(200, 200, 10, 10)), 0)
+
+    def test_monitor_for_picks_largest_overlap(self):
+        wide = Rect(1820, 100, 200, 200)  # 100px on each monitor
+        self.assertIs(monitor_for(Rect(1900, 100, 100, 100), [self.LEFT, self.RIGHT]), self.RIGHT)
+        self.assertIs(monitor_for(wide, [self.LEFT, self.RIGHT]), self.LEFT)
+
+    def test_monitor_for_offscreen_rect_is_none(self):
+        self.assertIsNone(monitor_for(Rect(-5000, -5000, 10, 10), [self.LEFT, self.RIGHT]))
+
+    def test_monitor_for_falls_back_to_the_centre(self):
+        # A zero-size rect has no overlap area; its centre decides.
+        self.assertIs(monitor_for(Rect(2000, 500, 0, 0), [self.LEFT, self.RIGHT]), self.RIGHT)
+
+    def test_placement_centres_and_clamps(self):
+        self.assertEqual(placement(Rect(0, 0, 800, 600), self.RIGHT), Rect(2480, 240, 800, 600))
+        self.assertEqual(placement(Rect(0, 0, 4000, 3000), self.RIGHT), Rect(1920, 0, 1920, 1080))
+
+    def test_monitor_away_from_is_none_when_no_move_is_needed(self):
+        self.assertIsNone(
+            monitor_away_from([self.LEFT], avoid=Rect(0, 0, 10, 10), current=Rect(0, 0, 10, 10))
+        )
+        self.assertIsNone(
+            monitor_away_from([self.LEFT, self.RIGHT], avoid=None, current=Rect(0, 0, 9, 9))
+        )
+        # Window already on the monitor without the terminal.
+        self.assertIsNone(
+            monitor_away_from(
+                [self.LEFT, self.RIGHT],
+                avoid=Rect(0, 0, 100, 100),
+                current=Rect(2000, 200, 100, 100),
+            )
+        )
+
+    def test_monitor_away_from_moves_off_the_terminal_monitor(self):
+        target = monitor_away_from(
+            [self.LEFT, self.RIGHT], avoid=Rect(0, 0, 100, 100), current=Rect(200, 200, 100, 100)
+        )
+        self.assertIs(target, self.RIGHT)
+
+    def test_monitor_away_from_ignores_an_off_screen_terminal(self):
+        self.assertIsNone(
+            monitor_away_from(
+                [self.LEFT, self.RIGHT],
+                avoid=Rect(-9000, -9000, 10, 10),
+                current=Rect(0, 0, 10, 10),
+            )
+        )
+
+    def test_monitor_away_from_prefers_a_monitor_the_terminal_does_not_touch(self):
+        top = Monitor(Rect(0, 0, 1000, 1000), True, "top")
+        beside = Monitor(Rect(1000, 0, 1000, 1000), False, "beside")
+        far = Monitor(Rect(2000, 0, 800, 600), False, "far")
+        # The terminal window straddles the first two monitors; the smaller
+        # third monitor still wins because the terminal is not visible there.
+        target = monitor_away_from(
+            [top, beside, far], avoid=Rect(0, 0, 1200, 1000), current=Rect(100, 100, 400, 300)
+        )
+        self.assertIs(target, far)
+
+    def test_monitor_away_from_uses_the_roomiest_monitor(self):
+        small = Monitor(Rect(1920, 0, 800, 600), False, "small")
+        big = Monitor(Rect(2720, 0, 1920, 1080), False, "big")
+        target = monitor_away_from(
+            [self.LEFT, small, big], avoid=Rect(0, 0, 100, 100), current=Rect(200, 200, 100, 100)
+        )
+        self.assertIs(target, big)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 
+from python_computer_use.core.types import Rect
 from python_computer_use.providers.base import ProviderError
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -361,6 +362,82 @@ class WindowsProviderSmokeTests(unittest.TestCase):
         if active is None:
             return
         self.skipTest(f"another window stole focus during activation: {active.title!r}")
+
+    def test_list_monitors(self):
+        monitors = self.desktop.list_monitors()
+        self.assertGreaterEqual(len(monitors), 1)
+        self.assertEqual(sum(1 for m in monitors if m.is_primary), 1, monitors)
+        for m in monitors:
+            self.assertGreater(m.rect.width, 0)
+            self.assertGreater(m.rect.height, 0)
+
+    def test_terminal_window_id_is_a_real_window(self):
+        provider = self.desktop.provider
+        window_id = provider.terminal_window_id()
+        if window_id is None:
+            return  # ancestry unknowable (service/CI host): relocation is skipped
+        info = provider.get_window_info(window_id)
+        self.assertTrue(info.title)
+
+    def test_move_window_round_trip(self):
+        provider = self.desktop.provider
+        window_id = self.window.window_id
+        original = self.window.info().rect
+        target = Rect(original.left + 40, original.top + 40, 500, 400)
+        try:
+            self._run_with_timeout(
+                lambda: provider.move_window(window_id, target), label="move_window"
+            )
+            moved = self.window.info().rect
+            self.assertAlmostEqual(moved.left, target.left, delta=8)
+            self.assertAlmostEqual(moved.top, target.top, delta=8)
+            self.assertAlmostEqual(moved.width, target.width, delta=16)
+            self.assertAlmostEqual(moved.height, target.height, delta=16)
+        finally:
+            self._run_with_timeout(
+                lambda: provider.move_window(window_id, original), label="restore_window"
+            )
+
+    def test_screenshot_coordinates_survive_a_move(self):
+        # Relocation moves a window, so pin the screenshot<->coordinate
+        # invariants across a move: Window.screenshot captures the LIVE rect
+        # (not a cached one), region captures report the region verbatim in
+        # Screenshot.rect, and element rects re-read after the move sit
+        # inside the moved window — everything stays in the same
+        # virtual-desktop coordinate space, no rescaling involved.
+        provider = self.desktop.provider
+        window_id = self.window.window_id
+        original = self.window.info().rect
+        target = Rect(max(0, original.left - 100), max(0, original.top - 100), 600, 420)
+        try:
+            self._run_with_timeout(
+                lambda: provider.move_window(window_id, target), label="move_window"
+            )
+            time.sleep(0.3)
+            live = self.window.info().rect
+
+            shot = self._run_with_timeout(lambda: self.window.screenshot(), label="window shot")
+            self.assertEqual((shot.rect.left, shot.rect.top), (live.left, live.top))
+            self.assertEqual((shot.rect.width, shot.rect.height), (live.width, live.height))
+            self.assertEqual(shot.image_width, round(live.width * shot.scale))
+            self.assertEqual(shot.image_height, round(live.height * shot.scale))
+
+            region_shot = self._run_with_timeout(
+                lambda: self.desktop.screenshot(live), label="region shot"
+            )
+            self.assertEqual(region_shot.rect, live)
+            self.assertEqual(region_shot.scale, 1.0)
+            # Element coordinates are not pinned here on purpose: element
+            # actions re-locate through UIA and the coordinate-click fallback
+            # reads the LIVE CurrentBoundingRectangle at action time (see
+            # click_element), so they follow a move by construction — and a
+            # live UIA walk here would only add environment flakiness.
+        finally:
+            self._run_with_timeout(
+                lambda: provider.move_window(window_id, original),
+                timeout=30,
+                label="restore_window",
+            )
 
     def test_observe_snapshot(self):
         result = self._run_with_timeout(self.window.observe, label="observe")

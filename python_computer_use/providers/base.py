@@ -7,6 +7,7 @@ from typing import Any
 
 from python_computer_use.core.types import (
     Element,
+    Monitor,
     Point,
     Rect,
     Screenshot,
@@ -264,6 +265,37 @@ class DesktopProvider(abc.ABC):
         """The window that owns *window_id* (a dialog's parent window), or None.
 
         Optional capability; the default reports no owner.
+        """
+        return None
+
+    # --- Monitors / placement ----------------------------------------------
+
+    def list_monitors(self) -> list[Monitor]:
+        """The physical monitors of the virtual desktop.
+
+        Optional capability: raise NotImplementedError and callers treat the
+        host as single-monitor (no automatic window relocation). ``rect`` is
+        in virtual-desktop coordinates like every other screen rect.
+        """
+        raise NotImplementedError
+
+    def move_window(self, window_id: str, rect: Rect, *, maximize: bool | None = None) -> None:
+        """Move/resize *window_id* to *rect* (virtual-desktop coordinates).
+
+        Optional capability: raise NotImplementedError and callers skip the
+        relocation. ``maximize=None`` keeps the window's current maximize
+        state; True leaves it maximized on the new monitor, False restored.
+        Must raise ProviderError when the OS refuses the move so callers can
+        report it instead of assuming the window moved.
+        """
+        raise NotImplementedError
+
+    def terminal_window_id(self) -> str | None:
+        """The window of the terminal/IDE hosting this process, or None.
+
+        Optional capability: used to find the monitor the user is watching
+        (so a controlled window can be moved off it). Providers walk their own
+        process ancestry; the default reports nothing.
         """
         return None
 

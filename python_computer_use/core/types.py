@@ -24,6 +24,31 @@ class Rect:
 
 
 @dataclass(frozen=True)
+class Monitor:
+    """One physical monitor, in virtual-desktop (physical pixel) coordinates.
+
+    ``rect`` follows the same convention as every other screen rect in the
+    engine: (0, 0) is the PRIMARY monitor's top-left, so monitors left of or
+    above it have negative left/top and the union of all monitors is the
+    virtual desktop.
+    """
+
+    rect: Rect
+    is_primary: bool = False
+    name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "left": self.rect.left,
+            "top": self.rect.top,
+            "width": self.rect.width,
+            "height": self.rect.height,
+            "is_primary": self.is_primary,
+            "name": self.name,
+        }
+
+
+@dataclass(frozen=True)
 class WindowInfo:
     window_id: str
     title: str

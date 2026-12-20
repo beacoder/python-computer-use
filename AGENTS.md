@@ -32,7 +32,9 @@ venv must exist at `./venv` or it cannot resolve imports.
 
 - `python_computer_use/core/` — platform-independent: `Desktop`/`Window`/
   `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types,
-  key names/chord parsing (keys.py). Never touches OS APIs.
+  monitor placement (monitors.py: pure geometry — `monitor_for`,
+  `placement`, `monitor_away_from`), key names/chord parsing (keys.py).
+  Never touches OS APIs.
 - `python_computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
   (`ProviderError`, `ElementNotFoundError`, `StaleRefError`, `WaitTimeout`)
   + `retry()` helper. New platforms implement this ABC.
@@ -71,6 +73,20 @@ venv must exist at `./venv` or it cannot resolve imports.
   and `Screenshot.rect` stays in virtual-desktop space. The MCP `observe`
   tool caps full-desktop/window captures at 1600px wide by default and
   leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
+- **Multi-monitor placement**: `Desktop.move_to_free_monitor(window_id)`
+  (called from `Window.activate(prefer_free_monitor=True)` and the MCP
+  `activate_window` tool) moves a window off the monitor the terminal is on
+  so the user can watch the automation. Optional provider capabilities
+  `list_monitors` / `move_window` / `terminal_window_id` (implemented by the
+  Windows provider only; base defaults raise NotImplementedError / None and
+  the core treats that as "no relocation"). Terminal detection order:
+  console window (GetConsoleWindow → owner for Windows Terminal's
+  PseudoConsoleWindow), ancestor-process windows (terminal window class >
+  nearest ancestor > largest), then the foreground window if its process is
+  a known terminal/IDE host (`_TERMINAL_HOSTS`). A window the user already
+  placed on a monitor without the terminal is never moved; a refused or
+  not-landing move is retried once, then reported as `monitor.moved=false`
+  while activation still proceeds.
 - **Element ref lifecycle**: `observe()`/`find()` register elements in a
   `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
   and raises `StaleRefError` if gone. Providers may implement the optional

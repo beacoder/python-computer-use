@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from python_computer_use.core.desktop import Desktop
-from python_computer_use.core.types import Rect, WindowInfo
+from python_computer_use.core.types import Monitor, Rect, WindowInfo
 from python_computer_use.mcp import server as mcp_server
 from tests.test_core import FakeProvider
 
@@ -319,6 +319,35 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["attempts"], 2)
         self.assertEqual(payload["foreground"]["title"], "Notepad")
+
+    def test_activate_window_relocates_off_the_terminal_monitor(self):
+        provider = self.desktop.provider
+        provider.monitors = [
+            Monitor(Rect(0, 0, 1920, 1080), True, "left"),
+            Monitor(Rect(1920, 0, 1920, 1080), False, "right"),
+        ]
+        provider.terminal_window = "w1"
+        result = self._call("activate_window", window_id="w2", timeout=0.05)
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["monitor"]["moved"])
+        self.assertEqual(payload["monitor"]["monitor"]["left"], 1920)
+        self.assertIn(("w2", Rect(2380, 190, 1000, 700)), provider.move_calls)
+
+    def test_activate_window_can_keep_the_window_on_the_terminal_monitor(self):
+        provider = self.desktop.provider
+        provider.monitors = [
+            Monitor(Rect(0, 0, 1920, 1080), True, "left"),
+            Monitor(Rect(1920, 0, 1920, 1080), False, "right"),
+        ]
+        provider.terminal_window = "w1"
+        result = self._call(
+            "activate_window", window_id="w2", timeout=0.05, prefer_free_monitor=False
+        )
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertNotIn("monitor", payload)
+        self.assertEqual(provider.move_calls, [])
 
     def test_act_set_value_readback_passes(self):
         found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")

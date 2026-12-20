@@ -17,6 +17,7 @@ from PIL import Image
 from python_computer_use.core.keys import EXTENDED_VKS, VK, parse_chord, utf16_units
 from python_computer_use.core.types import (
     Element,
+    Monitor,
     Point,
     Rect,
     Screenshot,
@@ -269,6 +270,199 @@ def _client_origin(hwnd: int) -> tuple[int, int]:
 def _hwnd_at(x: int, y: int) -> int:
     pt = wt.POINT(x, y)
     return user32.WindowFromPoint(pt)
+
+
+# --- Monitors / window placement --------------------------------------------
+
+MONITORINFOF_PRIMARY = 1
+SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+SW_RESTORE, SW_MAXIMIZE = 9, 3
+
+user32.EnumDisplayMonitors.restype = wt.BOOL  # type: ignore[attr-defined]
+user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.c_void_p]
+user32.GetMonitorInfoW.restype = wt.BOOL
+user32.SetWindowPos.argtypes = [
+    wt.HWND,
+    wt.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wt.UINT,
+]
+user32.SetWindowPos.restype = wt.BOOL
+user32.IsZoomed.argtypes = [wt.HWND]
+user32.IsZoomed.restype = wt.BOOL
+user32.IsIconic.argtypes = [wt.HWND]
+user32.IsIconic.restype = wt.BOOL
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetParent.restype = wt.HWND
+# Explicit HWND prototypes: without argtypes ctypes would pass the handle as a
+# 32-bit int and truncate it on 64-bit Windows.
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowVisible.restype = wt.BOOL
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetWindowRect.restype = wt.BOOL
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+        ("szDevice", wt.WCHAR * 32),
+    ]
+
+
+def _enum_monitors() -> list[Monitor]:
+    """Physical monitors, primary first, in virtual-desktop coordinates.
+
+    The process is Per-Monitor-V2 aware (enforced at import), so
+    EnumDisplayMonitors reports physical pixels and the rects line up with
+    screenshots and window rects without any scaling.
+    """
+    monitors: list[Monitor] = []
+
+    def _cb(hmon: Any, _hdc: Any, _rc: Any, _data: Any) -> bool:
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcMonitor
+            monitors.append(
+                Monitor(
+                    Rect(r.left, r.top, r.right - r.left, r.bottom - r.top),
+                    bool(info.dwFlags & MONITORINFOF_PRIMARY),
+                    info.szDevice,
+                )
+            )
+        return True
+
+    proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)(_cb)
+    if not user32.EnumDisplayMonitors(None, None, proc, 0):
+        raise ProviderError(
+            f"EnumDisplayMonitors failed (error {ctypes.get_last_error()})"  # type: ignore[attr-defined]
+        )
+    monitors.sort(key=lambda m: (not m.is_primary, m.rect.left, m.rect.top))
+    return monitors
+
+
+# Window classes that mean "this is the terminal / IDE the user is watching".
+_TERMINAL_CLASSES = (
+    "ConsoleWindowClass",  # conhost-hosted console
+    "CASCADIA_HOSTING_WINDOW_CLASS",  # Windows Terminal
+    "mintty",  # Git Bash / Cygwin
+    "PuTTY",
+    "VirtualConsoleClass",
+)
+# Process names accepted as "the terminal" when the ancestry walk breaks: a
+# launcher / wrapper that exited leaves the ppid chain pointing at a dead pid,
+# so the terminal window can no longer be reached from this process. The
+# foreground window is used instead — but only when it is really a terminal or
+# IDE host, else the controlled app itself would be mistaken for the terminal.
+_TERMINAL_HOSTS = frozenset(
+    {
+        "windowsterminal.exe",
+        "windowsterminalpreview.exe",
+        "openconsole.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "bash.exe",
+        "mintty.exe",
+        "wt.exe",
+        "code.exe",
+        "code - insiders.exe",
+        "cursor.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "hyper.exe",
+        "tabby.exe",
+        "putty.exe",
+    }
+)
+_ANCESTOR_LIMIT = 12
+
+
+def _process_name(pid: int) -> str:
+    try:
+        import psutil
+
+        return psutil.Process(pid).name()
+    except Exception:
+        return ""
+
+
+def _ancestor_pids() -> list[int]:
+    """This process and its ancestors, nearest first ([] when unknowable).
+
+    The MCP server is spawned by the client, which is spawned by the terminal:
+    the terminal is therefore an ancestor process, and its window is the one
+    the user is looking at while the automation runs.
+    """
+    pids: list[int] = []
+    try:
+        import psutil
+    except Exception:
+        return pids
+    try:
+        proc = psutil.Process(os.getpid())
+        for _ in range(_ANCESTOR_LIMIT):
+            if proc is None or proc.pid in pids:
+                break
+            pids.append(proc.pid)
+            proc = proc.parent()
+    except Exception:
+        pass
+    return pids
+
+
+def _window_class(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    if user32.GetClassNameW(hwnd, buf, 256):
+        return buf.value
+    return ""
+
+
+def _has_area(hwnd: int) -> bool:
+    """True for a visible window with a real (non-zero) on-screen rect."""
+    if not user32.IsWindowVisible(hwnd):
+        return False
+    r = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return False
+    return r.right > r.left and r.bottom > r.top
+
+
+def _console_host_window() -> int | None:
+    """The terminal window of THIS process's console, when it has one.
+
+    Most direct route: ``GetConsoleWindow`` returns the console window the
+    host gave us. That is the visible terminal window for a classic conhost
+    session; under Windows Terminal it is a zero-sized ``PseudoConsoleWindow``
+    whose owner/parent chain leads to the hosting window (one per tab), which
+    is the window the user actually sees.
+    """
+    kernel32.GetConsoleWindow.restype = wt.HWND
+    hwnd = kernel32.GetConsoleWindow()
+    if not hwnd:
+        return None
+    if _has_area(hwnd):
+        return hwnd
+    current = hwnd
+    for _ in range(4):
+        owner = user32.GetWindow(current, GW_OWNER) or user32.GetParent(current)
+        if not owner or owner == current:
+            return None
+        if _has_area(owner):
+            return owner
+        current = owner
+    return None
 
 
 user32.PostMessageW.restype = wt.BOOL  # type: ignore[attr-defined]
@@ -795,13 +989,7 @@ class WindowsProvider(DesktopProvider):
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         pid = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        process_name = ""
-        try:
-            import psutil  # optional
-
-            process_name = psutil.Process(pid.value).name()
-        except Exception:
-            pass
+        process_name = _process_name(pid.value)
         is_active = user32.GetForegroundWindow() == hwnd
         return WindowInfo(
             window_id=self._register_hwnd(hwnd),
@@ -881,6 +1069,99 @@ class WindowsProvider(DesktopProvider):
         user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
+
+    # --- Monitors / placement ----------------------------------------------
+
+    def list_monitors(self) -> list[Monitor]:
+        return _enum_monitors()
+
+    def move_window(self, window_id: str, rect: Rect, *, maximize: bool | None = None) -> None:
+        """Move/resize the window, keeping its maximize state unless told otherwise.
+
+        A maximized window ignores SetWindowPos (Windows re-applies the zoom
+        rect), so it is restored first, positioned, then maximized again —
+        which fills the monitor it now sits on.
+        """
+        hwnd = self._hwnd(window_id)
+        was_maximized = bool(user32.IsZoomed(hwnd))
+        keep_maximized = was_maximized if maximize is None else maximize
+        if was_maximized or user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        if not user32.SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ):
+            raise ProviderError(
+                f"SetWindowPos failed for window {window_id} (error {ctypes.get_last_error()})"  # type: ignore[attr-defined]
+            )
+        if keep_maximized:
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+    def terminal_window_id(self) -> str | None:
+        """The visible window of the terminal/IDE that hosts this process.
+
+        Three routes, most reliable first:
+        1. This process's console window (``GetConsoleWindow``) — the terminal
+           window itself for conhost, the hosting window for Windows Terminal.
+        2. This process's ancestors (the MCP server is spawned by the client,
+           which is spawned by the terminal): a known terminal window class
+           first, then the nearest ancestor, then the largest window (a VS
+           Code main window rather than one of its palettes).
+        3. The foreground window, but only when its process is a known
+           terminal/IDE host — a launcher that exited cuts the ppid chain, and
+           accepting any foreground window would mistake the controlled app
+           for the terminal and move it off its own monitor.
+
+        Returns None when nothing matches, so callers skip relocation instead
+        of guessing.
+        """
+        hwnd = _console_host_window()
+        if hwnd:
+            return self._register_hwnd(hwnd)
+        ancestors = _ancestor_pids()
+        if not ancestors:
+            return None
+        found: list[tuple[tuple[bool, int, int], int]] = []
+
+        def _cb(hwnd: Any, _data: Any) -> bool:
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindowTextLengthW(hwnd) == 0:
+                return True
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in ancestors:
+                return True
+            r = wt.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            area = (r.right - r.left) * (r.bottom - r.top)
+            score = (
+                _window_class(hwnd) not in _TERMINAL_CLASSES,
+                ancestors.index(pid.value),
+                -area,
+            )
+            found.append((score, hwnd))
+            return True
+
+        proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(_cb)
+        user32.EnumWindows(proc, 0)
+        if found:
+            found.sort()
+            return self._register_hwnd(found[0][1])
+        # The ancestry walk found no window: a launcher between the terminal
+        # and this process has exited (Windows leaves the ppid pointing at the
+        # dead pid, so the chain is cut). The terminal is then whatever
+        # terminal/IDE host currently has the foreground.
+        hwnd = user32.GetForegroundWindow()
+        if hwnd and user32.IsWindowVisible(hwnd):
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if _process_name(pid.value).lower() in _TERMINAL_HOSTS:
+                return self._register_hwnd(hwnd)
+        return None
 
     # --- Accessibility -----------------------------------------------------
 

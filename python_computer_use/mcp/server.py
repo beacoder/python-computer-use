@@ -213,6 +213,8 @@ _TOOL_INSTRUCTIONS = {
 **When to use `activate_window`:**
 - Before typing or using keyboard shortcuts when the target window is not
   already in the foreground.
+- Multi-monitor hosts: it also moves the window off the terminal's monitor
+  (prefer_free_monitor, default on) so the user can watch the progress.
 
 **When ok=false:**
 - The window did NOT become foreground — do not proceed with keyboard input
@@ -434,16 +436,31 @@ def build_server() -> MCPServer:
             "and requires the window to stay foreground briefly (focus "
             "stolen right after landing counts as a failure). 'foreground' "
             "names the window that actually has focus, so a thief (snap "
-            "assist, launcher, another app) is visible in the result."
+            "assist, launcher, another app) is visible in the result.\n\n"
+            "MULTI-MONITOR: with prefer_free_monitor (default true) a window "
+            "that sits on the monitor where the terminal runs is moved to "
+            "another monitor first (maximize state preserved), so the user "
+            "can watch the automation. When a relocation was attempted the "
+            "result carries 'monitor': {moved, monitor, detail?}; moved=false "
+            "means the window stayed put (move refused or it did not land). "
+            "Single-monitor hosts report no 'monitor' key and nothing moves. "
+            "Pass prefer_free_monitor=false to leave the window where it is."
         ),
         annotations=_FOCUS,
     )
     @_keep_error_text
     @_timed
     def activate_window(
-        window_id: str, timeout: float = 1.5, attempts: int = 3
+        window_id: str,
+        timeout: float = 1.5,
+        attempts: int = 3,
+        prefer_free_monitor: bool = True,
     ) -> list[TextContent | ImageContent]:
-        res = _window(window_id).activate(timeout=timeout, attempts=attempts)
+        res = _window(window_id).activate(
+            timeout=timeout,
+            attempts=attempts,
+            prefer_free_monitor=prefer_free_monitor,
+        )
         return _text({"ok": res["active"], **res})
 
     # ── Agent-facing tools (5 tools) ─────────────────────────────────
