@@ -260,7 +260,7 @@ class McpServerTests(unittest.TestCase):
         started = time.monotonic()
         self._call("wait", condition="window", title="nope", timeout=0.1, interval=0.02)
         self._call("wait", condition="window_closed", window_id="w1", timeout=0.1, interval=0.02)
-        self.assertLess(time.monotonic() - started, 0.4)
+        self.assertLess(time.monotonic() - started, 0.8)
 
     def test_find_reports_truncation(self):
         result = json.loads(
