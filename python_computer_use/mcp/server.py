@@ -226,8 +226,9 @@ _TOOL_INSTRUCTIONS = {
   UI state is unexpected.
 - mode='find': when searching for a specific control.
 - mode='children': when you only need one level (menus, list views).
-- mode='screenshot': when visual layout matters and the accessibility tree
-  doesn't capture what you need.
+- mode='screenshot': when visual appearance, layout, or spatial
+  relationships are needed, or when the accessibility tree
+  doesn't expose the required information.
 """,
     "act": """\
 **When to use `act`:**
