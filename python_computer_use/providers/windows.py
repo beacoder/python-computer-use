@@ -15,6 +15,7 @@ from typing import Any
 from PIL import Image
 
 from python_computer_use.core.keys import EXTENDED_VKS, VK, parse_chord, utf16_units
+from python_computer_use.core.monitors import input_axis, pack_point
 from python_computer_use.core.types import (
     Element,
     Monitor,
@@ -30,6 +31,7 @@ from python_computer_use.providers.base import (
     ElementNotFoundError,
     ProviderError,
     SearchCapError,
+    WindowNotFoundError,
 )
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
@@ -146,6 +148,9 @@ MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN = 0x0004, 0x0008
 MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL = 0x0010, 0x0800
 MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MIDDLEDOWN = 0x8000, 0x0020
 MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_HWHEEL = 0x0040, 0x0100
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+# Without VIRTUALDESK, absolute coordinates map to the primary monitor only.
+MOUSEEVENTF_ABSMOVE = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0001, 0x0002, 0x0004
 
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
@@ -249,11 +254,9 @@ def _virtual_screen() -> Rect:
 
 
 def _to_absolute(p: Point) -> tuple[int, int]:
-    """Map virtual-screen coords to SendInput's 0..65535 space (multi-monitor safe)."""
+    """Map virtual-desktop coords to SendInput's 0..65535 space (use with ABSMOVE)."""
     vs = _virtual_screen()
-    x = int((p.x - vs.left) * 65535 / vs.width)
-    y = int((p.y - vs.top) * 65535 / vs.height)
-    return x, y
+    return input_axis(p.x, vs.left, vs.width), input_axis(p.y, vs.top, vs.height)
 
 
 def _client_origin(hwnd: int) -> tuple[int, int]:
@@ -265,6 +268,13 @@ def _client_origin(hwnd: int) -> tuple[int, int]:
     pt = wt.POINT(0, 0)
     user32.ClientToScreen(hwnd, ctypes.byref(pt))
     return pt.x, pt.y
+
+
+# Typed: the default c_int restype truncates 64-bit HWNDs.
+user32.WindowFromPoint.argtypes = [wt.POINT]
+user32.WindowFromPoint.restype = wt.HWND
+user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+user32.ClientToScreen.restype = wt.BOOL
 
 
 def _hwnd_at(x: int, y: int) -> int:
@@ -317,6 +327,52 @@ class _MONITORINFOEXW(ctypes.Structure):
         ("dwFlags", wt.DWORD),
         ("szDevice", wt.WCHAR * 32),
     ]
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("ptMinPosition", wt.POINT),
+        ("ptMaxPosition", wt.POINT),
+        ("rcNormalPosition", wt.RECT),
+    ]
+
+
+GWL_EXSTYLE, WS_EX_TOOLWINDOW = -20, 0x00000080
+MONITOR_DEFAULTTONEAREST = 2
+user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+user32.GetWindowPlacement.restype = wt.BOOL
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = wt.LONG
+user32.MonitorFromRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD]
+user32.MonitorFromRect.restype = wt.HMONITOR
+
+
+def _normal_rect(hwnd: int) -> Rect | None:
+    """The window's restored rect in screen coordinates, or None on failure.
+
+    rcNormalPosition is in workspace coordinates (offset by a left/top taskbar)
+    unless the window is a tool window.
+    """
+    wp = _WINDOWPLACEMENT()
+    wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+    if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+        return None
+    r = wp.rcNormalPosition
+    left, top = r.left, r.top
+    if not user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+        hmon = user32.MonitorFromRect(ctypes.byref(r), MONITOR_DEFAULTTONEAREST)
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            left += info.rcWork.left - info.rcMonitor.left
+            top += info.rcWork.top - info.rcMonitor.top
+    width, height = r.right - r.left, r.bottom - r.top
+    if width <= 0 or height <= 0:
+        return None
+    return Rect(left, top, width, height)
 
 
 def _enum_monitors() -> list[Monitor]:
@@ -465,7 +521,9 @@ def _console_host_window() -> int | None:
     return None
 
 
-user32.PostMessageW.restype = wt.BOOL  # type: ignore[attr-defined]
+# Typed: an untyped call rejects LPARAMs above 2**31 (e.g. negative packed y).
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostMessageW.restype = wt.BOOL
 user32.VkKeyScanW.restype = ctypes.c_short  # type: ignore[attr-defined]
 
 
@@ -483,11 +541,57 @@ def _post(hwnd: int, msg: int, wparam: int, lparam: int) -> None:
 def _post_click(hwnd: int, x: int, y: int, button: str) -> None:
     ox, oy = _client_origin(hwnd)
     lx, ly = x - ox, y - oy
-    lparam = (ly << 16) | (lx & 0xFFFF)
+    lparam = pack_point(lx, ly)
     pdown, pup, mk = POSTED_BUTTONS[button]
     _post(hwnd, WM_MOUSEMOVE, 0, lparam)
     _post(hwnd, pdown, mk, lparam)
     _post(hwnd, pup, 0, lparam)
+
+
+MOUSE_METHODS = ("input", "message")
+
+
+def _use_messages(method: str) -> bool:
+    """True for "message" (PostMessage), False for "input" (SendInput)."""
+    if method not in MOUSE_METHODS:
+        raise ProviderError(f"unknown mouse method {method!r} (input|message)")
+    return method == "message"
+
+
+GA_ROOT = 2
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+
+
+def _root_window(hwnd: int | None) -> int | None:
+    return user32.GetAncestor(hwnd, GA_ROOT) if hwnd else None
+
+
+def _owned_by(hwnd: int | None, target: int) -> bool:
+    """True when *hwnd* is *target* or a window it owns (a dialog, a popup)."""
+    for _ in range(8):
+        if not hwnd:
+            return False
+        if hwnd == target:
+            return True
+        hwnd = user32.GetWindow(hwnd, GW_OWNER)
+    return False
+
+
+def _hwnd_or_raise(x: int, y: int) -> int:
+    hwnd = _hwnd_at(x, y)
+    if not hwnd:
+        raise ProviderError(f"no window at ({x}, {y}) to post mouse messages to")
+    return hwnd
+
+
+def _input_click(p: Point, button: str, count: int) -> None:
+    """Real mouse click(s) via SendInput: works for apps that ignore posted messages."""
+    down, up = MOUSE_BUTTONS[button]
+    _send(
+        [_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(p))]
+        + [_mouse_input(flag) for _ in range(count) for flag in (down, up)]
+    )
 
 
 # --- UIA ---------------------------------------------------------------------
@@ -544,6 +648,7 @@ UIA_CONTROL_TYPE_NAMES = {
 
 UIA_INVOKE, UIA_VALUE = 10000, 10002
 UIA_TOGGLE, UIA_SELECTION_ITEM, UIA_EXPAND_COLLAPSE = 10015, 10010, 10005
+UIA_SCROLL_ITEM = 10017
 
 PATTERN_NAMES = {
     UIA_INVOKE: "invoke",
@@ -591,6 +696,8 @@ _LOCATE_TIMEOUT_S = 5.0
 # Pause after the Enter sent between typed lines (see type_text): gives
 # autocomplete / list-continuation handlers time to settle.
 _TYPE_LINE_DELAY_S = 0.02
+# Max intermediate moves per PostMessage drag.
+_DRAG_MAX_STEPS = 25
 
 
 def _build_cache_request(auto: Any) -> Any:
@@ -1036,7 +1143,7 @@ class WindowsProvider(DesktopProvider):
         try:
             return self._hwnds[window_id]
         except KeyError:
-            raise ElementNotFoundError(f"Unknown window_id: {window_id}") from None
+            raise WindowNotFoundError(f"Unknown window_id: {window_id}") from None
 
     def _window_info(self, hwnd: int) -> WindowInfo | None:
         if not user32.IsWindowVisible(hwnd):
@@ -1061,13 +1168,14 @@ class WindowsProvider(DesktopProvider):
         )
 
     def list_windows(self) -> list[WindowInfo]:
+        # Local list: a shared attribute is not safe across threads.
+        hwnds: list[int] = []
         enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(
-            lambda hwnd, _: (self._collect.append(hwnd), True)[1]
+            lambda hwnd, _: (hwnds.append(hwnd), True)[1]
         )
-        self._collect = []
         user32.EnumWindows(enum_proc, 0)
         result = []
-        for hwnd in self._collect:
+        for hwnd in hwnds:
             info = self._window_info(hwnd)
             if info is not None:
                 result.append(info)
@@ -1086,7 +1194,7 @@ class WindowsProvider(DesktopProvider):
     def get_window_info(self, window_id: str) -> WindowInfo:
         info = self._window_info(self._hwnd(window_id))
         if info is None:
-            raise ElementNotFoundError(f"Window {window_id} not found or hidden")
+            raise WindowNotFoundError(f"Window {window_id} not found or hidden")
         return info
 
     def activate_window(self, window_id: str) -> None:
@@ -1140,12 +1248,16 @@ class WindowsProvider(DesktopProvider):
 
         A maximized window ignores SetWindowPos (Windows re-applies the zoom
         rect), so it is restored first, positioned, then maximized again —
-        which fills the monitor it now sits on.
+        which fills the monitor it now sits on. A minimized window is
+        restored first and may come back maximized.
         """
         hwnd = self._hwnd(window_id)
         was_maximized = bool(user32.IsZoomed(hwnd))
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            was_maximized = was_maximized or bool(user32.IsZoomed(hwnd))
         keep_maximized = was_maximized if maximize is None else maximize
-        if was_maximized or user32.IsIconic(hwnd):
+        if user32.IsZoomed(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         if not user32.SetWindowPos(
             hwnd,
@@ -1161,6 +1273,16 @@ class WindowsProvider(DesktopProvider):
             )
         if keep_maximized:
             user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+    def restored_rect(self, window_id: str) -> Rect:
+        hwnd = self._hwnd(window_id)
+        rect = _normal_rect(hwnd)
+        if rect is None:
+            raise ProviderError(
+                f"GetWindowPlacement failed for window {window_id} "
+                f"(error {ctypes.get_last_error()})"  # type: ignore[attr-defined]
+            )
+        return rect
 
     def terminal_window_id(self) -> str | None:
         """The visible window of the terminal/IDE that hosts this process.
@@ -1493,15 +1615,26 @@ class WindowsProvider(DesktopProvider):
                 return
             except Exception:
                 continue
-        # No actionable pattern: fall back to a coordinate click. Use the
-        # LIVE node's bounding rect, not the snapshot's — the window may
-        # have moved or the control re-laid-out since the capture.
+        # No actionable pattern: click the LIVE rect's center, scrolled into view.
+        with contextlib.suppress(Exception):
+            if bool(node.CurrentIsOffscreen):
+                pat = node.GetCurrentPattern(UIA_SCROLL_ITEM)
+                if pat:
+                    pat.QueryInterface(uia.mod.IUIAutomationScrollItemPattern).ScrollIntoView()
         try:
             r = node.CurrentBoundingRectangle
             live = Rect(int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
         except Exception:
             live = element.rect
-        self.click(live.center.x, live.center.y)
+        x, y = live.center.x, live.center.y
+        # Real input hits whatever is on top: refuse if that isn't the target window.
+        target = self._hwnd(element.window_id)
+        if not _owned_by(_root_window(_hwnd_at(x, y)), target):
+            raise ProviderError(
+                f"({x}, {y}) is covered by another window or outside {element.window_id}; "
+                "activate_window first"
+            )
+        self.click(x, y)
 
     def set_value(self, element: Element, value: str) -> None:
         uia = self._get_uia()
@@ -1549,39 +1682,34 @@ class WindowsProvider(DesktopProvider):
         uia, pat = self._pattern_node(element, UIA_SELECTION_ITEM, "SelectionItemPattern")
         pat.QueryInterface(uia.mod.IUIAutomationSelectionItemPattern).Select()
 
+    def scroll_into_view(self, element: Element) -> None:
+        try:
+            uia, pat = self._pattern_node(element, UIA_SCROLL_ITEM, "ScrollItemPattern")
+        except (ElementNotFoundError, AmbiguousElementError):
+            raise
+        except ProviderError as exc:
+            raise ProviderError(f"{exc}; scroll its container with action='scroll'") from None
+        pat.QueryInterface(uia.mod.IUIAutomationScrollItemPattern).ScrollIntoView()
+
     def get_children(self, element: Element) -> list[Element]:
+        """Direct children, read cached like ``capture_tree`` so identities match on re-locate."""
         uia = self._get_uia()
         root = self._root_element(element.window_id)
         node = self._locate(root, element)
+        node, cached = _cached_root(uia, node)
         children: list[Element] = []
         try:
-            child = uia.walker.GetFirstChildElement(node)
+            child = _first_child(uia, node) if cached else uia.walker.GetFirstChildElement(node)
         except Exception:
             return children
         while child is not None:
-            props = _element_props(child, uia.mod)
+            props = _element_props(child, uia.mod, cached)
             if props is not None:
-                children.append(
-                    Element(
-                        ref="",
-                        role=props["role"],
-                        name=props["name"],
-                        automation_id=props["aid"],
-                        enabled=props["enabled"],
-                        rect=props["rect"],
-                        parent_ref=element.ref,
-                        window_id=element.window_id,
-                        identity=_identity(props["role"], props["name"], props["aid"]),
-                        runtime_id=props["runtime_id"],
-                        patterns=props["patterns"],
-                        value=props["value"],
-                        states=props["states"],
-                        help_text=props["help_text"],
-                        offscreen=props["offscreen"],
-                    )
-                )
+                children.append(_to_element(props, element.window_id, element.ref))
             try:
-                child = uia.walker.GetNextSiblingElement(child)
+                child = (
+                    _next_sibling(uia, child) if cached else uia.walker.GetNextSiblingElement(child)
+                )
             except Exception:
                 break
         return children
@@ -1669,52 +1797,27 @@ class WindowsProvider(DesktopProvider):
 
     # --- Input -------------------------------------------------------------
 
-    def click(self, x: int, y: int, *, button: str = "left") -> None:
-        # PostMessage targets one window instead of hijacking the global
-        # cursor, so the user's mouse/keyboard stay free. Coordinates are
-        # window-relative in lParam; the caller passes screen coords.
-        # If the message is rejected (window gone, queue full) we fall back
-        # to SendInput so a click never silently no-ops. Caveat: some apps
-        # ignore posted mouse messages entirely (no error is raised);
-        # callers needing guaranteed activation should use the UIA pattern
-        # path (click_element) instead.
-        hwnd = _hwnd_at(x, y)
-        if hwnd:
-            try:
-                _post_click(hwnd, x, y, button)
-                return
-            except ProviderError:
-                pass  # window gone or queue full; fall through to SendInput
-        down, up = MOUSE_BUTTONS[button]
-        ax, ay = _to_absolute(Point(x, y))
-        _send(
-            [
-                _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay),
-                _mouse_input(down, ax, ay),
-                _mouse_input(up, ax, ay),
-            ]
-        )
+    def click(self, x: int, y: int, *, button: str = "left", method: str = "input") -> None:
+        if _use_messages(method):
+            _post_click(_hwnd_or_raise(x, y), x, y, button)
+            return
+        _input_click(Point(x, y), button, count=1)
 
-    def double_click(self, x: int, y: int) -> None:
-        hwnd = _hwnd_at(x, y)
-        if hwnd:
-            try:
-                ox, oy = _client_origin(hwnd)
-                lx, ly = x - ox, y - oy
-                lparam = (ly << 16) | (lx & 0xFFFF)
-                _post(hwnd, WM_MOUSEMOVE, 0, lparam)
-                _post(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
-                _post(hwnd, WM_LBUTTONUP, 0, lparam)
-                _post(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam)
-                _post(hwnd, WM_LBUTTONUP, 0, lparam)
-                return
-            except ProviderError:
-                pass  # fall through to SendInput
-        self.click(x, y)
-        self.click(x, y)
+    def double_click(self, x: int, y: int, *, method: str = "input") -> None:
+        if _use_messages(method):
+            hwnd = _hwnd_or_raise(x, y)
+            ox, oy = _client_origin(hwnd)
+            lparam = pack_point(x - ox, y - oy)
+            _post(hwnd, WM_MOUSEMOVE, 0, lparam)
+            _post(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
+            _post(hwnd, WM_LBUTTONUP, 0, lparam)
+            _post(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam)
+            _post(hwnd, WM_LBUTTONUP, 0, lparam)
+            return
+        _input_click(Point(x, y), "left", count=2)
 
-    def right_click(self, x: int, y: int) -> None:
-        self.click(x, y, button="right")
+    def right_click(self, x: int, y: int, *, method: str = "input") -> None:
+        self.click(x, y, button="right", method=method)
 
     def hotkey(self, *keys: str) -> None:
         # press_key already parses "ctrl+s"; joining keeps one code path for
@@ -1723,49 +1826,54 @@ class WindowsProvider(DesktopProvider):
             raise ProviderError("hotkey() requires at least one key")
         self.press_key("+".join(keys))
 
-    def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
-        hwnd = _hwnd_at(start.x, start.y)
-        if hwnd:
-            try:
-                pdown, pup, mk = POSTED_BUTTONS[button]
-                ox, oy = _client_origin(hwnd)
-                sx, sy = start.x - ox, start.y - oy
-                ex, ey = end.x - ox, end.y - oy
-                _post(hwnd, WM_MOUSEMOVE, 0, (sy << 16) | (sx & 0xFFFF))
-                _post(hwnd, pdown, mk, (sy << 16) | (sx & 0xFFFF))
-                time.sleep(0.05)
-                steps = max(abs(ex - sx), abs(ey - sy))
-                for i in range(1, steps + 1):
-                    ix = sx + (ex - sx) * i // steps
-                    iy = sy + (ey - sy) * i // steps
-                    _post(hwnd, WM_MOUSEMOVE, mk, (iy << 16) | (ix & 0xFFFF))
-                    time.sleep(0.01)
-                _post(hwnd, WM_MOUSEMOVE, mk, (ey << 16) | (ex & 0xFFFF))
-                _post(hwnd, pup, 0, (ey << 16) | (ex & 0xFFFF))
-                return
-            except ProviderError:
-                # A mid-drag rejection leaves the button "pressed" in the
-                # app's state. Release it via SendInput, then report the
-                # failure — a partial drag must not be reported as success.
-                with contextlib.suppress(Exception):
-                    _send([_mouse_input(MOUSE_BUTTONS[button][1])])
-                raise
+    def drag(
+        self, start: Point, end: Point, *, button: str = "left", method: str = "input"
+    ) -> None:
+        if _use_messages(method):
+            self._post_drag(_hwnd_or_raise(start.x, start.y), start, end, button)
+            return
         down, up = MOUSE_BUTTONS[button]
-        ax, ay = _to_absolute(start)
-        _send(
-            [
-                _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay),
-                _mouse_input(down, ax, ay),
-            ]
-        )
-        time.sleep(0.05)
-        ex, ey = _to_absolute(end)
-        _send(
-            [
-                _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ex, ey),
-                _mouse_input(up, ex, ey),
-            ]
-        )
+        _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(start)), _mouse_input(down)])
+        try:
+            time.sleep(0.05)
+            # Intermediate moves: apps only start a drag after the cursor moves.
+            steps = min(max(abs(end.x - start.x), abs(end.y - start.y)), _DRAG_MAX_STEPS)
+            for i in range(1, steps):
+                p = Point(
+                    start.x + (end.x - start.x) * i // steps,
+                    start.y + (end.y - start.y) * i // steps,
+                )
+                _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(p))])
+                time.sleep(0.01)
+        except Exception:
+            with contextlib.suppress(Exception):
+                _send([_mouse_input(up)])
+            raise
+        _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(end)), _mouse_input(up)])
+
+    def _post_drag(self, hwnd: int, start: Point, end: Point, button: str) -> None:
+        pdown, pup, mk = POSTED_BUTTONS[button]
+        ox, oy = _client_origin(hwnd)
+        sx, sy = start.x - ox, start.y - oy
+        ex, ey = end.x - ox, end.y - oy
+        try:
+            _post(hwnd, WM_MOUSEMOVE, 0, pack_point(sx, sy))
+            _post(hwnd, pdown, mk, pack_point(sx, sy))
+            time.sleep(0.05)
+            # Capped: one move per pixel made long drags take seconds.
+            steps = min(max(abs(ex - sx), abs(ey - sy)), _DRAG_MAX_STEPS)
+            for i in range(1, steps + 1):
+                ix = sx + (ex - sx) * i // steps
+                iy = sy + (ey - sy) * i // steps
+                _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ix, iy))
+                time.sleep(0.01)
+            _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ex, ey))
+            _post(hwnd, pup, 0, pack_point(ex, ey))
+        except ProviderError:
+            # A partial drag leaves the button "pressed" in the app: release it.
+            with contextlib.suppress(Exception):
+                _post(hwnd, pup, 0, pack_point(ex, ey))
+            raise
 
     def type_text(self, text: str) -> str:
         # Newlines cannot travel as KEYEVENTF_UNICODE: a U+000A/U+000D scan
@@ -1829,24 +1937,17 @@ class WindowsProvider(DesktopProvider):
             vks.append(vk)
         _send([_key_input(vk) for vk in vks] + [_key_input(vk, up=True) for vk in reversed(vks)])
 
-    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None:
-        # WM_MOUSEWHEEL/HWHEEL: delta in HIWORD(wParam), screen coords in lParam.
-        # PostMessage keeps the physical cursor still (SendInput's MOVE would move it).
-        hwnd = _hwnd_at(x, y)
-        if hwnd:
-            try:
-                lparam = (y << 16) | (x & 0xFFFF)
-                if dy:
-                    wparam = ((dy * 120) & 0xFFFF) << 16
-                    _post(hwnd, WM_MOUSEWHEEL, wparam, lparam)
-                if dx:
-                    wparam = ((dx * 120) & 0xFFFF) << 16
-                    _post(hwnd, WM_MOUSEHWHEEL, wparam, lparam)
-                return
-            except ProviderError:
-                pass  # fall through to SendInput
-        ax, ay = _to_absolute(Point(x, y))
-        inputs = [_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay)]
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0, method: str = "input") -> None:
+        if _use_messages(method):
+            # WM_MOUSEWHEEL/HWHEEL: delta in HIWORD(wParam), screen coords in lParam.
+            hwnd = _hwnd_or_raise(x, y)
+            lparam = pack_point(x, y)
+            if dy:
+                _post(hwnd, WM_MOUSEWHEEL, ((dy * 120) & 0xFFFF) << 16, lparam)
+            if dx:
+                _post(hwnd, WM_MOUSEHWHEEL, ((dx * 120) & 0xFFFF) << 16, lparam)
+            return
+        inputs = [_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(Point(x, y)))]
         if dy:
             inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=dy * 120))
         if dx:

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import difflib
 import re
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
+from python_computer_use.core.errors import error_code
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.monitors import monitor_away_from, monitor_for, placement
+from python_computer_use.core.outline import filter_interactive, render_outline
 from python_computer_use.core.state import StateManager
 from python_computer_use.core.types import (
     Element,
@@ -20,7 +24,9 @@ from python_computer_use.core.types import (
 from python_computer_use.providers.base import (
     AmbiguousElementError,
     DesktopProvider,
+    ElementDisabledError,
     ElementNotFoundError,
+    OperationCancelled,
     ProviderError,
     SearchCapError,
     StaleRefError,
@@ -57,6 +63,16 @@ def _preview_control(control: dict[str, Any]) -> dict[str, Any]:
     if isinstance(out.get("value"), str):
         out["value"] = _preview_text(out["value"])
     return out
+
+
+# "input" = real mouse (moves the cursor); "message" = posted (many apps ignore it).
+MOUSE_METHODS = ("input", "message")
+
+
+def _mouse_method(method: str) -> str:
+    if method not in MOUSE_METHODS:
+        raise ValueError(f"method must be one of {list(MOUSE_METHODS)}, got {method!r}")
+    return method
 
 
 def _normalized(text: str) -> str:
@@ -154,6 +170,7 @@ _BATCH_ELEMENT_ACTIONS = frozenset(
         "select",
         "expand",
         "collapse",
+        "scroll_into_view",
     }
 )
 _BATCH_INPUT_ACTIONS = frozenset(
@@ -216,19 +233,26 @@ _BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
 )
 # Keys each step may carry; anything else (usually a typo) fails validation.
 _EL_KEYS = frozenset({"ref", "locator", "parent_ref"})
+# Element-action steps also take "timeout": how long to wait for the target.
+_ACT_KEYS = _EL_KEYS | {"timeout"}
+# Actions that need an enabled target (get_value / scroll_into_view do not).
+_ENABLED_ACTIONS = frozenset(
+    {"click_element", "set_value", "toggle", "select", "expand", "collapse"}
+)
+_OBSERVE_FORMATS = frozenset({"json", "outline"})
 _WAIT_KEYS = frozenset({"timeout", "interval"})
 _XY_KEYS = frozenset({"x", "y"})
 _STEP_KEYS: dict[str, frozenset[str]] = {
-    **{a: _EL_KEYS for a in _BATCH_ELEMENT_ACTIONS},
-    "set_value": _EL_KEYS | {"value"},
+    **{a: _ACT_KEYS for a in _BATCH_ELEMENT_ACTIONS},
+    "set_value": _ACT_KEYS | {"value"},
     "type_text": frozenset({"text"}),
     "keypress": frozenset({"key"}),
     "hotkey": frozenset({"keys"}),
-    "click": _XY_KEYS | {"button"},
-    "double_click": _XY_KEYS,
-    "right_click": _XY_KEYS,
-    "scroll": _XY_KEYS | {"dx", "dy"},
-    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button"}),
+    "click": _XY_KEYS | {"button", "method"},
+    "double_click": _XY_KEYS | {"method"},
+    "right_click": _XY_KEYS | {"method"},
+    "scroll": _XY_KEYS | {"dx", "dy", "method"},
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button", "method"}),
     "wait_for_element": _WAIT_KEYS
     | {"role", "name", "automation_id", "locator"}
     | {"max_depth", "max_elements", "include_offscreen"},
@@ -240,12 +264,15 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "wait_for_stable": _WAIT_KEYS | {"settle"},
     "wait_for_active": _WAIT_KEYS,
     "screenshot": frozenset({"max_width", "image_format", "quality"}),
-    "observe": frozenset(),
+    "observe": frozenset(
+        {"format", "interactive_only", "max_depth", "max_elements", "include_offscreen"}
+    ),
     "verify_value": _EL_KEYS | {"expected"},
     "verify_state": _EL_KEYS | {"state"},
     "verify_visible": _EL_KEYS,
 }
 _VALID_VERIFY_TYPES = frozenset({"value", "state", "visible", "focus"})
+_LOCATOR_KEYS = frozenset({"role", "name", "automation_id"})
 _VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
 # Steps that produce exactly one element, so their ref can be captured via
 # 'as' and referenced by later steps as "$name".
@@ -299,7 +326,8 @@ class ElementHandle:
         if live is not None:
             return live
         capture_fn = self._capture_fn
-        if capture_fn is not None:
+        # The batch cache holds onscreen elements only; offscreen refs walk fresh.
+        if capture_fn is not None and not self._element.offscreen:
             return self._window._state.resolve(
                 self._element.ref,
                 self._window.window_id,
@@ -327,6 +355,12 @@ class ElementHandle:
 
     def collapse(self) -> None:
         self._window._provider.collapse(self._resolved())
+
+    def scroll_into_view(self) -> None:
+        try:
+            self._window._provider.scroll_into_view(self._resolved())
+        except NotImplementedError:
+            raise ProviderError("this provider cannot scroll elements into view") from None
 
     def children(self) -> list[ElementHandle]:
         """Direct children of this element, as handles bound to the same window.
@@ -434,7 +468,7 @@ class Window:
             return True
         deadline = time.monotonic() + stable_ms / 1000.0
         while time.monotonic() < deadline:
-            time.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+            self._desktop._pause(min(interval, max(0.01, deadline - time.monotonic())))
             try:
                 if not self.info().is_active:
                     return False
@@ -527,10 +561,14 @@ class Window:
         if live is not None:
             return live
         truncated = False
+        # An offscreen ref must be looked for among offscreen elements too.
+        offscreen = self._state.get_element(ref).offscreen
 
         def shallow() -> list[Element]:
             nonlocal truncated
-            cap = self._provider.capture_tree(self.window_id, max_depth=8, max_elements=500)
+            cap = self._provider.capture_tree(
+                self.window_id, max_depth=8, max_elements=500, include_offscreen=offscreen
+            )
             truncated = cap.truncated
             return cap.elements
 
@@ -542,7 +580,11 @@ class Window:
         return self._state.resolve(
             ref,
             self.window_id,
-            lambda: self._capture(max_depth=DEEP_MAX_DEPTH, max_elements=DEEP_MAX_ELEMENTS),
+            lambda: self._capture(
+                max_depth=DEEP_MAX_DEPTH,
+                max_elements=DEEP_MAX_ELEMENTS,
+                include_offscreen=offscreen,
+            ),
         )
 
     def observe(
@@ -551,7 +593,15 @@ class Window:
         max_depth: int = 8,
         max_elements: int = 500,
         include_offscreen: bool = False,
+        interactive_only: bool = False,
+        format: str = "json",
     ) -> dict:
+        """Capture and register the tree; ``format="outline"`` returns compact text.
+
+        ``interactive_only`` hides non-actionable elements; all stay registered.
+        """
+        if format not in ("json", "outline"):
+            raise ValueError(f"format must be 'json' or 'outline', got {format!r}")
         cap = self._provider.capture_tree(
             self.window_id,
             max_depth=max_depth,
@@ -559,16 +609,22 @@ class Window:
             include_offscreen=include_offscreen,
         )
         snap = self._state.new_snapshot(self.window_id, cap.elements)
-        return {
+        elements = [e.to_dict() for e in snap.elements]
+        shown = filter_interactive(elements) if interactive_only else elements
+        result: dict[str, Any] = {
             "window": self._info.title,
             "window_id": self.window_id,
             "snapshot_id": snap.snapshot_id,
-            "element_count": len(snap.elements),
+            "element_count": len(shown),
             # True when the walk hit max_elements/max_depth before the tree
             # was exhausted — the agent must not treat this as the full UI.
             "truncated": cap.truncated,
-            "elements": [e.to_dict() for e in snap.elements],
         }
+        if format == "outline":
+            result["outline"] = render_outline(elements, interactive_only=interactive_only)
+        else:
+            result["elements"] = shown
+        return result
 
     def find(
         self,
@@ -611,9 +667,23 @@ class Window:
         max_elements: int,
         include_offscreen: bool = False,
     ) -> list[Element]:
-        """Candidates for a locator: in-app search when possible, else a tree walk.
+        return self._search_capped(
+            role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
+        )[0]
 
-        parent_ref needs parent links, which only a walk provides.
+    def _search_capped(
+        self,
+        role: str | None,
+        name: str | None,
+        automation_id: str | None,
+        parent_ref: str | None,
+        max_depth: int,
+        max_elements: int,
+        include_offscreen: bool = False,
+    ) -> tuple[list[Element], bool]:
+        """Candidates for a locator plus whether the search hit its cap.
+
+        In-app search when possible, else a tree walk (parent_ref needs one).
         """
         if parent_ref is None:
             els = self._fast_find(
@@ -624,10 +694,14 @@ class Window:
                 max_results=max_elements,
             )
             if els is not None:
-                return els
-        return self._capture(
-            max_depth=max_depth, max_elements=max_elements, include_offscreen=include_offscreen
+                return els, len(els) >= max_elements
+        cap = self._provider.capture_tree(
+            self.window_id,
+            max_depth=max_depth,
+            max_elements=max_elements,
+            include_offscreen=include_offscreen,
         )
+        return cap.elements, cap.truncated
 
     def find_all(
         self,
@@ -641,7 +715,31 @@ class Window:
         max_elements: int = 500,
         include_offscreen: bool = False,
     ) -> list[ElementHandle]:
-        raw = self._search(
+        return self.find_matches(
+            role=role,
+            name=name,
+            automation_id=automation_id,
+            parent_ref=parent_ref,
+            enabled=enabled,
+            max_depth=max_depth,
+            max_elements=max_elements,
+            include_offscreen=include_offscreen,
+        )["handles"]
+
+    def find_matches(
+        self,
+        *,
+        role: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        parent_ref: str | None = None,
+        enabled: bool | None = None,
+        max_depth: int = 8,
+        max_elements: int = 500,
+        include_offscreen: bool = False,
+    ) -> dict[str, Any]:
+        """``find_all`` plus ``snapshot_id`` and ``truncated`` (the search hit its cap)."""
+        raw, truncated = self._search_capped(
             role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
         )
         snap = self._state.new_snapshot(self.window_id, raw)
@@ -652,10 +750,40 @@ class Window:
             parent_ref=parent_ref,
             enabled=enabled,
         )
-        return [ElementHandle(self, e) for e in els]
+        return {
+            "snapshot_id": snap.snapshot_id,
+            "truncated": truncated,
+            "handles": [ElementHandle(self, e) for e in els],
+        }
+
+    def await_actionable(self, handle: ElementHandle, action: str, timeout: float) -> tuple:
+        """Wait until *handle* is enabled (if *action* needs it), then scroll it into view.
+
+        Returns ``(live element, extras)``; extras may hold waited_ms / auto_scrolled.
+        """
+        started = time.monotonic()
+        extras: dict[str, Any] = {}
+        while True:
+            live = handle._resolved()
+            if action not in _ENABLED_ACTIONS or live.enabled:
+                break
+            if time.monotonic() - started >= timeout:
+                raise ElementDisabledError(f"{live.role}/{live.name!r} is disabled")
+            self._desktop._pause(0.1)
+        if time.monotonic() - started >= 0.1:
+            extras["waited_ms"] = round((time.monotonic() - started) * 1000, 1)
+        self._scroll_if_offscreen(handle, live, action, extras)
+        return live, extras
+
+    @staticmethod
+    def _scroll_if_offscreen(handle: ElementHandle, live: Element, action: str, out: dict) -> None:
+        if live.offscreen and action not in ("scroll_into_view", "get_value"):
+            with contextlib.suppress(ProviderError):
+                handle.scroll_into_view()
+                out["auto_scrolled"] = True
 
     def verified_element_action(
-        self, action: str, handle: ElementHandle, value: str | None = None
+        self, action: str, handle: ElementHandle, value: str | None = None, *, wait: float = 0.0
     ) -> dict:
         """Perform an element action, then verify its effect deterministically.
 
@@ -671,6 +799,7 @@ class Window:
         - ``toggle``: reported toggle/expand states must change.
         - ``select``: element must report "selected" afterwards.
         - ``expand`` / ``collapse``: element must report the target state.
+        - ``scroll_into_view``: element must no longer be offscreen.
         - ``click_element``: for an editable target (value pattern), the
           provider's focus query must report focus on the element or a
           descendant — a click that fails to transfer focus is reported as
@@ -682,8 +811,16 @@ class Window:
         "after"}``. ``ok`` is False only when a performed verification
         failed; when no deterministic check exists, ``ok`` stays True and
         ``performed`` is False so callers know the result is unverified.
+
+        ``wait`` > 0 first waits that long for the element to be enabled and
+        scrolls it into view (see ``await_actionable``).
         """
-        before = handle._resolved()
+        extras: dict[str, Any] = {}
+        if wait > 0:
+            before, extras = self.await_actionable(handle, action, wait)
+        else:
+            before = handle._resolved()
+            self._scroll_if_offscreen(handle, before, action, extras)
         if action == "click_element":
             handle.click()
         elif action == "set_value":
@@ -698,6 +835,8 @@ class Window:
             handle.expand()
         elif action == "collapse":
             handle.collapse()
+        elif action == "scroll_into_view":
+            handle.scroll_into_view()
         else:
             raise ValueError(f"Unknown element action: {action!r}")
         try:
@@ -710,6 +849,7 @@ class Window:
             "action": action,
             "ref": handle.element.ref,
             "verification": verification,
+            **extras,
         }
 
     def _verify_element_effect(
@@ -788,6 +928,13 @@ class Window:
                 True,
                 goal in after.states,
                 f"state {goal!r} {'set' if goal in after.states else 'NOT set after action'}",
+            )
+
+        if action == "scroll_into_view":
+            return _result(
+                True,
+                not after.offscreen,
+                "element is on screen" if not after.offscreen else "element is still offscreen",
             )
 
         if action == "click_element" and "value" in after.patterns:
@@ -875,7 +1022,7 @@ class Window:
         while time.monotonic() < deadline:
             if predicate(self):
                 return True
-            time.sleep(interval)
+            self._desktop._pause(interval)
         return predicate(self)
 
     def wait_for_element(
@@ -948,7 +1095,7 @@ class Window:
                     f"Element role={role!r} name={name!r} aid={automation_id!r} "
                     f"not found within {timeout}s"
                 ) from None
-            time.sleep(interval)
+            self._desktop._pause(interval)
 
     def wait_for_hidden(
         self,
@@ -1051,7 +1198,7 @@ class Window:
         last = _fingerprint(self)
         last_changed = time.monotonic()
         while time.monotonic() < deadline:
-            time.sleep(interval)
+            self._desktop._pause(interval)
             now = time.monotonic()
             try:
                 cur = _fingerprint(self)
@@ -1138,6 +1285,42 @@ class Window:
         except (ProviderError, StaleRefError):
             return False
 
+    def check(self, element: ElementHandle, check: str, expected: str | None = None) -> dict:
+        """One verify check that reports what it saw: ``{verified, actual?, error_code?}``.
+
+        ``actual`` is included only on failure (value, states, offscreen, or
+        the focused control); ``expected`` is the value or state for those checks.
+        """
+        if check in ("value", "state") and expected is None:
+            raise ValueError(f"check {check!r} requires expected")
+        try:
+            live = element._resolved(fresh=True)
+            if check == "value":
+                actual: Any = self._provider.get_value(live)
+                ok = actual == expected
+            elif check == "state":
+                actual = sorted(live.states)
+                ok = expected in live.states
+            elif check == "visible":
+                actual = {"offscreen": live.offscreen}
+                ok = not live.offscreen
+            elif check == "focus":
+                try:
+                    ok = self._provider.focus_contains(live) is True
+                except NotImplementedError:
+                    ok = False
+                focused = self._provider.focused_control()
+                actual = _preview_control(focused) if focused else None
+            else:
+                raise ValueError(f"unknown check {check!r}")
+        except (ProviderError, StaleRefError) as exc:
+            return {"verified": False, "actual": None, "error_code": error_code(exc)}
+        if ok:
+            return {"verified": True}
+        if check == "value" and isinstance(actual, str):
+            actual = _preview_text(actual)
+        return {"verified": False, "actual": actual}
+
     def verify_focus(self, element: ElementHandle) -> bool:
         """Check (once, no retry) that keyboard focus is on the element or a descendant."""
         try:
@@ -1159,6 +1342,7 @@ class Window:
         capture_reuse: bool = True,
         step_timeout: float = 10.0,
         batch_timeout: float = 60.0,
+        auto_wait: float = 5.0,
     ) -> dict:
         """Execute multiple actions in one call.
 
@@ -1201,7 +1385,7 @@ class Window:
 
         **Element actions** (require ``ref`` or ``locator``):
         click_element, set_value (``value``), get_value, toggle, select,
-        expand, collapse
+        expand, collapse, scroll_into_view
 
         **Input actions** (desktop-level, no ref):
         type_text (``text``), keypress (``key``), hotkey (``keys`` list),
@@ -1272,6 +1456,8 @@ class Window:
             raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
         if batch_timeout <= 0:
             raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
+        if auto_wait < 0:
+            raise ValueError(f"auto_wait must be >= 0, got {auto_wait}")
         errors = self._validate_batch_steps(steps)
         if errors:
             return {
@@ -1291,6 +1477,7 @@ class Window:
             "capture_reuse": capture_reuse,
             "cache": {"elements": None, "snapshot": None, "truncated": False},
             "capture_budget": None,
+            "auto_wait": auto_wait,
         }
 
         def capture_fn(fresh: bool = False) -> list[Element]:
@@ -1345,6 +1532,7 @@ class Window:
             aborted = False
             batch_deadline = time.monotonic() + batch_timeout
             for i, step in enumerate(steps):
+                self._desktop.check_cancelled()
                 if aborted:
                     results.append(
                         {
@@ -1378,6 +1566,7 @@ class Window:
                         "status": "failed",
                         "action_ok": False,
                         "error": sub_error,
+                        "error_code": "invalid_argument",
                     }
                 else:
                     step_start = time.monotonic()
@@ -1390,10 +1579,16 @@ class Window:
                         and step.get("action", "") not in _BATCH_WAIT_ACTIONS
                         and time.monotonic() - step_start - activate_elapsed > step_timeout
                     ):
-                        result["status"] = "failed"
-                        result["error"] = f"step_timeout ({step_timeout}s) exceeded"
+                        # The action already happened; failing it would stop the batch wrongly.
+                        result["warning"] = f"step took longer than step_timeout ({step_timeout}s)"
+                if (
+                    isinstance(step, dict)
+                    and step.get("optional")
+                    and result["status"] in ("failed", "verification_failed")
+                ):
+                    result["status"] = "optional_failed"
                 results.append(result)
-                if result["status"] != "success":
+                if result["status"] not in ("success", "optional_failed"):
                     failed += 1
                     if on_error == "stop":
                         break
@@ -1460,7 +1655,7 @@ class Window:
                 )
                 continue
             # "as" and "verify" get their own, more specific errors below.
-            allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify"}
+            allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify", "optional"}
             if "verify" in step:
                 allowed = allowed | {"expected"}
             for key in sorted(set(step) - allowed):
@@ -1480,14 +1675,31 @@ class Window:
                 or action in _BATCH_VERIFY_ACTIONS
             )
             if needs_ref and "ref" not in step and "locator" not in step:
-                if action == "wait_for_element":
-                    if not any(k in step for k in ("role", "name", "automation_id")):
-                        errors.append(
-                            f"step {i}: action {action!r} requires 'ref', 'locator', "
-                            "or role/name/automation_id"
-                        )
+                errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+            locator = step.get("locator")
+            if "locator" in step:
+                if not isinstance(locator, dict):
+                    errors.append(
+                        f"step {i}: 'locator' must be an object with role/name/automation_id, "
+                        f"got {type(locator).__name__}"
+                    )
                 else:
-                    errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+                    for key in sorted(set(locator) - _LOCATOR_KEYS):
+                        errors.append(
+                            f"step {i}: unknown locator key {key!r}; "
+                            f"allowed: {sorted(_LOCATOR_KEYS)}"
+                        )
+                    if not any(locator.get(k) for k in _LOCATOR_KEYS):
+                        errors.append(
+                            f"step {i}: 'locator' needs at least one of {sorted(_LOCATOR_KEYS)}"
+                        )
+            if action == "wait_for_element" and not (
+                any(step.get(k) for k in _LOCATOR_KEYS)
+                or (isinstance(locator, dict) and any(locator.get(k) for k in _LOCATOR_KEYS))
+            ):
+                errors.append(
+                    f"step {i}: action {action!r} requires a 'locator' or role/name/automation_id"
+                )
             verify = step.get("verify")
             if verify is not None and action not in _AS_CAPABLE_ACTIONS:
                 errors.append(
@@ -1503,6 +1715,20 @@ class Window:
             if verify is not None and verify == "focus" and action != "click_element":
                 errors.append(
                     f"step {i}: verify='focus' is only supported for click_element, got {action!r}"
+                )
+            if "optional" in step and not isinstance(step["optional"], bool):
+                errors.append(f"step {i}: 'optional' must be true or false")
+            if action == "observe" and step.get("format", "json") not in _OBSERVE_FORMATS:
+                errors.append(f"step {i}: format must be one of {sorted(_OBSERVE_FORMATS)}")
+            if (
+                action in _BATCH_ELEMENT_ACTIONS
+                and "timeout" in step
+                and not (isinstance(step["timeout"], int | float) and step["timeout"] >= 0)
+            ):
+                errors.append(f"step {i}: 'timeout' must be a number >= 0")
+            if "method" in step and step["method"] not in MOUSE_METHODS:
+                errors.append(
+                    f"step {i}: method must be one of {list(MOUSE_METHODS)}, got {step['method']!r}"
                 )
             as_name = step.get("as")
             if as_name is not None:
@@ -1590,7 +1816,7 @@ class Window:
             return ElementHandle(self, find_one(ctx["snapshot_fn"]()), capture=capture)
         raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
 
-    def _warm_ref(self, handle: ElementHandle, ctx: dict) -> None:
+    def _warm_ref(self, handle: ElementHandle, ctx: dict) -> Element:
         """Resolve the ref once up front so capture-cache misses retry fresh.
 
         With capture reuse, a ref captured mid-batch (``as``) is not in the
@@ -1614,16 +1840,54 @@ class Window:
         a pre-flight would double the walks for no benefit.
         """
         try:
-            handle._resolved()
+            return handle._resolved()
         except (ProviderError, StaleRefError):
             if self._desktop._fast.get("read"):
                 raise  # the provider read the live control; a re-walk can't help
             try:
-                handle._resolved(fresh=True)
+                return handle._resolved(fresh=True)
             except (ProviderError, StaleRefError):
                 if not self._escalate(ctx):
                     raise
-                handle._resolved()
+                return handle._resolved()
+
+    def _actionable(self, step: dict, action: str, ctx: dict, result: dict) -> ElementHandle:
+        """Resolve an element step's target, waiting until it exists and is enabled.
+
+        Waits up to the step's ``timeout`` (default: the batch ``auto_wait``),
+        never past the step deadline. Offscreen targets are scrolled into view.
+        """
+        started = time.monotonic()
+        limit = started + step.get("timeout", ctx.get("auto_wait", 0.0))
+        if ctx.get("step_deadline") is not None:
+            limit = min(limit, ctx["step_deadline"])
+        attempt = 0
+        while True:
+            try:
+                if attempt and step.get("locator") and self._desktop._fast.get("find") is not True:
+                    ctx["capture_fn"](fresh=True)
+                handle = self._resolve_batch_ref(step, action, ctx)
+                if attempt:
+                    live = handle._resolved(fresh=True)
+                elif ctx.get("capture_reuse"):
+                    live = self._warm_ref(handle, ctx)
+                else:
+                    # A cheap provider read when available; never an extra tree walk.
+                    live = self._read(handle.element.ref) or handle.element
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous") or time.monotonic() >= limit:
+                    raise
+            else:
+                if action not in _ENABLED_ACTIONS or live.enabled:
+                    break
+                if time.monotonic() >= limit:
+                    raise ElementDisabledError(f"{live.role}/{live.name!r} is disabled")
+            attempt += 1
+            self._desktop._pause(0.1)
+        if attempt:
+            result["waited_ms"] = round((time.monotonic() - started) * 1000, 1)
+        self._scroll_if_offscreen(handle, live, action, result)
+        return handle
 
     def _escalate(self, ctx: dict) -> bool:
         """Re-walk at the deep budget if the last walk was truncated; False if pointless."""
@@ -1683,17 +1947,12 @@ class Window:
                         el = self._state.get_element(ref)
                         handle = ElementHandle(self, el)
                 if handle is not None:
-                    if verify == "value":
-                        passed = self.verify_value(handle, step["expected"])
-                    elif verify == "state":
-                        passed = self.verify_state(handle, step["expected"])
-                    elif verify == "visible":
-                        passed = self.verify_visible(handle)
-                    elif verify == "focus":
-                        passed = self.verify_focus(handle)
-                    else:
-                        passed = False
+                    seen = self.check(handle, verify, step.get("expected"))
+                    passed = seen["verified"]
                     result["verification"] = {"performed": True, "passed": passed}
+                    for key in ("actual", "error_code"):
+                        if key in seen:
+                            result["verification"][key] = seen[key]
                     if not passed:
                         result["status"] = "verification_failed"
                 else:
@@ -1704,8 +1963,12 @@ class Window:
                 result["error"] = "wait condition not met within timeout: " + ", ".join(
                     f"{k}=false" for k in unmet
                 )
+                result["error_code"] = "timeout"
+        except OperationCancelled:
+            raise
         except Exception as exc:
             result["error"] = str(exc)
+            result["error_code"] = error_code(exc)
         result.pop("_handle", None)
         result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
         return result
@@ -1713,9 +1976,7 @@ class Window:
     def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
         """Dispatch a single batch action. May set keys on result."""
         if action in _BATCH_ELEMENT_ACTIONS:
-            handle = self._resolve_batch_ref(step, action, ctx)
-            if ctx.get("capture_reuse"):
-                self._warm_ref(handle, ctx)
+            handle = self._actionable(step, action, ctx, result)
             result["_handle"] = handle
             if action == "get_value":
                 result["value"] = handle.get_value()
@@ -1736,6 +1997,8 @@ class Window:
                 handle.expand()
             elif action == "collapse":
                 handle.collapse()
+            elif action == "scroll_into_view":
+                handle.scroll_into_view()
         elif action in _BATCH_INPUT_ACTIONS:
             desktop = self._desktop
             if ctx["verify_focus"]:
@@ -1760,6 +2023,7 @@ class Window:
                         )
                     result["auto_activated"] = True
             result["delivered_to"] = desktop.focus_snapshot()
+            method = step.get("method", "input")
             if action == "type_text":
                 verification = desktop.type_text_with_readback(step["text"])
                 result["verification"] = verification
@@ -1770,18 +2034,27 @@ class Window:
             elif action == "hotkey":
                 desktop.hotkey(*step["keys"])
             elif action == "click":
-                desktop.click(step["x"], step["y"], button=step.get("button", "left"))
+                desktop.click(
+                    step["x"], step["y"], button=step.get("button", "left"), method=method
+                )
             elif action == "double_click":
-                desktop.double_click(step["x"], step["y"])
+                desktop.double_click(step["x"], step["y"], method=method)
             elif action == "right_click":
-                desktop.right_click(step["x"], step["y"])
+                desktop.right_click(step["x"], step["y"], method=method)
             elif action == "scroll":
-                desktop.scroll(step["x"], step["y"], dx=step.get("dx", 0), dy=step.get("dy", 0))
+                desktop.scroll(
+                    step["x"],
+                    step["y"],
+                    dx=step.get("dx", 0),
+                    dy=step.get("dy", 0),
+                    method=method,
+                )
             elif action == "drag":
                 desktop.drag(
                     Point(step["start_x"], step["start_y"]),
                     Point(step["end_x"], step["end_y"]),
                     button=step.get("button", "left"),
+                    method=method,
                 )
         elif action in _BATCH_WAIT_ACTIONS:
             timeout = step.get("timeout", 10.0)
@@ -1860,19 +2133,24 @@ class Window:
                     "height": shot.rect.height,
                 }
             elif action == "observe":
-                obs = self.observe()
-                result["elements"] = obs["elements"]
-                result["snapshot_id"] = obs["snapshot_id"]
-                result["truncated"] = obs["truncated"]
+                obs = self.observe(
+                    max_depth=step.get("max_depth", 8),
+                    max_elements=step.get("max_elements", 500),
+                    include_offscreen=step.get("include_offscreen", False),
+                    interactive_only=step.get("interactive_only", False),
+                    format=step.get("format", "json"),
+                )
+                for key in ("elements", "outline", "snapshot_id", "truncated"):
+                    if key in obs:
+                        result[key] = obs[key]
         elif action in _BATCH_VERIFY_ACTIONS:
             handle = self._resolve_batch_ref(step, action, ctx)
             result["_handle"] = handle
-            if action == "verify_value":
-                result["verified"] = self.verify_value(handle, step["expected"])
-            elif action == "verify_state":
-                result["verified"] = self.verify_state(handle, step["state"])
-            elif action == "verify_visible":
-                result["verified"] = self.verify_visible(handle)
+            kind = action.removeprefix("verify_")
+            seen = self.check(handle, kind, step.get("expected" if kind == "value" else "state"))
+            result["verified"] = seen["verified"]
+            if "actual" in seen:
+                result["actual"] = seen["actual"]
 
 
 class Desktop:
@@ -1885,6 +2163,20 @@ class Desktop:
         self._state = StateManager()
         # Optional provider capabilities, learned on first use: None = untried.
         self._fast: dict[str, bool | None] = {"read": None, "find": None}
+        # Set by a caller (the MCP server) to cancel the running call's waits.
+        self.cancel_event: threading.Event | None = None
+
+    def _pause(self, seconds: float) -> None:
+        """Sleep for a poll interval; raise OperationCancelled if cancelled meanwhile."""
+        event = self.cancel_event
+        if event is None:
+            time.sleep(seconds)
+        elif event.wait(seconds):
+            raise OperationCancelled("the call was cancelled")
+
+    def check_cancelled(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise OperationCancelled("the call was cancelled")
 
     @property
     def provider(self) -> DesktopProvider:
@@ -1928,7 +2220,7 @@ class Desktop:
                     raise WaitTimeout(
                         f"No window with title containing {title_substring!r} within {timeout}s"
                     ) from None
-                time.sleep(interval)
+                self._pause(interval)
 
     def wait_for_window_closed(
         self,
@@ -1954,7 +2246,7 @@ class Desktop:
         while time.monotonic() < deadline:
             if _check():
                 return True
-            time.sleep(interval)
+            self._pause(interval)
         return _check()
 
     # --- Raw input / vision (desktop-level) --------------------------------
@@ -2031,8 +2323,9 @@ class Desktop:
         Multi-monitor convenience so the user can watch the automation work
         instead of the controlled window covering the terminal. Returns None
         when nothing has to change — a single monitor, no terminal window
-        found, the provider cannot enumerate monitors or move windows, or the
-        window already lives on a monitor without the terminal. Otherwise
+        found, the provider cannot enumerate monitors or move windows, the
+        window already lives on a monitor without the terminal, or it is on
+        no monitor at all. The move keeps the window's restored size. Otherwise
         returns ``{"moved": bool, "monitor": {...}, "detail"?: str}``; the
         window's maximize state is preserved and the move is re-read and
         retried once before being reported as failed.
@@ -2044,10 +2337,19 @@ class Desktop:
             current = self._provider.get_window_info(window_id).rect
         except ProviderError:
             return None
-        target = monitor_away_from(monitors, avoid=self.terminal_rect(), current=current)
+        try:
+            restored = self._provider.restored_rect(window_id)
+        except (NotImplementedError, ProviderError):
+            restored = current
+        # Minimized windows are parked off-screen: judge by the restored rect.
+        where = current if monitor_for(current, monitors) is not None else restored
+        if monitor_for(where, monitors) is None:
+            return None
+        target = monitor_away_from(monitors, avoid=self.terminal_rect(), current=where)
         if target is None:
             return None
-        desired = placement(current, target)
+        # Restored size: the live rect is 160x28 (minimized) or the monitor (maximized).
+        desired = placement(restored, target)
         detail = "window did not land on the target monitor"
         for _ in range(2):
             try:
@@ -2081,20 +2383,22 @@ class Desktop:
             quality=quality,
         )
 
-    def click(self, x: int, y: int, *, button: str = "left") -> None:
-        self._provider.click(x, y, button=button)
+    def click(self, x: int, y: int, *, button: str = "left", method: str = "input") -> None:
+        self._provider.click(x, y, button=button, method=_mouse_method(method))
 
-    def double_click(self, x: int, y: int) -> None:
-        self._provider.double_click(x, y)
+    def double_click(self, x: int, y: int, *, method: str = "input") -> None:
+        self._provider.double_click(x, y, method=_mouse_method(method))
 
-    def right_click(self, x: int, y: int) -> None:
-        self._provider.right_click(x, y)
+    def right_click(self, x: int, y: int, *, method: str = "input") -> None:
+        self._provider.right_click(x, y, method=_mouse_method(method))
 
     def hotkey(self, *keys: str) -> None:
         self._provider.hotkey(*keys)
 
-    def drag(self, start: Point, end: Point, *, button: str = "left") -> None:
-        self._provider.drag(start, end, button=button)
+    def drag(
+        self, start: Point, end: Point, *, button: str = "left", method: str = "input"
+    ) -> None:
+        self._provider.drag(start, end, button=button, method=_mouse_method(method))
 
     def type_text(self, text: str) -> str:
         return self._provider.type_text(text)
@@ -2137,5 +2441,5 @@ class Desktop:
     def press_key(self, key: str) -> None:
         self._provider.press_key(key)
 
-    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None:
-        self._provider.scroll(x, y, dx=dx, dy=dy)
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0, method: str = "input") -> None:
+        self._provider.scroll(x, y, dx=dx, dy=dy, method=_mouse_method(method))

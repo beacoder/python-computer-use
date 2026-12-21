@@ -10,9 +10,11 @@ from python_computer_use.core.desktop import (
 )
 from python_computer_use.core.locator import Locator
 from python_computer_use.core.monitors import (
+    input_axis,
     monitor_away_from,
     monitor_for,
     overlap_area,
+    pack_point,
     placement,
 )
 from python_computer_use.core.state import StateManager
@@ -30,6 +32,7 @@ from python_computer_use.providers.base import (
     ElementNotFoundError,
     ProviderError,
     StaleRefError,
+    WindowNotFoundError,
 )
 
 
@@ -126,6 +129,10 @@ class FakeProvider(DesktopProvider):
             ],
         }
         self.calls: list[tuple] = []
+        # mouse delivery method of each raw mouse call, in call order
+        self.mouse_methods: list[str] = []
+        # when True, capture_tree returns offscreen elements regardless
+        self.show_offscreen = False
         self.truncated = False
         self.save_enabled = True
         self.chk_states = None  # None -> fixture default; else used verbatim
@@ -188,6 +195,8 @@ class FakeProvider(DesktopProvider):
         self.move_unsupported = False
         self.move_fails = False
         self.move_noop = False
+        # restored (normal) rects per window; missing -> unsupported
+        self.restored_rects: dict[str, Rect] | None = None
 
     @property
     def platform_name(self) -> str:
@@ -206,9 +215,9 @@ class FakeProvider(DesktopProvider):
 
     def get_window_info(self, window_id):
         if window_id not in self.windows:
-            raise ElementNotFoundError(f"Window {window_id} not found or hidden")
+            raise WindowNotFoundError(f"Window {window_id} not found or hidden")
         if self.window_gone and window_id == "w2":
-            raise ElementNotFoundError(f"Window {window_id} not found or hidden")
+            raise WindowNotFoundError(f"Window {window_id} not found or hidden")
         info = self.windows[window_id]
         if window_id == "w2":
             info = WindowInfo(
@@ -238,6 +247,13 @@ class FakeProvider(DesktopProvider):
     def terminal_window_id(self):
         return self.terminal_window
 
+    def restored_rect(self, window_id):
+        if self.restored_rects is None:
+            raise NotImplementedError
+        if window_id not in self.restored_rects:
+            raise ProviderError(f"GetWindowPlacement failed for {window_id}")
+        return self.restored_rects[window_id]
+
     def move_window(self, window_id, rect, *, maximize=None):
         if self.move_unsupported:
             raise NotImplementedError
@@ -255,7 +271,7 @@ class FakeProvider(DesktopProvider):
         # return fresh copies so ref assignment doesn't mutate the fixture
         self.capture_count += 1
         self.capture_kwargs.append(dict(_kw))
-        include_offscreen = _kw.get("include_offscreen", False)
+        include_offscreen = _kw.get("include_offscreen", False) or self.show_offscreen
         copies = []
         for e in self.tree[window_id]:
             if e.offscreen and not include_offscreen:
@@ -380,6 +396,12 @@ class FakeProvider(DesktopProvider):
         if self.mutate_states:
             self.chk_states = ("collapsed",)
 
+    def scroll_into_view(self, element):
+        self.calls.append(("scroll_into_view", element.identity))
+        for e in self.tree[element.window_id]:
+            if e.identity == element.identity:
+                e.offscreen = False
+
     def get_children(self, element):
         self.calls.append(("get_children", element.identity))
         # Direct children of the window root in the fixture tree.
@@ -416,20 +438,24 @@ class FakeProvider(DesktopProvider):
             scale = max_width / r.width
         return Screenshot(b"png", r, mime_type=mime, scale=scale)
 
-    def click(self, x, y, *, button="left"):
+    def click(self, x, y, *, button="left", method="input"):
         self.calls.append(("click", x, y, button))
+        self.mouse_methods.append(method)
 
-    def double_click(self, x, y):
+    def double_click(self, x, y, *, method="input"):
         self.calls.append(("double_click", x, y))
+        self.mouse_methods.append(method)
 
-    def right_click(self, x, y):
+    def right_click(self, x, y, *, method="input"):
         self.calls.append(("right_click", x, y))
+        self.mouse_methods.append(method)
 
     def hotkey(self, *keys):
         self.calls.append(("hotkey", keys))
 
-    def drag(self, start, end, *, button="left"):
+    def drag(self, start, end, *, button="left", method="input"):
         self.calls.append(("drag", start, end, button))
+        self.mouse_methods.append(method)
 
     def type_text(self, text):
         self.calls.append(("type_text", text))
@@ -467,8 +493,13 @@ class FakeProvider(DesktopProvider):
     def press_key(self, key):
         self.calls.append(("press_key", key))
 
-    def scroll(self, x, y, *, dx=0, dy=0):
+    def scroll(self, x, y, *, dx=0, dy=0, method="input"):
         self.calls.append(("scroll", x, y, dx, dy))
+        self.mouse_methods.append(method)
+
+
+class NoScrollProvider(FakeProvider):
+    scroll_into_view = DesktopProvider.scroll_into_view
 
 
 class BareMonitorProvider(FakeProvider):
@@ -838,6 +869,57 @@ class CoreTests(unittest.TestCase):
         result = self.desktop.move_to_free_monitor("w2")
         self.assertFalse(result["moved"])
         self.assertEqual(calls["n"], 1)
+
+    def test_minimized_window_is_moved_with_its_restored_size(self):
+        # Minimized windows sit at -32000,-32000 as 160x28.
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.windows["w2"] = WindowInfo(
+            "w2", "Excel", "excel.exe", Rect(-32000, -32000, 160, 28), False, True
+        )
+        provider.restored_rects = {"w2": Rect(100, 100, 1000, 700)}
+        result = self.desktop.move_to_free_monitor("w2")
+        self.assertTrue(result["moved"])
+        self.assertEqual(provider.move_calls, [("w2", Rect(2380, 190, 1000, 700))])
+
+    def test_minimized_window_without_restored_rect_is_left_alone(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.windows["w2"] = WindowInfo(
+            "w2", "Excel", "excel.exe", Rect(-32000, -32000, 160, 28), False, True
+        )
+        self.assertIsNone(self.desktop.move_to_free_monitor("w2"))
+        self.assertEqual(provider.move_calls, [])
+
+    def test_minimized_window_restoring_on_a_free_monitor_is_left_alone(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.windows["w2"] = WindowInfo(
+            "w2", "Excel", "excel.exe", Rect(-32000, -32000, 160, 28), False, True
+        )
+        provider.restored_rects = {"w2": Rect(2000, 100, 1000, 700)}
+        self.assertIsNone(self.desktop.move_to_free_monitor("w2"))
+        self.assertEqual(provider.move_calls, [])
+
+    def test_maximized_window_keeps_its_restored_size(self):
+        # A maximized window's live rect is the monitor's.
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.windows["w2"] = WindowInfo(
+            "w2", "Excel", "excel.exe", Rect(-8, -8, 1936, 1096), False, True
+        )
+        provider.restored_rects = {"w2": Rect(200, 150, 800, 500)}
+        result = self.desktop.move_to_free_monitor("w2")
+        self.assertTrue(result["moved"])
+        self.assertEqual(provider.move_calls[0][1], Rect(2480, 290, 800, 500))
+
+    def test_restored_rect_failure_falls_back_to_the_live_rect(self):
+        provider = self._two_monitors()
+        provider.terminal_window = "w1"
+        provider.restored_rects = {}  # supported, but fails for w2
+        result = self.desktop.move_to_free_monitor("w2")
+        self.assertTrue(result["moved"])
+        self.assertEqual(provider.move_calls[0][1].width, 1000)
 
     def test_optional_monitor_capabilities_default_to_unsupported(self):
         desktop = Desktop(BareMonitorProvider())
@@ -1603,6 +1685,371 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertTrue(result["validation_errors"])
         self.assertEqual(result["completed_steps"], 0)
+
+    def test_batch_validates_wait_for_element_locator(self):
+        excel = self.desktop.connect("Excel")
+        cases = {
+            "no locator": {"action": "wait_for_element"},
+            "empty locator": {"action": "wait_for_element", "locator": {}},
+            "blank fields": {"action": "wait_for_element", "name": ""},
+        }
+        for label, step in cases.items():
+            with self.subTest(label):
+                errors = excel._validate_batch_steps([step])
+                self.assertTrue(any("requires a 'locator'" in e for e in errors), errors)
+        self.assertEqual(
+            excel._validate_batch_steps([{"action": "wait_for_element", "name": "Save"}]), []
+        )
+        self.assertEqual(
+            excel._validate_batch_steps(
+                [{"action": "wait_for_element", "locator": {"role": "button"}}]
+            ),
+            [],
+        )
+
+    def test_batch_validates_locator_shape(self):
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        result = excel.batch(
+            [
+                {"action": "click_element", "locator": "Save"},
+                {"action": "click_element", "locator": {}},
+                {"action": "click_element", "locator": {"label": "Save"}},
+            ],
+            verify_focus=False,
+        )
+        self.assertEqual(result["completed_steps"], 0)
+        errors = result["validation_errors"]
+        self.assertTrue(any("step 0: 'locator' must be an object" in e for e in errors))
+        self.assertTrue(any("step 1: 'locator' needs at least one" in e for e in errors))
+        self.assertTrue(any("step 2: unknown locator key 'label'" in e for e in errors))
+        self.assertNotIn("click_element", [c[0] for c in provider.calls])
+
+    # ── batch auto-wait, optional steps, observe options ────────────
+
+    def test_batch_waits_for_a_late_element(self):
+        import threading
+
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        threading.Timer(0.3, lambda: setattr(provider, "show_late_btn", True)).start()
+        result = excel.batch([{"action": "click_element", "locator": {"automation_id": "lateBtn"}}])
+        step = result["results"][0]
+        self.assertEqual(step["status"], "success", step)
+        self.assertGreater(step["waited_ms"], 200)
+        self.assertIn(("click_element", ("button", "Late", "lateBtn")), provider.calls)
+
+    def test_batch_missing_element_fails_after_its_timeout(self):
+        import time
+
+        excel = self.desktop.connect("Excel")
+        started = time.monotonic()
+        result = excel.batch(
+            [{"action": "click_element", "locator": {"name": "Nope"}, "timeout": 0.2}]
+        )
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(result["results"][0]["error_code"], "not_found")
+        no_wait = excel.batch(
+            [{"action": "click_element", "locator": {"name": "Nope"}}], auto_wait=0
+        )
+        self.assertEqual(no_wait["status"], "failed")
+
+    def test_batch_waits_for_enabled(self):
+        import threading
+
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        provider.save_enabled = False
+        ref = excel.find(role="button", name="Save").element.ref
+        disabled = excel.batch([{"action": "click_element", "ref": ref, "timeout": 0.2}])
+        self.assertEqual(disabled["results"][0]["error_code"], "disabled")
+        self.assertNotIn(("click_element", ("button", "Save", "FileSave")), provider.calls)
+        threading.Timer(0.2, lambda: setattr(provider, "save_enabled", True)).start()
+        enabled = excel.batch([{"action": "click_element", "ref": ref}])
+        self.assertEqual(enabled["status"], "success", enabled)
+        # get_value does not need an enabled target.
+        provider.save_enabled = False
+        value = excel.batch([{"action": "get_value", "ref": ref, "timeout": 0}])
+        self.assertEqual(value["status"], "success", value)
+
+    def test_batch_without_capture_reuse_reads_enabled_live(self):
+        # Snapshot says enabled; the control is disabled now: wait, don't click.
+        provider = self.desktop.provider
+        excel = self.desktop.connect("Excel")
+        ref = excel.find(role="button", name="Save").element.ref
+
+        def read_element(el):
+            live = provider.capture_tree(el.window_id).elements
+            return next(e for e in live if e.identity == el.identity)
+
+        provider.read_element = read_element
+        provider.save_enabled = False
+        result = excel.batch(
+            [{"action": "click_element", "ref": ref, "timeout": 0.2}], capture_reuse=False
+        )
+        self.assertEqual(result["results"][0]["error_code"], "disabled", result)
+        self.assertNotIn(("click_element", ("button", "Save", "FileSave")), provider.calls)
+
+    def test_batch_checks_report_actual(self):
+        excel = self.desktop.connect("Excel")
+        ref = excel.find(role="checkbox", name="Gridlines").element.ref
+        result = excel.batch(
+            [
+                {"action": "verify_state", "ref": ref, "state": "checked"},
+                {"action": "toggle", "ref": ref, "verify": "state", "expected": "indeterminate"},
+            ],
+            on_error="continue",
+        )
+        first, second = result["results"]
+        self.assertEqual((first["verified"], first["actual"]), (False, ["unchecked"]))
+        self.assertEqual(second["verification"]["actual"], ["unchecked"])
+        self.assertEqual(second["status"], "verification_failed")
+
+    def test_batch_auto_scrolls_offscreen_targets(self):
+        excel, handle = self._offscreen_title()
+        result = excel.batch([{"action": "click_element", "ref": handle.element.ref}])
+        self.assertTrue(result["results"][0].get("auto_scrolled"), result)
+        calls = [c[0] for c in self.desktop.provider.calls]
+        self.assertLess(calls.index("scroll_into_view"), calls.index("click_element"))
+
+    def test_batch_optional_step_does_not_stop_the_batch(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {
+                    "action": "click_element",
+                    "locator": {"name": "Cookies"},
+                    "optional": True,
+                    "timeout": 0,
+                },
+                {"action": "click_element", "locator": {"name": "Save"}},
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["failed_steps"], 0)
+        self.assertEqual(result["results"][0]["status"], "optional_failed")
+        self.assertEqual(result["results"][1]["status"], "success")
+        bad = excel._validate_batch_steps(
+            [{"action": "click_element", "locator": {"name": "x"}, "optional": "yes"}]
+        )
+        self.assertTrue(any("'optional' must be" in e for e in bad))
+
+    def test_batch_slow_step_is_a_warning_not_a_failure(self):
+        import time
+
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        real = provider.click_element
+
+        def slow(el):
+            time.sleep(0.15)
+            real(el)
+
+        provider.click_element = slow
+        result = excel.batch(
+            [
+                {"action": "click_element", "locator": {"name": "Save"}},
+                {"action": "click_element", "locator": {"name": "Undo"}},
+            ],
+            step_timeout=0.1,
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertIn("longer than step_timeout", result["results"][0]["warning"])
+        self.assertEqual(len(result["results"]), 2)
+
+    def test_batch_observe_options(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch([{"action": "observe", "format": "outline", "interactive_only": True}])
+        step = result["results"][0]
+        self.assertNotIn("elements", step)
+        self.assertIn('button "Save" [', step["outline"])
+        self.assertIn("snapshot_id", step)
+        bad = excel._validate_batch_steps([{"action": "observe", "format": "yaml"}])
+        self.assertTrue(any("format must be" in e for e in bad))
+
+    # ── cancellation and error codes ────────────────────────────────
+
+    def test_cancel_event_stops_waits_and_batches(self):
+        import threading
+
+        from python_computer_use.providers.base import OperationCancelled
+
+        excel = self.desktop.connect("Excel")
+        self.desktop.cancel_event = threading.Event()
+        self.desktop.cancel_event.set()
+        with self.assertRaises(OperationCancelled):
+            excel.wait_for_active(timeout=5, interval=0.01)
+        with self.assertRaises(OperationCancelled):
+            excel.batch([{"action": "wait_for_active", "timeout": 5}], verify_focus=False)
+        self.desktop.cancel_event = None
+        self.assertFalse(excel.wait_for_active(timeout=0.02, interval=0.01))
+
+    def test_error_codes(self):
+        from python_computer_use.core.errors import describe, error_code
+        from python_computer_use.providers.base import (
+            AmbiguousElementError,
+            OperationCancelled,
+            SearchCapError,
+            WaitTimeout,
+        )
+
+        cases = {
+            "stale_ref": StaleRefError("x"),
+            "ambiguous": AmbiguousElementError("x"),
+            "search_cap": SearchCapError("x"),
+            "not_found": ElementNotFoundError("x"),
+            "unknown_window": WindowNotFoundError("x"),
+            "timeout": WaitTimeout("x"),
+            "cancelled": OperationCancelled("x"),
+            "invalid_argument": ValueError("x"),
+            "unsupported": NotImplementedError("x"),
+            "provider_error": ProviderError("x"),
+            "internal": RuntimeError("x"),
+        }
+        for code, exc in cases.items():
+            self.assertEqual(error_code(exc), code, code)
+        self.assertEqual(error_code(LookupError("Ambiguous locator: 2")), "ambiguous")
+        self.assertEqual(error_code(LookupError("No element matching")), "not_found")
+        self.assertEqual(describe(RuntimeError("boom")), "[internal] RuntimeError: boom")
+
+    # ── mouse delivery method ───────────────────────────────────────
+
+    def test_mouse_actions_default_to_real_input(self):
+        d, provider = self.desktop, self.desktop.provider
+        d.click(1, 2)
+        d.double_click(1, 2)
+        d.right_click(1, 2)
+        d.scroll(1, 2, dy=1)
+        d.drag(Point(1, 2), Point(3, 4))
+        self.assertEqual(provider.mouse_methods, ["input"] * 5)
+
+    def test_mouse_method_is_passed_through_and_validated(self):
+        d, provider = self.desktop, self.desktop.provider
+        d.click(1, 2, method="message")
+        self.assertEqual(provider.mouse_methods, ["message"])
+        with self.assertRaises(ValueError):
+            d.click(1, 2, method="post")
+        self.assertEqual(len(provider.mouse_methods), 1)
+
+    def test_batch_mouse_method(self):
+        notepad = self.desktop.connect("Notepad")
+        provider = self.desktop.provider
+        result = notepad.batch(
+            [
+                {"action": "click", "x": 1, "y": 2, "method": "message"},
+                {"action": "drag", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(provider.mouse_methods, ["message", "input"])
+        bad = notepad.batch([{"action": "click", "x": 1, "y": 2, "method": "post"}])
+        self.assertTrue(any("method must be one of" in e for e in bad["validation_errors"]))
+        self.assertIn(
+            "unknown key 'method'",
+            " ".join(
+                notepad._validate_batch_steps(
+                    [{"action": "type_text", "text": "a", "method": "input"}]
+                )
+            ),
+        )
+
+    # ── scroll into view ────────────────────────────────────────────
+
+    def _offscreen_title(self):
+        provider = self.desktop.provider
+        provider.show_offscreen = True
+        for e in provider.tree["w2"]:
+            if e.identity == ("edit", "Title", "edtTitle"):
+                e.offscreen = True
+        excel = self.desktop.connect("Excel")
+        return excel, excel.find(role="edit", automation_id="edtTitle")
+
+    def test_scroll_into_view_is_verified(self):
+        excel, handle = self._offscreen_title()
+        self.assertTrue(handle.element.offscreen)
+        result = excel.verified_element_action("scroll_into_view", handle)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["verification"]["performed"])
+        self.assertIn(
+            ("scroll_into_view", ("edit", "Title", "edtTitle")), self.desktop.provider.calls
+        )
+
+    def test_scroll_into_view_reports_still_offscreen(self):
+        excel, handle = self._offscreen_title()
+        self.desktop.provider.scroll_into_view = lambda el: None  # no effect
+        result = excel.verified_element_action("scroll_into_view", handle)
+        self.assertFalse(result["ok"])
+        self.assertIn("still offscreen", result["verification"]["detail"])
+
+    def test_batch_scroll_into_view(self):
+        excel, handle = self._offscreen_title()
+        result = excel.batch(
+            [{"action": "scroll_into_view", "ref": handle.element.ref, "verify": "visible"}]
+        )
+        self.assertEqual(result["status"], "success", result)
+
+    def test_offscreen_ref_resolves_without_read_element(self):
+        # Fallback walks skip offscreen elements unless the ref itself was offscreen.
+        provider = self.desktop.provider
+        for e in provider.tree["w2"]:
+            if e.identity == ("edit", "Title", "edtTitle"):
+                e.offscreen = True
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", automation_id="edtTitle", include_offscreen=True)
+        self.assertFalse(excel.verify_visible(handle))
+        result = excel.verified_element_action("scroll_into_view", handle)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["verification"]["performed"])
+        batch = excel.batch(
+            [{"action": "scroll_into_view", "ref": handle.element.ref, "verify": "visible"}]
+        )
+        self.assertEqual(batch["status"], "success", batch)
+
+    def test_onscreen_ref_walk_still_skips_offscreen(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="button", name="Save")
+        self.desktop.provider.capture_kwargs.clear()
+        excel.verify_visible(handle)
+        self.assertFalse(self.desktop.provider.capture_kwargs[0]["include_offscreen"])
+
+    def test_scroll_into_view_unsupported_is_a_provider_error(self):
+        desktop = Desktop(NoScrollProvider())
+        handle = desktop.connect("Excel").find(role="edit", automation_id="edtTitle")
+        with self.assertRaisesRegex(ProviderError, "cannot scroll elements into view"):
+            handle.scroll_into_view()
+
+    # ── outline view ────────────────────────────────────────────────
+
+    def test_observe_outline(self):
+        excel = self.desktop.connect("Excel")
+        obs = excel.observe(format="outline")
+        self.assertNotIn("elements", obs)
+        lines = obs["outline"].split("\n")
+        self.assertRegex(lines[0], r'^window "Excel" \[e\d+\]$')
+        self.assertTrue(lines[1].startswith('  button "Save" ['))
+        self.assertIn("aid=FileSave", lines[1])
+        self.assertTrue(any(line.endswith("aid=chkGrid unchecked") for line in lines))
+        self.assertEqual(obs["element_count"], 5)
+
+    def test_observe_interactive_only_registers_every_element(self):
+        provider = self.desktop.provider
+        provider.tree["w2"].append(
+            Element(
+                "x", "text", "Label", "", True, Rect(0, 0, 9, 9), None, "w2", ("text", "Label", "")
+            )
+        )
+        excel = self.desktop.connect("Excel")
+        obs = excel.observe(interactive_only=True)
+        roles = [e["role"] for e in obs["elements"]]
+        self.assertNotIn("text", roles)
+        self.assertEqual(roles[0], "window")
+        self.assertEqual(obs["element_count"], len(roles))
+        snap = self.desktop.state.get_snapshot(obs["snapshot_id"])
+        self.assertIn("text", [e.role for e in snap.elements])
+
+    def test_observe_rejects_unknown_format(self):
+        with self.assertRaises(ValueError):
+            self.desktop.connect("Excel").observe(format="yaml")
 
     def test_batch_non_dict_step_safe(self):
         notepad = self.desktop.connect("Notepad")
@@ -2516,6 +2963,43 @@ class CoreTests(unittest.TestCase):
 class MonitorGeometryTests(unittest.TestCase):
     LEFT = Monitor(Rect(0, 0, 1920, 1080), True, "left")
     RIGHT = Monitor(Rect(1920, 0, 1920, 1080), False, "right")
+
+    def test_screenshot_to_desktop(self):
+        shot = Screenshot(b"", Rect(100, 50, 1000, 500), scale=0.5)
+        self.assertEqual(shot.to_desktop(0, 0), Point(101, 51))
+        self.assertEqual(shot.to_desktop(250, 100), Point(601, 251))
+        self.assertEqual(shot.to_desktop(499, 249), Point(1099, 549))
+        native = Screenshot(b"", Rect(-1920, 0, 1920, 1080))
+        self.assertEqual(native.to_desktop(7, 9), Point(-1913, 9))
+        for x, y in ((500, 0), (0, 250), (-1, 0)):
+            with self.assertRaises(ValueError):
+                shot.to_desktop(x, y)
+
+    def test_input_axis_maps_first_and_last_pixel(self):
+        # Virtual desktop spanning a left monitor at -1920 and the primary.
+        self.assertEqual(input_axis(-1920, -1920, 3840), 0)
+        self.assertEqual(input_axis(1919, -1920, 3840), 65535)
+        self.assertEqual(input_axis(0, -1920, 3840), round(1920 * 65535 / 3839))
+        # Round trip lands on the same pixel.
+        for x in (-1920, -1, 0, 1, 777, 1919):
+            n = input_axis(x, -1920, 3840)
+            self.assertEqual(round(n * 3839 / 65535) - 1920, x)
+
+    def test_pack_point_keeps_negative_words(self):
+        self.assertEqual(pack_point(5, 7), 0x0007_0005)
+        self.assertEqual(pack_point(-1, -2), 0xFFFE_FFFF)
+        lparam = pack_point(-300, 40)
+
+        # Windows reads them back with GET_X/Y_LPARAM (signed 16-bit words).
+        def signed(word):
+            return word - 0x10000 if word & 0x8000 else word
+
+        self.assertEqual((signed(lparam & 0xFFFF), signed(lparam >> 16)), (-300, 40))
+
+    def test_input_axis_clamps_and_handles_degenerate_sizes(self):
+        self.assertEqual(input_axis(-5000, 0, 1920), 0)
+        self.assertEqual(input_axis(5000, 0, 1920), 65535)
+        self.assertEqual(input_axis(0, 0, 1), 0)
 
     def test_overlap_area(self):
         self.assertEqual(overlap_area(Rect(0, 0, 100, 100), Rect(50, 50, 100, 100)), 2500)

@@ -167,3 +167,13 @@ class Screenshot:
     @property
     def image_height(self) -> int:
         return max(1, round(self.rect.height * self.scale))
+
+    def to_desktop(self, x: int, y: int) -> Point:
+        """Map a pixel of the (possibly downscaled) image to desktop coordinates."""
+        if not (0 <= x < self.image_width and 0 <= y < self.image_height):
+            raise ValueError(
+                f"({x}, {y}) is outside the {self.image_width}x{self.image_height} image"
+            )
+        dx = min(self.rect.width - 1, int((x + 0.5) / self.scale))
+        dy = min(self.rect.height - 1, int((y + 0.5) / self.scale))
+        return Point(self.rect.left + dx, self.rect.top + dy)

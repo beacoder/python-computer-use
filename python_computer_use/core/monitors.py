@@ -83,3 +83,18 @@ def monitor_away_from(
             m.rect.top,
         ),
     )
+
+
+def input_axis(value: int, origin: int, size: int) -> int:
+    """Map a virtual-desktop pixel to absolute mouse input (0..65535), clamped.
+
+    0 is the first pixel and 65535 the last, hence the division by size - 1.
+    """
+    if size <= 1:
+        return 0
+    return max(0, min(65535, round((value - origin) * 65535 / (size - 1))))
+
+
+def pack_point(x: int, y: int) -> int:
+    """Pack a point into a Win32 LPARAM: two 16-bit words, negative values kept."""
+    return ((y & 0xFFFF) << 16) | (x & 0xFFFF)

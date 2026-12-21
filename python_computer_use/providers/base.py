@@ -28,6 +28,18 @@ class StaleRefError(ProviderError):
     pass
 
 
+class ElementDisabledError(ProviderError):
+    """The element stayed disabled, so the action was not attempted."""
+
+
+class WindowNotFoundError(ElementNotFoundError):
+    """The window_id is unknown, or its window is closed or hidden."""
+
+
+class OperationCancelled(Exception):
+    """The caller cancelled a running call. Not a ProviderError, so waits don't swallow it."""
+
+
 class SearchCapError(ElementNotFoundError):
     """The element search hit its size/time cap: "not found" is not proven."""
 
@@ -135,6 +147,10 @@ class DesktopProvider(abc.ABC):
     @abc.abstractmethod
     def collapse(self, element: Element) -> None: ...
 
+    def scroll_into_view(self, element: Element) -> None:
+        """Scroll the element into view. Optional: raise NotImplementedError."""
+        raise NotImplementedError
+
     @abc.abstractmethod
     def get_children(self, element: Element) -> list[Element]:
         """Return the direct children of *element* as a flat list.
@@ -181,14 +197,16 @@ class DesktopProvider(abc.ABC):
 
     # --- Input -------------------------------------------------------------
 
-    @abc.abstractmethod
-    def click(self, x: int, y: int, *, button: str = "left") -> None: ...
+    # Mouse ``method``: "input" (real mouse) or "message" (posted, often ignored).
 
     @abc.abstractmethod
-    def double_click(self, x: int, y: int) -> None: ...
+    def click(self, x: int, y: int, *, button: str = "left", method: str = "input") -> None: ...
 
     @abc.abstractmethod
-    def right_click(self, x: int, y: int) -> None:
+    def double_click(self, x: int, y: int, *, method: str = "input") -> None: ...
+
+    @abc.abstractmethod
+    def right_click(self, x: int, y: int, *, method: str = "input") -> None:
         """Right-click at screen coordinates (context menus).
 
         Separate from ``click(button="right")`` so the common case reads
@@ -205,7 +223,9 @@ class DesktopProvider(abc.ABC):
         """
 
     @abc.abstractmethod
-    def drag(self, start: Point, end: Point, *, button: str = "left") -> None: ...
+    def drag(
+        self, start: Point, end: Point, *, button: str = "left", method: str = "input"
+    ) -> None: ...
 
     @abc.abstractmethod
     def type_text(self, text: str) -> str:
@@ -297,6 +317,13 @@ class DesktopProvider(abc.ABC):
         """
         raise NotImplementedError
 
+    def restored_rect(self, window_id: str) -> Rect:
+        """The window's restored rect (differs from the live one when min/maximized).
+
+        Optional capability: raise NotImplementedError and callers use the live rect.
+        """
+        raise NotImplementedError
+
     def terminal_window_id(self) -> str | None:
         """The window of the terminal/IDE hosting this process, or None.
 
@@ -307,7 +334,9 @@ class DesktopProvider(abc.ABC):
         return None
 
     @abc.abstractmethod
-    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None: ...
+    def scroll(
+        self, x: int, y: int, *, dx: int = 0, dy: int = 0, method: str = "input"
+    ) -> None: ...
 
     def to_dict(self) -> dict[str, Any]:
         return {"platform": self.platform_name}

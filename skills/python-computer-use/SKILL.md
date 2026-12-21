@@ -32,21 +32,19 @@ Prefer element actions (refs or locators) when the accessibility tree exposes th
 
 ### observe
 
-Choose the observation method based on what the task requires:
-
-- `tree` (default): inspect accessible controls, their hierarchy, and properties.
-- `find`: locate controls by `role` / `name` / `automation_id` (exact match), searched inside the app across the whole window. Returns up to `max_elements` (3000). Much cheaper than `tree`: use it to locate controls.
-- `screenshot`: inspect visual appearance, layout, spatial relationships, or information not exposed by UIA.
-- Combine UIA and screenshots when both structural and visual information are useful.
-
-Available observation methods:
+Use the tree (`find` to locate, `tree` to read) for controls; use a
+screenshot for appearance, layout, or anything UIA doesn't expose.
+Combine them when both matter.
 
 - `tree` (default): pruned tree (depth 8, 500 elements) with
   `snapshot_id` and element refs. `truncated: true` means part of the
-  UI was not walked: use `find`.
-- `find`: elements matching `role` / `name` / `automation_id` (exact
-  match), searched inside the app across the whole window; returns up to
-  `max_elements` (3000). Much cheaper than `tree`: use it to locate controls.
+  UI was not walked: use `find`. Pass `format="outline"` for one text
+  line per element (about 4x smaller) and `interactive_only=true` to keep
+  only actionable controls.
+- `find`: `{snapshot_id, count, truncated, elements}` matching `role` /
+  `name` / `automation_id` (exact match) across the whole window, up to
+  `max_elements` (3000). `truncated: true` means matches may be missing.
+  Much cheaper than `tree`: use it to locate controls.
 - `children`: direct children of `ref`. `info`: the stored record for
   `ref` (not re-read).
 - Element fields that are empty (`automation_id`, `value`, `states`,
@@ -56,18 +54,23 @@ Available observation methods:
   1600px wide; regions stay at full resolution, so crop to read small
   text. `image_format` `png`/`jpeg`, `quality`.
 - Coordinates are physical screen pixels (negative left of the primary
-  monitor). Image point → screen: `source.left + x / scale`,
-  `source.top + y / scale` (from the image metadata).
+  monitor). To click what you see in a screenshot, pass its image
+  pixels with `coordinate_space="image"` and the screenshot's `image_id`
+  (from its metadata); the response reports the `desktop_coordinates`
+  it used.
 
 ### act
 
-One action per call. Element actions need `window_id` + `ref`:
+One action per call. Element actions need `window_id` + `ref`; they wait
+up to `timeout` (5s) for a disabled target and scroll offscreen ones into
+view:
 
 | Action | Built-in check (`ok=false` if it fails) |
 |---|---|
 | `set_value` | value read back equals `value` |
 | `toggle` | toggle state changed |
 | `select` / `expand` / `collapse` | element reports selected / expanded / collapsed |
+| `scroll_into_view` | element is no longer offscreen |
 | `click_element` | none (`performed: false`): verify the effect yourself |
 | `get_value` | returns `value` |
 
@@ -84,9 +87,9 @@ Input actions go to the focused window: `type_text`, `keypress`
 - `type_text` reads the focused control back when it exposes a value:
   every typed line must appear in the changed text. `\n` = Enter,
   `\t` = Tab. Markdown list continuation is handled (no `- - item`).
-- Other input actions have no check beyond focus. Some apps ignore
-  posted mouse clicks: if a click has no visible effect, use an
-  element action or keyboard instead of repeating it.
+- Other input actions have no check beyond focus. Mouse actions use
+  real input by default (`method="input"`, moves the cursor);
+  `method="message"` keeps the cursor still, but many apps ignore it.
 
 ### batch
 
@@ -98,8 +101,7 @@ JSON array:
   {"action": "set_value", "locator": {"automation_id": "edtTitle"},
    "value": "Q3 report", "verify": "value", "expected": "Q3 report"},
   {"action": "click_element", "locator": {"role": "button", "name": "Save"}},
-  {"action": "wait_for_element", "role": "button", "name": "OK", "timeout": 5, "as": "ok"},
-  {"action": "click_element", "ref": "$ok"},
+  {"action": "click_element", "locator": {"role": "button", "name": "OK"}, "as": "ok"},
   {"action": "wait_for_hidden", "ref": "$ok"}
 ]
 ```
@@ -111,6 +113,9 @@ JSON array:
 - **Targeting.** `ref`, or a `locator` (`role` / `name` /
   `automation_id`, exact and unique) resolved when the step runs.
   Locators need no prior `observe` and keep working after re-renders.
+  Element steps wait for their target to exist and be enabled
+  (`auto_wait`, 5s; per step `timeout`) and scroll it into view, so a
+  `wait_for_element` before them is rarely needed.
   For UI that appears mid-batch, name it with `as` (element actions,
   `wait_for_element`) and use `ref: "$name"` later.
 - **Check each effect in the batch.** `set_value` + `verify: "value"`;
@@ -121,7 +126,10 @@ JSON array:
 - **Options.** Per step: `verify` on element actions and
   `wait_for_element` (`value` / `state` / `visible`, value or state name
   in `expected`), `timeout` / `interval` on waits,
-  `settle` on `wait_for_stable`, `id` (echoed). Per batch:
+  `settle` on `wait_for_stable`, `id` (echoed), `optional: true` (a
+  failure becomes `optional_failed` and the batch goes on: use it with
+  `timeout: 0` for dialogs that only sometimes appear), `format:
+  "outline"` / `interactive_only` on `observe`. Per batch:
   `step_timeout` (10s), `batch_timeout` (60s; raise for long batches),
   `on_error` (`stop` default; `abort` also marks the rest `skipped`;
   `continue` only for independent steps).
@@ -156,8 +164,11 @@ JSON array:
 so they survive redraws but go stale when the element is removed or
 renamed. Use `locator` steps for elements that come and go.
 
-**Owner-drawn UI** (no useful tree): screenshot, compute coordinates
-(see observe), `click` / `type_text`, screenshot again to confirm.
+**Owner-drawn UI** (no useful tree): screenshot, `click` with
+`coordinate_space="image"` + `image_id` / `type_text`, screenshot again to confirm.
+
+**Offscreen elements** (`offscreen: true`): `scroll_into_view` first;
+if the element has no scroll support, `scroll` its container.
 
 **Repetitive tasks** (N similar forms): do the first iteration with
 `act` / `observe` / `verify` to learn each control's `automation_id` or
@@ -178,14 +189,16 @@ after one item.
 
 ## Recovery and safety
 
-- `Unknown window_id` → `list_windows`.
-- `StaleRefError` → re-observe; never retry the old ref.
-- `AmbiguousElementError` / "Ambiguous locator" → several identical
-  controls: re-observe and use the ref of the one you mean, or add
-  `automation_id` to the locator.
-- `not found within the search cap` → the element is too deep to act
-  on by ref: use the keyboard, or `click` at the center of its `rect`.
-- Focus refused → read `foreground`, re-activate the target.
+Errors start with a code (`[stale_ref] ...`, batch steps: `error_code`)
+and end with `Next:`, the suggested recovery.
+
+- `unknown_window` → `list_windows`.
+- `stale_ref` → re-observe; never retry the old ref.
+- `ambiguous` → several identical controls: re-observe and use the ref
+  of the one you mean, or add `automation_id` to the locator.
+- `search_cap` → the element is too deep to act on by ref: use the
+  keyboard, or `click` at the center of its `rect`.
+- `not_foreground` → read `foreground`, re-activate the target.
 - Non-idempotent actions (send, submit, delete, purchase): confirm
   whether it already happened before trying again.
 - Never close apps, discard documents or click destructive buttons

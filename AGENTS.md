@@ -1,152 +1,137 @@
 # AGENTS.md
 
-Desktop automation engine ("Playwright for Desktop"): Python library + MCP
-server + CLI. Windows is the only implemented provider; core logic is
-platform-independent.
+Desktop automation engine ("Playwright for Desktop"): Python library, MCP
+server and CLI. Windows is the only provider; the core is platform-independent.
 
 ## Commands
 
-The product targets Windows, but the core + MCP tests run on any platform.
-Use the venv layout of your platform (`venv\Scripts\` on Windows,
-`venv/bin/` on POSIX). The `Makefile` hardcodes `BIN := bin`, so it only
-works with a POSIX venv — CI does not use it.
+Core and MCP tests run on any platform. Use `venv\Scripts\` on Windows,
+`venv/bin/` on POSIX. The `Makefile` assumes a POSIX venv; CI doesn't use it.
 
 ```bash
 python -m venv venv
-venv\Scripts\pip install -e ".[dev]"           # POSIX: venv/bin/pip
-                                               # dev = ruff/pyright/coverage/pytest
+venv\Scripts\pip install -e ".[dev]"     # ruff, pyright, coverage, pytest
 
 venv\Scripts\python -m unittest discover -t . -s tests -v   # NOT pytest
 ruff check . && ruff format --check .
-pyright                                                     # blocking gate
+pyright                                   # blocking; needs ./venv
 coverage run -m unittest discover -t . -s tests -v && coverage report
 ```
 
-Run a single test:
-`venv\Scripts\python -m unittest tests.test_core.CoreTests.test_list_and_connect -v`
+Single test: `venv\Scripts\python -m unittest tests.test_core.CoreTests.test_list_and_connect -v`
 
-`pyright` reads `venvPath = "."` / `venv = "venv"` from pyproject, so the
-venv must exist at `./venv` or it cannot resolve imports.
+On non-Windows hosts run `pyright --pythonplatform Windows`; the default
+reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 
 ## Architecture
 
-- `python_computer_use/core/` — platform-independent: `Desktop`/`Window`/
-  `ElementHandle` (desktop.py), `Locator`, `StateManager`, data types,
-  monitor placement (monitors.py: pure geometry — `monitor_for`,
-  `placement`, `monitor_away_from`), key names/chord parsing (keys.py).
+- `core/`: `Desktop`/`Window`/`ElementHandle` (desktop.py), `Locator`,
+  `StateManager`, types, monitor geometry (monitors.py), keys (keys.py).
   Never touches OS APIs.
-- `python_computer_use/providers/base.py` — `DesktopProvider` ABC + exceptions
-  (`ProviderError`, `ElementNotFoundError`, `StaleRefError`, `WaitTimeout`)
-  + `retry()` helper. New platforms implement this ABC.
-- `python_computer_use/providers/windows.py` — the only real provider (UIA via
-  comtypes + SendInput). Imports `ctypes.WinDLL` at module scope, so it
-  raises `AttributeError` on import on non-Windows hosts — never import it
-  unconditionally; go through `create_provider()`.
-- `python_computer_use/mcp/server.py` — stdio MCP server, 8 tools (3 window
-  management + 5 agent-facing: observe/act/batch/wait/verify), one lazily
-  created global `Desktop`.
-- `python_computer_use/cli.py` — argparse CLI, entry point `python-computer-use`.
+- `providers/base.py`: `DesktopProvider` ABC, exceptions, `retry()`.
+- `providers/windows.py`: UIA (comtypes) + SendInput. Fails on import off
+  Windows; always go through `create_provider()`.
+- `mcp/server.py`: stdio server, 8 tools (3 window + observe/act/batch/wait/
+  verify), one lazy global `Desktop`.
+- `cli.py`: argparse CLI, entry point `python-computer-use`.
 
 ## Conventions & gotchas
 
-- **Tests use stdlib `unittest`**, not pytest (pytest is in dev deps but CI
-  and the `Makefile` both run `unittest discover`).
-  `tests/test_windows_provider.py` is `@unittest.skipUnless(IS_WINDOWS, ...)`
-  — it drives a real Notepad window, so it is skipped on non-Windows
-  (11 skips on Linux).
-- **Coverage gate is 90%** (`fail_under` in pyproject) and deliberately
-  omits `providers/windows.py`, `cli.py`, `__main__.py` — the gate measures
-  core + MCP only. Don't lower it to make a change pass.
-- **mcp is v2**: import `from mcp.server.mcpserver import MCPServer` (not the
-  v1 `mcp.server.Server` API). Constraint is `mcp>=2.0,<3`.
-- **mss>=10.2** is required for the `mss.MSS` class; the old `mss.mss()`
-  factory is deprecated.
-- **Screenshot semantics**: `screenshot()` = entire virtual desktop (mss
-  `monitors[0]`, NOT `monitors[1]` which is only the primary monitor),
-  `Window.screenshot()` = the window's live rect, `screenshot_region(rect)`
-  = arbitrary region. All coordinates are virtual-desktop space (0,0 =
-  primary monitor top-left; negative for left monitors) in physical pixels
-  (process is Per-Monitor-V2 DPI aware). See the docstring on
-  `DesktopProvider.screenshot` for the canonical convention.
-  Optional `max_width` (0 = native), `image_format` (`png`|`jpeg`) and
-  `quality` control the encoded image; `Screenshot.scale` reports the ratio
-  and `Screenshot.rect` stays in virtual-desktop space. The MCP `observe`
-  tool caps full-desktop/window captures at 1600px wide by default and
-  leaves `screenshot_region` unscaled (crop, don't downscale, to read text).
-- **Multi-monitor placement**: `Desktop.move_to_free_monitor(window_id)`
-  (called from `Window.activate(prefer_free_monitor=True)` and the MCP
-  `activate_window` tool) moves a window off the monitor the terminal is on
-  so the user can watch the automation. Optional provider capabilities
-  `list_monitors` / `move_window` / `terminal_window_id` (implemented by the
-  Windows provider only; base defaults raise NotImplementedError / None and
-  the core treats that as "no relocation"). Terminal detection order:
-  console window (GetConsoleWindow → owner for Windows Terminal's
-  PseudoConsoleWindow), ancestor-process windows (terminal window class >
-  nearest ancestor > largest), then the foreground window if its process is
-  a known terminal/IDE host (`_TERMINAL_HOSTS`). A window the user already
-  placed on a monitor without the terminal is never moved; a refused or
-  not-landing move is retried once, then reported as `monitor.moved=false`
-  while activation still proceeds.
-- **Element ref lifecycle**: `observe()`/`find()` register elements in a
-  `StateManager` snapshot; every `ElementHandle` action re-resolves the ref
-  and raises `StaleRefError` if gone. Providers may implement the optional
-  `read_element` / `find_elements` (Windows: UIA FindAll inside the target
-  process); the core uses them instead of tree walks and falls back to
-  walking when they raise `NotImplementedError` (`Desktop._fast`).
-  Otherwise resolution walks a fresh tree. Among identical
-  controls the original RuntimeId wins (otherwise `AmbiguousElementError`);
-  when the default 8/500 walk is truncated, resolution retries at the
-  find-level 20/3000 budget (`DEEP_MAX_*`). Batched elements
-  (e.g. from `get_children`) must be registered in ONE snapshot, not one per
-  element (the snapshot history is bounded, so per-element snapshots evict
-  useful history fast). Ref lookup is O(1) via a ref index; snapshots expire
-  automatically (age + count) on every `new_snapshot`.
-- **Click focus verification**: `verified_element_action("click_element")`
-  on an editable target (value pattern) checks via the optional provider
-  capability `focus_contains(element)` (Windows: `GetFocusedElement` +
-  RawViewWalker parent walk comparing `GetRuntimeId()`, capped at 64
-  levels) that keyboard focus landed on the element or a descendant — a
-  click that fails to transfer focus is `ok=false` instead of a silent
-  false success. `None` from the provider = "unverified" (ok stays true,
-  `performed: false`). Batch steps can request the same check with
-  `verify: "focus"` (click_element only), and the MCP `verify` tool
-  supports `check="focus"`. NOTE: UIA nodes expose RuntimeId via
-  `GetRuntimeId()`, NOT `CurrentRuntimeId` (that attribute does not exist;
-  `_element_props` used to read it inside a suppress and silently stored
-  empty runtime ids for uncached nodes).
-- **UIA control-type table must match the real ids** (`providers/windows.py:
-  UIA_CONTROL_TYPE_NAMES` — Edit = 50004, ListItem = 50007, Text = 50020,
-  Document = 50030, ...); a shifted entry renames every role an agent
-  filters on. `find()`/`find_all()` take `max_depth`/`max_elements` (MCP
-  `observe mode='find'` defaults to 20/3000 — deeper than `mode='tree'`)
-  because browser pages bury their fields below the window chrome.
-- **Text input**: `type_text` maps `\n` to Enter and `\t` to Tab (never rely
-  on `KEYEVENTF_UNICODE` for control characters) and paces lines 20ms. It
-  returns the text ACTUALLY typed: the Windows provider detects markdown
-  list auto-continuation (Enter on a `- item` line inserts a fresh `- `)
-  via `focused_control()` and strips the typed line's own marker
-  (`core.desktop.strip_auto_list_marker`), so readback compares against the
-  adapted text. `Desktop.type_text_with_readback()` compares the focused
-  control's value before/after when it has a value pattern and retries the
-  after-read up to 3×150ms when the only complaint is "unchanged"/"missing"
-  (UIA CurrentValue lags the last keystroke); real failures (focus moved,
-  control gone) are not retried. `DesktopProvider.focused_control()` is an
-  optional (non-abstract) capability; `focus_snapshot()` folds it in as
-  `focused` and the MCP `act`/`batch` responses report it under `delivered_to`.
-- **MCP payloads** are compact JSON; empty optional element fields are
-  dropped (`_slim` in `mcp/server.py`).
-- **MCP timing**: every dict-shaped tool payload (and batch step) carries
-  `elapsed_ms` via the `@_timed` decorator in `mcp/server.py`; list-shaped
-  payloads are left untouched.
-- **CI runs on `windows-latest`** for all jobs (lint, typecheck, tests,
-  wheel build, pip-audit). The wheel smoke test installs the built wheel in a
-  clean venv and runs from a neutral directory so the source tree doesn't
-  shadow it.
-- **pip-audit** is strict; if you need to accept an unfixable CVE, create
-  `.pip-audit-known-vulnerabilities` (one ID per line, `#` comments) — CI
-  reads it if present.
-- **Release** is automated: publishing a GitHub release triggers
-  `release.yml` which builds and publishes to PyPI.
-- Python >= 3.11; ruff line-length 100, E501 ignored (formatter owns it).
-- macOS/Linux providers are Phase 5 — `create_provider()` raises
-  `ProviderError` for them; don't advertise them in classifiers.
+- **Tests use `unittest`**, not pytest. `tests/test_windows_provider.py`
+  drives real Notepad and is skipped off Windows (34 skips on Linux).
+- **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `cli.py`,
+  `__main__.py` omitted). Don't lower it.
+- **mcp v2**: `from mcp.server.mcpserver import MCPServer`; pinned `>=2.0,<3`.
+- **mss>=10.2** for `mss.MSS` (`mss.mss()` is deprecated).
+- **Coordinates** are virtual-desktop physical pixels (0,0 = primary
+  top-left, negative left of it; process is Per-Monitor-V2 DPI aware). See
+  `DesktopProvider.screenshot`.
+- **Screenshots**: `screenshot()` = whole virtual desktop (mss `monitors[0]`,
+  not `[1]`), `Window.screenshot()` = live window rect, region = any rect.
+  `max_width`/`image_format`/`quality` control encoding; `rect` stays in
+  desktop space, `scale` gives the ratio. MCP caps desktop/window captures
+  at 1600px; regions stay native (crop to read text).
+- **Monitor placement**: `Desktop.move_to_free_monitor` (used by
+  `activate(prefer_free_monitor=True)` and MCP `activate_window`) moves a
+  window off the terminal's monitor.
+  - Optional capabilities: `list_monitors`, `move_window`,
+    `terminal_window_id`, `restored_rect`. If unsupported, nothing moves.
+  - Terminal lookup order: console window (owner for Windows Terminal), then
+    ancestor-process windows, then the foreground window if it's a known
+    host (`_TERMINAL_HOSTS`).
+  - Windows already off the terminal's monitor, or on no monitor, stay put.
+  - Sizing uses the restored rect: the live one is 160x28 at -32000 when
+    minimized and monitor-sized when maximized.
+  - A failed move is retried once, then reported as `monitor.moved=false`;
+    activation still proceeds.
+- **Element refs**: `observe()`/`find()` register elements in a snapshot;
+  every action re-resolves the ref (`StaleRefError` if gone).
+  - Optional `read_element`/`find_elements` (UIA FindAll) replace tree
+    walks; `NotImplementedError` falls back to walking (`Desktop._fast`).
+  - Among identical controls the original RuntimeId wins, else
+    `AmbiguousElementError`. A truncated 8/500 walk retries at 20/3000
+    (`DEEP_MAX_*`).
+  - Tree-walk fallbacks include offscreen elements only for offscreen refs.
+  - Register a batch of elements in ONE snapshot; history is bounded
+    (count + age) and per-element snapshots evict it.
+- **RuntimeId** comes from `GetRuntimeId()`; `CurrentRuntimeId` doesn't exist.
+- **Click focus check**: `click_element` on an editable target verifies
+  focus via optional `focus_contains` (ControlViewWalker parent walk, max
+  64 levels); failure → `ok=false`, `None` → unverified. Also batch
+  `verify: "focus"` and MCP `verify check="focus"`.
+- **UIA control-type ids** (`UIA_CONTROL_TYPE_NAMES`) must match the real
+  ones (Edit 50004, ListItem 50007, Text 50020, Document 50030); a shift
+  renames every role. MCP `find` defaults to 20/3000, deeper than `tree`.
+- **Cached reads everywhere**: `capture_tree`, `read_element` and
+  `get_children` use the UIA cache request. Uncached reads apply LabeledBy
+  to every role, so identities stop matching.
+- **Mouse `method`**: `"input"` (default, SendInput, moves the cursor) or
+  `"message"` (PostMessage, which Chromium/WPF ignore silently). SendInput
+  needs `MOUSEEVENTF_ABSMOVE` (includes VIRTUALDESK, else only the primary
+  monitor is reachable); pixel mapping is `core.monitors.input_axis`. Drags
+  cap at 25 intermediate moves. Posted coordinates use `pack_point`
+  (negative-safe) and `PostMessageW` has typed argtypes.
+- **Image coordinates**: MCP `act coordinate_space="image"` needs the
+  `image_id` every screenshot (observe or batch) returns; the last 16 are
+  kept (`_images`) and mapped via `Screenshot.to_desktop`.
+- **`click_element` fallback** (no pattern) clicks the live rect center
+  only if that point belongs to the target window or a dialog it owns.
+- **Outline**: `observe(format="outline", interactive_only=...)` renders
+  `core/outline.py`; filtered elements are still registered in the snapshot.
+- **Text input**: `type_text` sends `\n` as Enter and `\t` as Tab, 20ms
+  between lines, and returns the text actually typed (it drops a list
+  marker the editor auto-inserted, `strip_auto_list_marker`).
+  `type_text_with_readback` compares the focused value before/after and
+  retries up to 3×150ms only for "unchanged"/"missing". MCP reports the
+  focused control under `delivered_to`.
+- **MCP threading**: all tools run on one worker thread with COM as STA
+  (`_serialized`); parallel calls queue. New tools need `@_serialized`.
+  A cancelled call sets `Desktop.cancel_event`; polling waits use
+  `Desktop._pause` and batches check it per step (`OperationCancelled`).
+- **Errors**: `core/errors.py` maps exceptions to stable codes and hints.
+  MCP errors read `[code] Type: message Next: hint`; batch steps carry
+  `error_code`. CLI exit codes: 1 check failed/timeout, 2 bad arguments,
+  3 not found, 4 other, 130 interrupted.
+- **Tool descriptions** are short contracts; usage guidance lives in
+  `_TOOL_INSTRUCTIONS` and SKILL.md.
+- **Window listings** serialize the `WindowInfo` already returned; re-reading
+  fails if a window closes mid-call.
+- **Batch locators** are validated up front: an object with at least one of
+  role/name/automation_id. `wait_for_element` requires one.
+- **`act` element actions** wait the same way (`Window.await_actionable`,
+  `timeout`); MCP `find` returns `{snapshot_id, count, truncated,
+  elements}`; `verify` uses `Window.check`, which adds `actual` on failure.
+- **Batch element steps** wait for an existing, enabled target
+  (`_actionable`, `auto_wait` / per-step `timeout`) and scroll offscreen
+  targets into view. `optional` failures are `optional_failed`; a step
+  over `step_timeout` that succeeded only gets a `warning`.
+- **MCP payloads**: compact JSON, empty element fields dropped (`_slim`);
+  dict payloads and batch steps carry `elapsed_ms` (`@_timed`).
+- **CI** runs every job on `windows-latest`; the wheel smoke test runs from
+  a neutral directory so the source tree doesn't shadow the wheel.
+- **pip-audit** is strict; accept unfixable CVEs in
+  `.pip-audit-known-vulnerabilities` (one ID per line).
+- **Release**: publishing a GitHub release runs `release.yml` → PyPI.
+- Python >= 3.11; ruff line-length 100, formatter owns line length.
+- macOS/Linux providers are Phase 5: `create_provider()` raises
+  `ProviderError`; don't list them in classifiers.

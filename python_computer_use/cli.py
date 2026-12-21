@@ -4,7 +4,20 @@ import argparse
 import json
 import sys
 
+from python_computer_use.core.errors import describe, error_code
 from python_computer_use.providers.base import WaitTimeout
+
+# Exit codes: 0 ok, 1 check failed or timed out, 2 bad arguments,
+# 3 window/element not found, 4 any other error, 130 interrupted.
+EXIT_CODES = {
+    "timeout": 1,
+    "invalid_argument": 2,
+    "not_found": 3,
+    "unknown_window": 3,
+    "stale_ref": 3,
+    "ambiguous": 3,
+    "search_cap": 3,
+}
 
 
 def _desktop():
@@ -14,18 +27,17 @@ def _desktop():
 
 
 def cmd_windows(_args) -> int:
-    for w in _desktop().list_windows():
-        i = w.info()
+    # Use the enumerated info; re-reading fails if a window closes meanwhile.
+    for i in _desktop().provider.list_windows():
         print(f"{i.window_id}\t{i.is_active}\t{i.process_name}\t{i.title}")
     return 0
 
 
 def cmd_active(_args) -> int:
-    w = _desktop().get_active_window()
-    if w is None:
+    i = _desktop().provider.get_active_window()
+    if i is None:
         print("no active window", file=sys.stderr)
         return 1
-    i = w.info()
     print(json.dumps(_info_dict(i), indent=2))
     return 0
 
@@ -33,7 +45,13 @@ def cmd_active(_args) -> int:
 def cmd_observe(args) -> int:
     d = _desktop()
     w = d.connect(args.title)
-    print(json.dumps(w.observe(max_depth=args.depth, max_elements=args.max), indent=2))
+    obs = w.observe(
+        max_depth=args.depth,
+        max_elements=args.max,
+        interactive_only=args.interactive,
+        format="outline" if args.outline else "json",
+    )
+    print(obs["outline"] if args.outline else json.dumps(obs, indent=2))
     return 0
 
 
@@ -55,7 +73,10 @@ def cmd_screenshot(args) -> int:
     if args.window:
         shot = d.connect(args.window).screenshot(**kw)
     elif args.region:
-        left, top, width, height = (int(v) for v in args.region.split(","))
+        try:
+            left, top, width, height = (int(v) for v in args.region.split(","))
+        except ValueError:
+            raise ValueError(f"--region must be L,T,W,H integers, got {args.region!r}") from None
         from python_computer_use.core.types import Rect
 
         shot = d.screenshot(Rect(left, top, width, height), **kw)
@@ -70,7 +91,7 @@ def cmd_screenshot(args) -> int:
 
 
 def cmd_click(args) -> int:
-    _desktop().click(args.x, args.y, button=args.button)
+    _desktop().click(args.x, args.y, button=args.button, method=args.method)
     return 0
 
 
@@ -90,7 +111,7 @@ def cmd_hotkey(args) -> int:
 
 
 def cmd_right_click(args) -> int:
-    _desktop().right_click(args.x, args.y)
+    _desktop().right_click(args.x, args.y, method=args.method)
     return 0
 
 
@@ -115,6 +136,8 @@ def cmd_element(args) -> int:
         handle.expand()
     elif args.action == "collapse":
         handle.collapse()
+    elif args.action == "scroll-into-view":
+        handle.scroll_into_view()
     elif args.action == "children":
         for kid in handle.children():
             e = kid.element
@@ -161,6 +184,8 @@ def cmd_wait(args) -> int:
 
 
 def cmd_verify(args) -> int:
+    if args.check in ("value", "state") and args.expected is None:
+        raise ValueError(f"verify {args.check} requires --expected")
     d = _desktop()
     w = d.connect(args.title)
     handle = w.find(role=args.role, name=args.name, automation_id=args.aid)
@@ -199,6 +224,9 @@ def _info_dict(i) -> dict:
     }
 
 
+_METHOD_HELP = "input = real mouse (default); message = posted, cursor stays"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python-computer-use")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -210,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("title", help="window title substring")
     sp.add_argument("--depth", type=int, default=8)
     sp.add_argument("--max", type=int, default=500)
+    sp.add_argument("--outline", action="store_true", help="compact indented text view")
+    sp.add_argument("--interactive", action="store_true", help="actionable elements only")
     sp.set_defaults(fn=cmd_observe)
 
     sp = sub.add_parser("find", help="find elements in a window")
@@ -239,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("x", type=int)
     sp.add_argument("y", type=int)
     sp.add_argument("--button", default="left", choices=["left", "right", "middle"])
+    sp.add_argument("--method", default="input", choices=["input", "message"], help=_METHOD_HELP)
     sp.set_defaults(fn=cmd_click)
 
     sp = sub.add_parser("type")
@@ -256,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("right-click", help="right-click at screen coordinates")
     sp.add_argument("x", type=int)
     sp.add_argument("y", type=int)
+    sp.add_argument("--method", default="input", choices=["input", "message"], help=_METHOD_HELP)
     sp.set_defaults(fn=cmd_right_click)
 
     sp = sub.add_parser(
@@ -273,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
             "select",
             "expand",
             "collapse",
+            "scroll-into-view",
             "children",
         ],
     )
@@ -310,7 +343,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("mcp", help="run the MCP server on stdio").set_defaults(fn=cmd_mcp)
 
     args = p.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {describe(exc)}", file=sys.stderr)
+        return EXIT_CODES.get(error_code(exc), 4)
 
 
 if __name__ == "__main__":

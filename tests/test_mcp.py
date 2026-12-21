@@ -38,6 +38,285 @@ class McpServerTests(unittest.TestCase):
 
     # ── Tool surface ─────────────────────────────────────────────────
 
+    def test_list_windows_survives_a_window_closing_mid_call(self):
+        # w2 is enumerated but fails on re-read.
+        self.desktop.provider.window_gone = True
+        result = self._call("list_windows")
+        self.assertFalse(result.is_error, result.content[0].text)
+        ids = [w["window_id"] for w in json.loads(result.content[0].text)]
+        self.assertEqual(ids, ["w1", "w2"])
+
+    def test_tool_calls_run_serially_on_one_thread(self):
+        import threading
+        import time
+
+        provider = self.desktop.provider
+        threads: set[int] = set()
+        state = {"active": 0, "peak": 0}
+        real = provider.list_windows
+
+        def slow_list_windows():
+            threads.add(threading.get_ident())
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.05)
+            state["active"] -= 1
+            return real()
+
+        provider.list_windows = slow_list_windows
+        srv = mcp_server.build_server()
+
+        async def run_parallel():
+            return await asyncio.gather(*[srv.call_tool("list_windows", {}) for _ in range(4)])
+
+        results = asyncio.run(run_parallel())
+        self.assertEqual(len(results), 4)
+        self.assertEqual(state["peak"], 1)
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads, {threading.get_ident()})
+
+    def test_act_mouse_reports_method(self):
+        result = self._call("act", action="click", x=5, y=6)
+        payload = json.loads(result.content[0].text)
+        self.assertEqual(payload["method"], "input")
+        self._call("act", action="click", x=5, y=6, method="message")
+        self.assertEqual(self.desktop.provider.mouse_methods, ["input", "message"])
+        keypress = json.loads(self._call("act", action="keypress", key="a").content[0].text)
+        self.assertNotIn("method", keypress)
+
+    def _shot_id(self, **region):
+        shot = self._call("observe", mode="screenshot_region", **region)
+        return json.loads(shot.content[1].text)["image"]["image_id"]
+
+    def test_act_image_coordinates_use_the_named_screenshot(self):
+        missing = self._call("act", action="click", x=5, y=6, coordinate_space="image")
+        self.assertIn("requires image_id", missing.content[0].text)
+        unknown = self._call(
+            "act", action="click", x=5, y=6, coordinate_space="image", image_id="img_0"
+        )
+        self.assertIn("unknown or expired image_id", unknown.content[0].text)
+        first = self._shot_id(left=100, top=50, width=1000, height=500, max_width=500)
+        second = self._shot_id(left=0, top=0, width=200, height=100)
+        # The older screenshot still maps with its own geometry.
+        payload = json.loads(
+            self._call(
+                "act", action="click", x=250, y=100, coordinate_space="image", image_id=first
+            )
+            .content[0]
+            .text
+        )
+        self.assertEqual(payload["desktop_coordinates"], {"x": 601, "y": 251})
+        drag = self._call(
+            "act",
+            action="drag",
+            start_x=0,
+            start_y=0,
+            end_x=10,
+            end_y=10,
+            coordinate_space="image",
+            image_id=second,
+        )
+        self.assertEqual(
+            json.loads(drag.content[0].text)["desktop_coordinates"],
+            {"start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10},
+        )
+        outside = self._call(
+            "act", action="click", x=600, y=0, coordinate_space="image", image_id=first
+        )
+        self.assertTrue(outside.is_error)
+        typed = self._call(
+            "act", action="type_text", text="a", coordinate_space="image", image_id=first
+        )
+        self.assertTrue(typed.is_error)
+
+    def test_screenshot_ids_are_bounded_and_batch_shots_get_one(self):
+        for _ in range(mcp_server._MAX_IMAGES + 3):
+            self._shot_id(left=0, top=0, width=10, height=10)
+        self.assertEqual(len(mcp_server._images), mcp_server._MAX_IMAGES)
+        result = self._call("batch", window_id="w1", steps=[{"action": "screenshot"}])
+        step = json.loads(result.content[0].text)["results"][0]
+        self.assertIn(step["image_id"], mcp_server._images)
+
+    def test_act_timeout_zero_still_scrolls(self):
+        provider = self.desktop.provider
+        provider.show_offscreen = True
+        for e in provider.tree["w2"]:
+            if e.identity == ("edit", "Title", "edtTitle"):
+                e.offscreen = True
+        ref = self._find_ref("w2", automation_id="edtTitle")
+        payload = json.loads(
+            self._call("act", action="set_value", window_id="w2", ref=ref, value="x", timeout=0)
+            .content[0]
+            .text
+        )
+        self.assertTrue(payload.get("auto_scrolled"), payload)
+
+    def test_observe_outline_format(self):
+        result = self._call("observe", window_id="w2", format="outline", interactive_only=True)
+        payload = json.loads(result.content[0].text)
+        self.assertNotIn("elements", payload)
+        self.assertIn('button "Save" [', payload["outline"])
+        self.assertIn("elapsed_ms", payload)
+
+    def test_act_scroll_into_view(self):
+        provider = self.desktop.provider
+        provider.show_offscreen = True
+        for e in provider.tree["w2"]:
+            if e.identity == ("edit", "Title", "edtTitle"):
+                e.offscreen = True
+        found = json.loads(
+            self._call("observe", window_id="w2", mode="find", automation_id="edtTitle")
+            .content[0]
+            .text
+        )
+        result = self._call(
+            "act", action="scroll_into_view", window_id="w2", ref=found["elements"][0]["ref"]
+        )
+        payload = json.loads(result.content[0].text)
+        self.assertTrue(payload["ok"], payload)
+
+    def test_errors_carry_code_and_hint(self):
+        stale = self._call("act", action="click_element", window_id="w2", ref="e999")
+        self.assertTrue(stale.is_error)
+        self.assertIn("[stale_ref] StaleRefError", stale.content[0].text)
+        self.assertIn("Next: re-observe", stale.content[0].text)
+        window = self._call("observe", window_id="nope")
+        self.assertIn("[unknown_window]", window.content[0].text)
+        refused = json.loads(
+            self._call("act", action="keypress", key="a", window_id="w2").content[0].text
+        )
+        self.assertEqual(refused["code"], "not_foreground")
+
+    def test_batch_step_errors_carry_code(self):
+        result = json.loads(
+            self._call(
+                "batch",
+                window_id="w2",
+                steps=[{"action": "click_element", "ref": "e999"}],
+                verify_focus=False,
+            )
+            .content[0]
+            .text
+        )
+        self.assertEqual(result["results"][0]["error_code"], "stale_ref")
+
+    def test_cancelled_call_frees_the_worker(self):
+        import time
+
+        srv = mcp_server.build_server()
+
+        async def scenario():
+            slow = asyncio.create_task(
+                srv.call_tool("wait", {"condition": "active", "window_id": "w2", "timeout": 30})
+            )
+            await asyncio.sleep(0.2)
+            slow.cancel()
+            started = time.monotonic()
+            await srv.call_tool("list_windows", {})
+            return time.monotonic() - started
+
+        self.assertLess(asyncio.run(scenario()), 2.0)
+        self.assertIsNone(self.desktop.cancel_event)
+
+    def _find_ref(self, window_id, **locator):
+        found = self._call("observe", window_id=window_id, mode="find", **locator)
+        return json.loads(found.content[0].text)["elements"][0]["ref"]
+
+    def test_act_waits_for_a_disabled_target(self):
+        import threading
+
+        provider = self.desktop.provider
+        ref = self._find_ref("w2", role="button", name="Save")
+        provider.save_enabled = False
+        refused = self._call("act", action="click_element", window_id="w2", ref=ref, timeout=0.2)
+        self.assertIn("[disabled]", refused.content[0].text)
+        self.assertNotIn(("click_element", ("button", "Save", "FileSave")), provider.calls)
+        threading.Timer(0.2, lambda: setattr(provider, "save_enabled", True)).start()
+        payload = json.loads(
+            self._call("act", action="click_element", window_id="w2", ref=ref).content[0].text
+        )
+        self.assertTrue(payload["ok"], payload)
+        self.assertGreater(payload["waited_ms"], 100)
+
+    def test_act_scrolls_offscreen_targets_first(self):
+        provider = self.desktop.provider
+        provider.show_offscreen = True
+        for e in provider.tree["w2"]:
+            if e.identity == ("edit", "Title", "edtTitle"):
+                e.offscreen = True
+        ref = self._find_ref("w2", automation_id="edtTitle")
+        payload = json.loads(
+            self._call("act", action="set_value", window_id="w2", ref=ref, value="x")
+            .content[0]
+            .text
+        )
+        self.assertTrue(payload["auto_scrolled"], payload)
+        calls = [c[0] for c in provider.calls]
+        self.assertLess(calls.index("scroll_into_view"), calls.index("set_value"))
+
+    def test_wait_window_honours_interval(self):
+        import time
+
+        started = time.monotonic()
+        self._call("wait", condition="window", title="nope", timeout=0.1, interval=0.02)
+        self._call("wait", condition="window_closed", window_id="w1", timeout=0.1, interval=0.02)
+        self.assertLess(time.monotonic() - started, 0.4)
+
+    def test_find_reports_truncation(self):
+        result = json.loads(
+            self._call("observe", window_id="w2", mode="find", role="button").content[0].text
+        )
+        self.assertEqual(result["count"], 2)
+        self.assertFalse(result["truncated"])
+        self.assertTrue(result["snapshot_id"].startswith("snap_"))
+        self.desktop.provider.truncated = True
+        result = json.loads(
+            self._call("observe", window_id="w2", mode="find", role="button").content[0].text
+        )
+        self.assertTrue(result["truncated"])
+
+    def test_verify_failure_reports_actual(self):
+        ref = self._find_ref("w2", role="checkbox")
+        state = json.loads(
+            self._call("verify", check="state", window_id="w2", ref=ref, state="checked")
+            .content[0]
+            .text
+        )
+        self.assertEqual((state["verified"], state["actual"]), (False, ["unchecked"]))
+        ok = json.loads(
+            self._call("verify", check="state", window_id="w2", ref=ref, state="unchecked")
+            .content[0]
+            .text
+        )
+        self.assertEqual(ok["verified"], True)
+        self.assertNotIn("actual", ok)
+        edit = self._find_ref("w2", automation_id="edtTitle")
+        self.desktop.provider.values[("edit", "Title", "edtTitle")] = "draft"
+        value = json.loads(
+            self._call("verify", check="value", window_id="w2", ref=edit, expected="final")
+            .content[0]
+            .text
+        )
+        self.assertEqual(value["actual"], "draft")
+        self.desktop.provider.tree["w2"] = [
+            e for e in self.desktop.provider.tree["w2"] if e.role != "checkbox"
+        ]
+        gone = json.loads(
+            self._call("verify", check="visible", window_id="w2", ref=ref).content[0].text
+        )
+        self.assertEqual(gone["error_code"], "stale_ref")
+
+    def test_desktop_creation_error_reaches_the_client(self):
+        from unittest.mock import patch
+
+        from python_computer_use.providers.base import ProviderError
+
+        mcp_server._desktop = None
+        with patch.object(mcp_server, "Desktop", side_effect=ProviderError("no provider here")):
+            result = self._call("list_windows")
+        self.assertTrue(result.is_error)
+        self.assertIn("[provider_error] ProviderError: no provider here", result.content[0].text)
+
     def test_tool_count(self):
         srv = mcp_server.build_server()
         tools = asyncio.run(srv.list_tools())
@@ -173,7 +452,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_observe_children(self):
         found = self._call("observe", window_id="w2", mode="find", role="window")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("observe", window_id="w2", mode="children", ref=ref)
         self.assertFalse(result.is_error)
         kids = json.loads(result.content[0].text)
@@ -182,7 +461,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_observe_info(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("observe", mode="info", ref=ref)
         self.assertFalse(result.is_error)
         self.assertIn("edit", result.content[0].text)
@@ -246,7 +525,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_act_click_element(self):
         found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("act", action="click_element", window_id="w2", ref=ref)
         self.assertFalse(result.is_error)
         self.assertIn(
@@ -255,21 +534,21 @@ class McpServerTests(unittest.TestCase):
 
     def test_act_set_value(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("act", action="set_value", window_id="w1", ref=ref, value="hi")
         self.assertFalse(result.is_error)
         self.assertIn(("set_value", ("edit", "", "15"), "hi"), self.desktop.provider.calls)
 
     def test_act_get_value(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("act", action="get_value", window_id="w1", ref=ref)
         self.assertFalse(result.is_error)
         self.assertIn("fake-value", result.content[0].text)
 
     def test_act_toggle_select_expand_collapse(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         for action in ("toggle", "select", "expand", "collapse"):
             result = self._call("act", action=action, window_id="w2", ref=ref)
             self.assertFalse(result.is_error, f"{action} failed")
@@ -351,7 +630,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_act_set_value_readback_passes(self):
         found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("act", action="set_value", window_id="w2", ref=ref, value="hi")
         self.assertFalse(result.is_error)
         payload = json.loads(result.content[0].text)
@@ -361,7 +640,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_act_toggle_reports_verification_failure(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("act", action="toggle", window_id="w2", ref=ref)
         self.assertFalse(result.is_error)
         payload = json.loads(result.content[0].text)
@@ -503,7 +782,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_wait_and_verify_report_elapsed_ms(self):
         found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("verify", check="visible", window_id="w2", ref=ref)
         payload = json.loads(result.content[0].text)
         self.assertTrue(payload["verified"])
@@ -516,7 +795,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_batch(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         steps = json.dumps(
             [
                 {"action": "set_value", "ref": ref, "value": "batch test"},
@@ -533,7 +812,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_batch_accepts_steps_as_array(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         steps = [{"action": "get_value", "ref": ref}]
         result = self._call("batch", window_id="w1", steps=steps)
         self.assertFalse(result.is_error, result.content[0].text)
@@ -554,7 +833,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_batch_auto_verify_param(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         steps = json.dumps([{"action": "toggle", "ref": ref}])
         result = self._call("batch", window_id="w2", steps=steps, auto_verify=True)
         self.assertFalse(result.is_error)
@@ -565,7 +844,7 @@ class McpServerTests(unittest.TestCase):
 
     def test_batch_dynamic_refs_via_mcp(self):
         found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         steps = json.dumps(
             [
                 {"action": "click_element", "ref": ref, "as": "save"},
@@ -596,21 +875,21 @@ class McpServerTests(unittest.TestCase):
 
     def test_wait_hidden(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("wait", condition="hidden", window_id="w2", ref=ref, timeout=0.2)
         self.assertFalse(result.is_error)
         self.assertIs(json.loads(result.content[0].text)["hidden"], False)
 
     def test_wait_enabled(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("wait", condition="enabled", window_id="w2", ref=ref, timeout=0.2)
         self.assertFalse(result.is_error)
         self.assertIs(json.loads(result.content[0].text)["enabled"], True)
 
     def test_wait_state_change(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call(
             "wait",
             condition="state_change",
@@ -655,27 +934,27 @@ class McpServerTests(unittest.TestCase):
 
     def test_verify_value(self):
         found = self._call("observe", window_id="w1", mode="find", role="edit")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("verify", check="value", window_id="w1", ref=ref, expected="fake-value")
         self.assertFalse(result.is_error)
         self.assertIn("true", result.content[0].text)
 
     def test_verify_state(self):
         found = self._call("observe", window_id="w2", mode="find", role="checkbox")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("verify", check="state", window_id="w2", ref=ref, state="unchecked")
         self.assertFalse(result.is_error)
         self.assertIn("true", result.content[0].text)
 
     def test_verify_visible(self):
         found = self._call("observe", window_id="w2", mode="find", role="button", name="Save")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("verify", check="visible", window_id="w2", ref=ref)
         self.assertFalse(result.is_error)
 
     def test_verify_focus(self):
         found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")
-        ref = json.loads(found.content[0].text)[0]["ref"]
+        ref = json.loads(found.content[0].text)["elements"][0]["ref"]
         result = self._call("verify", check="focus", window_id="w2", ref=ref)
         self.assertFalse(result.is_error)
         self.assertFalse(json.loads(result.content[0].text)["verified"])

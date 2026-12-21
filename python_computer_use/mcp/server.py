@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import collections
+import concurrent.futures
 import functools
+import itertools
 import json
 import sys
+import threading
 import time
 from typing import Any, Literal
 
@@ -18,8 +23,9 @@ from python_computer_use.core.desktop import (
     ElementHandle,
     Window,
 )
-from python_computer_use.core.types import Point, Rect
-from python_computer_use.providers.base import ElementNotFoundError
+from python_computer_use.core.errors import describe
+from python_computer_use.core.types import Point, Rect, Screenshot, WindowInfo
+from python_computer_use.providers.base import ElementNotFoundError, WindowNotFoundError
 
 _RO = ToolAnnotations(read_only_hint=True, destructive_hint=False)
 _WR = ToolAnnotations(read_only_hint=False, destructive_hint=True)
@@ -37,6 +43,7 @@ ActAction = Literal[
     "select",
     "expand",
     "collapse",
+    "scroll_into_view",
     "type_text",
     "keypress",
     "hotkey",
@@ -60,12 +67,16 @@ WaitCondition = Literal[
 ]
 VerifyCheck = Literal["value", "state", "visible", "focus"]
 ImageFormat = Literal["png", "jpeg"]
+TreeFormat = Literal["json", "outline"]
 MouseButton = Literal["left", "right", "middle"]
+MouseMethod = Literal["input", "message"]
+CoordinateSpace = Literal["desktop", "image"]
 OnError = Literal["stop", "continue", "abort"]
 
 
 # Required parameters per mode/action, checked at the top of each tool.
 # The asserts left in the branches only narrow types for pyright.
+_MOUSE_ACTIONS = frozenset({"click", "double_click", "right_click", "scroll", "drag"})
 _EL = ("window_id", "ref")
 _XY = ("x", "y")
 _OBSERVE_REQUIRES: dict[str, tuple[str, ...]] = {
@@ -85,6 +96,7 @@ _ACT_REQUIRES: dict[str, tuple[str, ...]] = {
     "select": _EL,
     "expand": _EL,
     "collapse": _EL,
+    "scroll_into_view": _EL,
     "type_text": ("text",),
     "keypress": ("key",),
     "hotkey": ("keys",),
@@ -129,16 +141,51 @@ def _parse_steps(steps: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
     return parsed
 
 
-def _keep_error_text(fn):
-    """Re-raise tool exceptions as ToolError so the cause reaches the client.
+def _init_worker() -> None:
+    """Initialize COM (STA) on the provider thread, where UIA is created and used."""
+    if sys.platform == "win32":
+        import ctypes
 
-    mcp 2.x hides the text of any exception that is not a ToolError: the
-    client only sees the opaque "Error executing tool <name>" while the real
-    cause (a COMError from a dead window, an unknown window_id, ...) stays in
-    the server log.  Wrapping the cause text into a deliberate ToolError
-    keeps the same is_error channel but the model can actually read and act
-    on what went wrong.
-    """
+        ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+
+
+# All tools run on this one thread: mcp 2.x would run each call on its own
+# thread, interleaving input and sharing COM/state across threads.
+_worker = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="pcu-provider", initializer=_init_worker
+)
+
+
+def _serialized(fn):
+    """Run a sync tool on the provider thread; a cancelled call stops at its next poll."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        cancel = threading.Event()
+
+        def job():
+            try:
+                desktop = _d()
+            except Exception as exc:  # outside _keep_error_text: keep the cause readable
+                raise ToolError(describe(exc)) from exc
+            desktop.cancel_event = cancel
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                desktop.cancel_event = None
+
+        future = _worker.submit(job)
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            cancel.set()  # queued jobs are dropped by wrap_future; running ones stop
+            raise
+
+    return wrapper
+
+
+def _keep_error_text(fn):
+    """Re-raise as ToolError ``[code] Type: msg Next: hint``; mcp 2.x hides other errors."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -147,7 +194,7 @@ def _keep_error_text(fn):
         except ToolError:
             raise
         except Exception as exc:
-            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+            raise ToolError(describe(exc)) from exc
 
     return wrapper
 
@@ -308,16 +355,32 @@ def _text(payload: Any) -> list[TextContent | ImageContent]:
     return [TextContent(type="text", text=text)]
 
 
-def _image(shot) -> list[TextContent | ImageContent]:
+# Last observe screenshot, for act coordinate_space='image'.
+_images: collections.OrderedDict[str, Screenshot] = collections.OrderedDict()
+_image_ids = itertools.count(1)
+_MAX_IMAGES = 16
+
+
+def _remember(shot: Screenshot) -> str:
+    """Keep *shot* for act coordinate_space='image'; returns its image_id."""
+    image_id = f"img_{next(_image_ids)}"
+    _images[image_id] = shot
+    while len(_images) > _MAX_IMAGES:
+        _images.popitem(last=False)
+    return image_id
+
+
+def _image(shot: Screenshot) -> list[TextContent | ImageContent]:
     """Encode a screenshot as MCP content: the image plus a size/scale note.
 
     The note tells the model the image may have been downscaled (max_width)
-    so it knows to crop a region when small text must be read, and that
-    click coordinates still live in the ``source`` (virtual-desktop) space,
-    not the image-pixel space.
+    so it knows to crop a region when small text must be read, and where the
+    image sits in the ``source`` (virtual-desktop) space. Also remembers the
+    shot for act ``coordinate_space='image'``.
     """
     meta = {
         "image": {
+            "image_id": _remember(shot),
             "width": shot.image_width,
             "height": shot.image_height,
             "mime_type": shot.mime_type,
@@ -358,11 +421,11 @@ def _window(window_id: str) -> Window:
     try:
         return Window(_d(), _d().provider.get_window_info(window_id))
     except (KeyError, ElementNotFoundError) as exc:
-        raise LookupError(f"Unknown window_id: {window_id} ({exc})") from None
+        raise WindowNotFoundError(f"Unknown window_id: {window_id} ({exc})") from None
 
 
-def _win_dict(w) -> dict:
-    i = w.info()
+def _win_dict(i: WindowInfo) -> dict:
+    """JSON view of an already-read WindowInfo (no re-read, which fails if it closed)."""
     return {
         "window_id": i.window_id,
         "title": i.title,
@@ -387,6 +450,11 @@ def _batch_content(result: dict) -> list[TextContent | ImageContent]:
         data = step.pop("image", None)
         if data is not None:
             step["image_index"] = len(images)
+            step["image_id"] = _remember(
+                Screenshot(
+                    b"", Rect(**step["rect"]), mime_type=step["mime_type"], scale=step["scale"]
+                )
+            )
             images.append(ImageContent(type="image", data=data, mime_type=step["mime_type"]))
     return [*_text(result), *images]
 
@@ -410,46 +478,32 @@ def build_server() -> MCPServer:
         ),
         annotations=_RO,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def list_windows() -> list[TextContent | ImageContent]:
-        return _text([_win_dict(w) for w in _d().list_windows()])
+        return _text([_win_dict(i) for i in _d().provider.list_windows()])
 
     @server.tool(
         description=("Get the currently active (foreground) window."),
         annotations=_RO,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def get_active_window() -> list[TextContent | ImageContent]:
-        w = _d().get_active_window()
-        return _text(_win_dict(w) if w else None)
+        info = _d().provider.get_active_window()
+        return _text(_win_dict(info) if info else None)
 
     @server.tool(
         description=(
-            "Activate (focus) a window by window_id.\n\n"
-            "SELF-VERIFIED: after the activate call the server polls the "
-            "foreground window, because Windows can silently refuse to move "
-            "focus (foreground lock, another window stealing it back). "
-            "Returns {ok, window_id, active, attempts, foreground}: ok=false "
-            "means the window did NOT become foreground within timeout. The "
-            "provider escalates (AttachThreadInput / ALT tap / "
-            "minimize+restore) and the server retries up to 'attempts' times "
-            "and requires the window to stay foreground briefly (focus "
-            "stolen right after landing counts as a failure). 'foreground' "
-            "names the window that actually has focus, so a thief (snap "
-            "assist, launcher, another app) is visible in the result.\n\n"
-            "MULTI-MONITOR: with prefer_free_monitor (default true) a window "
-            "that sits on the monitor where the terminal runs is moved to "
-            "another monitor first (maximize state preserved), so the user "
-            "can watch the automation. When a relocation was attempted the "
-            "result carries 'monitor': {moved, monitor, detail?}; moved=false "
-            "means the window stayed put (move refused or it did not land). "
-            "Single-monitor hosts report no 'monitor' key and nothing moves. "
-            "Pass prefer_free_monitor=false to leave the window where it is."
+            "Focus a window and verify it stays foreground.\n"
+            "Returns {ok, window_id, active, attempts, foreground}; ok=false means focus did not land, and foreground names the window that has it.\n"
+            "prefer_free_monitor (default true): on multi-monitor hosts, first move the window off the terminal's monitor; the result then carries monitor: {moved, monitor, detail?}."
         ),
         annotations=_FOCUS,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def activate_window(
@@ -469,45 +523,16 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Inspect the current UI.\n\n"
-            "Modes:\n"
-            "- mode='tree' (default): Capture a pruned accessibility tree of "
-            "the window. Returns snapshot_id and elements with refs. Refs are "
-            "only valid for actions taken shortly after; the engine "
-            "re-validates them on every use.\n"
-            "- mode='find': Find elements by role/name/automation_id. Returns "
-            "matching elements with refs. Searches the whole window inside "
-            "the app (UIA FindAll; max_elements caps the results, default "
-            "3000), so it is far cheaper than mode='tree'. Roles are UIA "
-            "control types: text fields are 'edit', multiline text areas "
-            "usually 'edit' or 'document'.\n"
-            "- mode='children': List direct children of an element by ref.\n"
-            "- mode='info': Get details for a single element by ref.\n"
-            "- mode='screenshot': Capture the entire virtual desktop (all "
-            "monitors). Returns an image plus a metadata block "
-            "{image: {width, height, mime_type, scale, source}}.\n"
-            "- mode='screenshot_window': Capture a specific window's current "
-            "on-screen rect. Returns an image.\n"
-            "- mode='screenshot_region': Capture an arbitrary screen region. "
-            "Coordinates are virtual-desktop space (0,0 = primary monitor "
-            "top-left; negative for left monitors) in physical pixels.\n\n"
-            "Image options (screenshot modes only):\n"
-            "- max_width: cap the encoded image width in pixels. Default "
-            "1600 for screenshot/screenshot_window, 0 (no cap) for "
-            "screenshot_region — to read small text, crop a region (native "
-            "resolution) instead of scaling the whole screen down. 0 = "
-            "never downscale.\n"
-            "- image_format: 'png' (default, lossless — best for UI text) or "
-            "'jpeg' (smaller for photo-heavy content).\n"
-            "- quality: JPEG quality 1-100 (default 85, ignored for png).\n"
-            "Click coordinates always use the source (virtual-desktop) "
-            "space, not the downscaled image pixels.\n\n"
-            "Returns elapsed_ms (wall time of the call) alongside the payload, "
-            "except for list-valued find/children results whose shape stays a "
-            "bare JSON array."
+            "Inspect the UI. Modes:\n"
+            "- tree (default): accessibility tree with snapshot_id and refs; truncated=true means part was not walked (use find). format='outline' = one text line per element (~4x smaller); interactive_only=true hides non-actionable elements.\n"
+            "- find: {snapshot_id, count, truncated, elements} matching role/name/automation_id (exact) across the window; max_elements caps the search (3000), truncated=true means matches may be missing. Roles are UIA types ('edit', 'document', 'button', ...).\n"
+            "- children: direct children of ref. info: stored record of ref.\n"
+            "- screenshot (all monitors), screenshot_window, screenshot_region (left/top/width/height): image plus {image: {width, height, scale, source}}. max_width defaults to 1600 (regions: native); image_format png|jpeg; quality for jpeg.\n"
+            "Coordinates are virtual-desktop physical pixels."
         ),
         annotations=_RO,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def observe(
@@ -520,6 +545,8 @@ def build_server() -> MCPServer:
         max_depth: int | None = None,
         max_elements: int | None = None,
         include_offscreen: bool = False,
+        interactive_only: bool = False,
+        format: TreeFormat = "json",
         left: int | None = None,
         top: int | None = None,
         width: int | None = None,
@@ -561,7 +588,7 @@ def build_server() -> MCPServer:
             w = _window(window_id)
             depth = _FIND_MAX_DEPTH if max_depth is None else max_depth
             budget = _FIND_MAX_ELEMENTS if max_elements is None else max_elements
-            els = w.find_all(
+            found = w.find_matches(
                 role=role,
                 name=name,
                 automation_id=automation_id,
@@ -569,7 +596,15 @@ def build_server() -> MCPServer:
                 max_elements=budget,
                 include_offscreen=include_offscreen,
             )
-            return _text([e.element.to_dict() for e in els[:budget]])
+            return _text(
+                {
+                    "snapshot_id": found["snapshot_id"],
+                    "count": len(found["handles"]),
+                    # True: the search stopped at its cap, so missing matches may exist.
+                    "truncated": found["truncated"],
+                    "elements": [h.element.to_dict() for h in found["handles"][:budget]],
+                }
+            )
         elif mode == "children":
             assert window_id is not None and ref is not None
             el = _d().state.get_element(ref)
@@ -585,69 +620,25 @@ def build_server() -> MCPServer:
                     max_depth=_TREE_MAX_DEPTH if max_depth is None else max_depth,
                     max_elements=_TREE_MAX_ELEMENTS if max_elements is None else max_elements,
                     include_offscreen=include_offscreen,
+                    interactive_only=interactive_only,
+                    format=format,
                 )
             )
 
     @server.tool(
         description=(
-            "Perform a single atomic action on the desktop.\n\n"
-            "SELF-VERIFIED — ok=false means the action was delivered but the "
-            "expected effect was NOT observed, instead of a silent false "
-            "success:\n"
-            "- Element actions (click_element, set_value, toggle, select, "
-            "expand, collapse) re-read the UIA tree afterwards: set_value "
-            "reads the value back, toggle requires a state change, "
-            "select/expand/collapse require the target state. "
-            "click_element on an editable field additionally checks that "
-            "keyboard focus moved to it (or a descendant) — a click that "
-            "fails to transfer focus is reported ok=false instead of "
-            "passing silently. verification reports {performed, passed, "
-            "detail, before, after}.\n"
-            "- Input actions (type_text, keypress, hotkey, click, ...) "
-            "accept an optional window_id as the INTENDED target: if neither "
-            "that window nor a dialog it owns is foreground, the input is refused with "
-            "ok=false (this catches focus-steal bugs). The response always "
-            "reports delivered_to: the window that actually has focus plus "
-            "its focused control (role/name/automation_id and a value "
-            "preview), so a text field that is not the one you meant shows "
-            "up immediately.\n"
-            "- type_text additionally reads the focused control's value back "
-            "(when the control exposes one): the typed lines must appear in "
-            "it, otherwise verification.passed is false and ok=false. The "
-            "readback is retried briefly (UIA value lags the last keystroke) "
-            "and markdown list auto-continuation is handled: if the editor "
-            "inserted a '- ' after Enter, the typed line's own marker is "
-            "dropped so the result is not '- - item'.\n"
-            "- The response carries elapsed_ms (wall time of the call).\n\n"
-            "Element actions (require window_id + ref):\n"
-            "- action='click_element': Click an element by ref\n"
-            "- action='set_value': Set an editable element's value (param: value)\n"
-            "- action='get_value': Read an editable element's value\n"
-            "- action='toggle': Toggle a checkbox/radio\n"
-            "- action='select': Select a list/tree item\n"
-            "- action='expand': Expand a collapsible element\n"
-            "- action='collapse': Collapse an expanded element\n\n"
-            "Input actions (operate on focused window; optional window_id "
-            "verifies the target):\n"
-            "- action='type_text': Type text into focused control (param: "
-            "text). '\\n' presses Enter (multi-line text works in one call) "
-            "and '\\t' presses Tab\n"
-            "- action='keypress': Press a key or chord, e.g. 'enter', 'ctrl+s', "
-            "'backspace', 'win+d', 'ctrl++', 'num5', 'f13' "
-            "(param: key)\n"
-            "- action='hotkey': Press keys together (param: keys list, e.g. "
-            "['ctrl','shift','s'])\n"
-            "- action='click': Click at screen coordinates (params: x, y, "
-            "optional button)\n"
-            "- action='double_click': Double-click at coordinates (params: x, y)\n"
-            "- action='right_click': Right-click at coordinates (params: x, y)\n"
-            "- action='scroll': Scroll at position (params: x, y, optional dx, dy; "
-            "dy>0 scrolls up, dx>0 right)\n"
-            "- action='drag': Drag from one point to another (params: start_x, "
-            "start_y, end_x, end_y, optional button)"
+            "One action, self-verified: ok=false means the effect was not observed.\n"
+            "Element actions (window_id + ref): click_element, set_value (value), get_value, toggle, select, expand, collapse, scroll_into_view. verification = {performed, passed, detail, before, after}.\n"
+            "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y).\n"
+            "- window_id on input actions: refuse unless that window or its dialog is foreground.\n"
+            "- Element actions wait up to timeout (5s) for a disabled target to enable and scroll offscreen targets into view (waited_ms, auto_scrolled).\n"
+            "- Responses report delivered_to (focused window and control).\n"
+            "- method: 'input' (default, real mouse) or 'message' (cursor stays; Chromium/WPF ignore it).\n"
+            "- coordinate_space='image' + image_id (from a screenshot's metadata): x/y are pixels of that image; the response reports desktop_coordinates."
         ),
         annotations=_WR,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def act(
@@ -667,14 +658,59 @@ def build_server() -> MCPServer:
         start_y: int | None = None,
         end_x: int | None = None,
         end_y: int | None = None,
+        method: MouseMethod = "input",
+        coordinate_space: CoordinateSpace = "desktop",
+        image_id: str | None = None,
+        timeout: float = 5.0,
     ) -> list[TextContent | ImageContent]:
         _require(f"act action={action!r}", _ACT_REQUIRES[action], locals())
         d = _d()
-        if action in ("click_element", "set_value", "toggle", "select", "expand", "collapse"):
+        desktop_coords: dict[str, int] | None = None
+        if coordinate_space == "image":
+            if action not in _MOUSE_ACTIONS:
+                raise ValueError(
+                    f"coordinate_space='image' applies to mouse actions, not {action!r}"
+                )
+            if image_id is None:
+                raise ValueError("coordinate_space='image' requires image_id from a screenshot")
+            shot = _images.get(image_id)
+            if shot is None:
+                raise ValueError(f"unknown or expired image_id {image_id!r}; take a new screenshot")
+            if x is not None and y is not None:
+                point = shot.to_desktop(x, y)
+                x, y = point.x, point.y
+                desktop_coords = {"x": x, "y": y}
+            if (
+                start_x is not None
+                and start_y is not None
+                and end_x is not None
+                and end_y is not None
+            ):
+                start, end = shot.to_desktop(start_x, start_y), shot.to_desktop(end_x, end_y)
+                start_x, start_y, end_x, end_y = start.x, start.y, end.x, end.y
+                desktop_coords = {
+                    "start_x": start_x,
+                    "start_y": start_y,
+                    "end_x": end_x,
+                    "end_y": end_y,
+                }
+        if action in (
+            "click_element",
+            "set_value",
+            "toggle",
+            "select",
+            "expand",
+            "collapse",
+            "scroll_into_view",
+        ):
             assert window_id is not None and ref is not None
             w = _window(window_id)
             el = d.state.get_element(ref)
-            return _text(w.verified_element_action(action, ElementHandle(w, el), value=value))
+            if timeout < 0:
+                raise ValueError(f"timeout must be >= 0, got {timeout}")
+            return _text(
+                w.verified_element_action(action, ElementHandle(w, el), value=value, wait=timeout)
+            )
         elif action == "get_value":
             assert window_id is not None and ref is not None
             el = d.state.get_element(ref)
@@ -703,6 +739,7 @@ def build_server() -> MCPServer:
                     {
                         "ok": False,
                         "action": action,
+                        "code": "not_foreground",
                         "error": (
                             f"window {window_id} is NOT the foreground window, so the "
                             "input would be delivered to "
@@ -725,16 +762,16 @@ def build_server() -> MCPServer:
                 d.hotkey(*keys)
             elif action == "click":
                 assert x is not None and y is not None
-                d.click(x, y, button=button)
+                d.click(x, y, button=button, method=method)
             elif action == "double_click":
                 assert x is not None and y is not None
-                d.double_click(x, y)
+                d.double_click(x, y, method=method)
             elif action == "right_click":
                 assert x is not None and y is not None
-                d.right_click(x, y)
+                d.right_click(x, y, method=method)
             elif action == "scroll":
                 assert x is not None and y is not None
-                d.scroll(x, y, dx=dx, dy=dy)
+                d.scroll(x, y, dx=dx, dy=dy, method=method)
             elif action == "drag":
                 assert (
                     start_x is not None
@@ -742,8 +779,12 @@ def build_server() -> MCPServer:
                     and end_x is not None
                     and end_y is not None
                 )
-                d.drag(Point(start_x, start_y), Point(end_x, end_y), button=button)
+                d.drag(Point(start_x, start_y), Point(end_x, end_y), button=button, method=method)
             payload: dict[str, Any] = {"ok": True, "action": action, "delivered_to": focus}
+            if action in _MOUSE_ACTIONS:
+                payload["method"] = method
+            if desktop_coords is not None:
+                payload["desktop_coordinates"] = desktop_coords
             # Only the window identity decides "focus changed": typing
             # legitimately rewrites the focused control's value.
             after = d.focus_snapshot()
@@ -759,52 +800,19 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "Execute a sequence of known UI actions in one call.\n\n"
-            "'steps' is a JSON array (a JSON-encoded string of the array is "
-            "also accepted). Each step is an object with 'action' and "
-            "action-specific "
-            "params. Supported actions: click_element, set_value, get_value, "
-            "toggle, select, expand, collapse, type_text, keypress, hotkey, "
-            "click, double_click, right_click, scroll, drag, wait_for_element, "
-            "wait_for_hidden, wait_for_enabled, wait_for_state, "
-            "wait_for_state_change, wait_for_value, wait_for_stable, "
-            "wait_for_active, screenshot, observe, verify_value, verify_state, "
-            "verify_visible.\n\n"
-            "Optional 'verify' (value/state/visible/focus) on element "
-            "actions runs a post-action check; verify='focus' (click_element "
-            "only) confirms keyboard focus landed on the clicked element or "
-            "a descendant. 'on_error' controls failure handling: "
-            "stop (default), continue, or abort.\n\n"
-            "Wait steps (wait_for_*) are self-verifying: when the condition "
-            "is not met within the timeout the step is marked failed (with "
-            "an error naming the unmet condition) instead of returning a "
-            "'successful' wait whose result was false.\n\n"
-            "Dynamic refs: an element action or wait_for_element step may "
-            "declare 'as': 'name' to capture its element's ref; later steps "
-            "reference it as 'ref': '$name' — this is how you act on UI "
-            "created by an earlier step (dialogs opened mid-batch) in ONE "
-            "call.\n\n"
-            "Batch-level params: auto_verify (default false — element "
-            "actions run the same readback verification as act and fail on "
-            "mismatch), verify_focus (default true — input steps fail unless "
-            "this window or a dialog it owns is foreground; auto-activates "
-            "once on focus loss before failing), capture_reuse (default true — one tree walk "
-            "serves all step re-locations; the provider still verifies "
-            "liveness), step_timeout (default 10s — per-step deadline), "
-            "batch_timeout (default 60s — total batch deadline).\n\n"
-            "Unknown step keys fail validation (nothing runs). type_text "
-            "steps read the focused control back like act and accept multi-line text ('\\n' presses Enter, "
-            "'\\t' presses Tab), so a whole markdown body can be typed in one "
-            "step; for fields that expose a value pattern prefer set_value "
-            "(one call, no keystrokes, read back by verify_value).\n\n"
-            "Returns per-step status (success/failed/verification_failed/"
-            "skipped), action_ok, verification results, delivered_to for "
-            "input steps, elapsed_ms per step, and captured names. "
-            "screenshot steps (max_width default 1600) return their image as "
-            "an image block after the JSON; the step carries image_index."
+            "Run known steps in one call. steps = JSON array of {action, ...params}; unknown keys fail validation before anything runs.\n"
+            "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible.\n"
+            "- Element steps take ref or locator {role, name, automation_id} and wait up to auto_wait (5s; per step: timeout) for the target to exist and be enabled; offscreen targets are scrolled into view.\n"
+            "- optional: true = a failure is reported as optional_failed and does not stop the batch.\n"
+            "- observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
+            "- 'as': 'name' captures a step's element; later steps use ref '$name'.\n"
+            "- 'verify': value|state|visible|focus checks an element step; a wait that times out fails the step.\n"
+            "- on_error: stop (default), continue, abort. auto_verify (false): act-style checks on element steps. verify_focus (true): input steps need this window in front (one auto-activate). capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
+            "Returns per-step status, action_ok, verification, delivered_to, elapsed_ms; screenshot images follow the JSON (step.image_index)."
         ),
         annotations=_WR,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def batch(
@@ -816,6 +824,7 @@ def build_server() -> MCPServer:
         capture_reuse: bool = True,
         step_timeout: float = 10.0,
         batch_timeout: float = 60.0,
+        auto_wait: float = 5.0,
     ) -> list[TextContent | ImageContent]:
         parsed = [
             {"max_width": _DEFAULT_MAX_WIDTH, **s} if s.get("action") == "screenshot" else s
@@ -830,45 +839,22 @@ def build_server() -> MCPServer:
                 capture_reuse=capture_reuse,
                 step_timeout=step_timeout,
                 batch_timeout=batch_timeout,
+                auto_wait=auto_wait,
             )
         )
 
     @server.tool(
         description=(
-            "Wait for a UI condition to be met.\n\n"
-            "Conditions:\n"
-            "- condition='element': Wait until an element matching "
-            "role/name/automation_id appears. Searches as deep as "
-            "observe mode='find' (max_depth/max_elements override). An "
-            "element that exists but is scrolled out of view counts as "
-            "appeared (pass include_offscreen=false to require on-screen "
-            "visibility); when the match is offscreen the returned element "
-            "carries offscreen: true — scroll it into view before acting. "
-            "Returns the element or raises on timeout.\n"
-            "- condition='hidden': Wait until the element (by ref) disappears "
-            "or goes offscreen. Returns {hidden: bool}.\n"
-            "- condition='enabled': Wait until the element (by ref) becomes "
-            "enabled. Returns {enabled: bool}.\n"
-            "- condition='state': Wait until the element (by ref) has the "
-            "given state. Requires param 'state'. Returns {has_state: bool}.\n"
-            "- condition='state_change': Wait until the element transitions "
-            "from from_state to to_state. Requires params 'from_state' and "
-            "'to_state'. Returns {transitioned: bool}.\n"
-            "- condition='value': Wait until the element's value equals "
-            "expected. Requires param 'expected'. Returns {value_matches: bool}.\n"
-            "- condition='stable': Wait until the window's UI stops changing "
-            "for 'settle' seconds. Returns {stable: bool}.\n"
-            "- condition='active': Wait until the window becomes foreground. "
-            "Returns {active: bool}.\n"
-            "- condition='window': Wait until a window whose title contains "
-            "'title' appears. Returns window info or error on timeout.\n"
-            "- condition='window_closed': Wait until a window is closed. "
-            "Returns {closed: bool}.\n\n"
-            "All conditions accept timeout (default 10s) and interval "
-            "(default 0.25s) params."
+            "Wait for a condition (timeout 10s, interval 0.25s). Conditions:\n"
+            "- element: role/name/automation_id appears (find-level depth; offscreen counts unless include_offscreen=false). Returns the element; errors on timeout.\n"
+            "- hidden, enabled (ref): returns {hidden} / {enabled}.\n"
+            "- state (ref, state), state_change (ref, from_state, to_state), value (ref, expected): returns {has_state} / {transitioned} / {value_matches}.\n"
+            "- stable (settle seconds without UI change), active: returns {stable} / {active}.\n"
+            "- window (title substring): window info, or {error} on timeout. window_closed: {closed}."
         ),
         annotations=_RO,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def wait(
@@ -963,33 +949,24 @@ def build_server() -> MCPServer:
             from python_computer_use.providers.base import WaitTimeout
 
             try:
-                w = d.wait_for_window(title, timeout=timeout)
+                w = d.wait_for_window(title, timeout=timeout, interval=interval)
             except WaitTimeout as exc:
-                return _text({"error": str(exc)})
-            return _text(_win_dict(w))
+                return _text({"error": str(exc), "code": "timeout"})
+            return _text(_win_dict(w.info()))
         elif condition == "window_closed":
             assert window_id is not None
-            ok = d.wait_for_window_closed(window_id, timeout=timeout)
+            ok = d.wait_for_window_closed(window_id, timeout=timeout, interval=interval)
             return _text({"window_id": window_id, "closed": ok})
         else:
             raise ValueError(f"Unknown wait condition: {condition!r}")
 
     @server.tool(
         description=(
-            "Check expected UI state after an action.\n\n"
-            "Checks:\n"
-            "- check='value': Verify element's value equals expected. "
-            "Requires ref and expected.\n"
-            "- check='state': Verify element's states contain the given state. "
-            "Requires ref and state.\n"
-            "- check='visible': Verify element is visible (not offscreen). "
-            "Requires ref.\n"
-            "- check='focus': Verify keyboard focus is on the element or a "
-            "descendant. Requires ref.\n\n"
-            "Returns {verified: bool}."
+            "Check an element once: value (expected), state (state), visible (not offscreen), focus (focus on it or a descendant). Returns {verified}; on failure also actual (value, states, offscreen or the focused control)."
         ),
         annotations=_RO,
     )
+    @_serialized
     @_keep_error_text
     @_timed
     def verify(
@@ -1002,27 +979,13 @@ def build_server() -> MCPServer:
         _require(f"verify check={check!r}", _VERIFY_REQUIRES[check], locals())
         el = _d().state.get_element(ref)
         w = _window(window_id)
-        handle = ElementHandle(w, el)
-        if check == "value":
-            assert expected is not None
-            ok = w.verify_value(handle, expected)
-        elif check == "state":
-            assert state is not None
-            ok = w.verify_state(handle, state)
-        elif check == "visible":
-            ok = w.verify_visible(handle)
-        elif check == "focus":
-            ok = w.verify_focus(handle)
-        else:
-            raise ValueError(f"Unknown verify check: {check!r}")
-        return _text({"ref": ref, "verified": ok})
+        result = w.check(ElementHandle(w, el), check, expected if check == "value" else state)
+        return _text({"ref": ref, **result})
 
     return server
 
 
 def main() -> None:
-    import asyncio
-
     print(
         "\n"
         "[python-computer-use] This server exposes control of the local Windows "

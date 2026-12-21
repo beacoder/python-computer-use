@@ -2,10 +2,12 @@ from python_computer_use.providers.base import (
     AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
+    OperationCancelled,
     ProviderError,
     SearchCapError,
     StaleRefError,
     WaitTimeout,
+    WindowNotFoundError,
     retry,
 )
 
@@ -13,10 +15,12 @@ __all__ = [
     "AmbiguousElementError",
     "DesktopProvider",
     "ElementNotFoundError",
+    "OperationCancelled",
     "ProviderError",
     "SearchCapError",
     "StaleRefError",
     "WaitTimeout",
+    "WindowNotFoundError",
     "retry",
 ]
 
