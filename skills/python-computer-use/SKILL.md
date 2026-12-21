@@ -1,24 +1,22 @@
 ---
 name: python-computer-use
-description: 'Windows desktop automation through the python-computer-use MCP server. Use to drive native apps and desktop UIs: read accessibility trees, act on controls, run multi-step batches, wait for UI conditions, and verify results.'
+description: 'Windows desktop automation through the python-computer-use MCP server. Use to drive native apps and desktop UIs: inspect accessibility trees and screenshots, act on controls, run multi-step batches, wait for UI conditions, and verify results.'
 license: MIT
 ---
 
 # Python Computer Use
 
-Drive any Windows app through its UIA accessibility tree. Prefer
-element actions (refs or locators) over raw coordinates: they find the
-control again on every use, and most read back their effect.
+Drive Windows apps using UI Automation (UIA) and screenshots.
+
+Prefer element actions (refs or locators) when the accessibility tree exposes the required controls. Use screenshots when visual appearance, layout, spatial relationships, or information unavailable in the tree matters. Use coordinates when interaction requires visual targeting.
 
 ## Core loop
 
 **Observe → Act → Verify → Recover.**
 
 - `observe` before acting; re-observe when the UI is not what you expect.
-- Batch independent actions whenever possible; Batch every sequence you already know; use `act` when a step's
-  outcome decides the next one.
-- `ok: true` means the action ran and its built-in check (if any)
-  passed, not that the task succeeded. Check outcomes that matter.
+- Batch independent actions whenever possible; batch every sequence you already know; use `act` when a step's outcome decides the next one.
+- `ok: true` means the action ran and its built-in check (if any) passed, not that the task succeeded. Check outcomes that matter.
 - On failure, read the error and the current state before retrying.
 
 ## Tools
@@ -33,6 +31,15 @@ control again on every use, and most read back their effect.
   that has it.
 
 ### observe
+
+Choose the observation method based on what the task requires:
+
+- `tree` (default): inspect accessible controls, their hierarchy, and properties.
+- `find`: locate controls by `role` / `name` / `automation_id` (exact match), searched inside the app across the whole window. Returns up to `max_elements` (3000). Much cheaper than `tree`: use it to locate controls.
+- `screenshot`: inspect visual appearance, layout, spatial relationships, or information not exposed by UIA.
+- Combine UIA and screenshots when both structural and visual information are useful.
+
+Available observation methods:
 
 - `tree` (default): pruned tree (depth 8, 500 elements) with
   `snapshot_id` and element refs. `truncated: true` means part of the
