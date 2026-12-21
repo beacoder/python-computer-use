@@ -245,7 +245,7 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "verify_state": _EL_KEYS | {"state"},
     "verify_visible": _EL_KEYS,
 }
-_VALID_VERIFY_TYPES = frozenset({"value", "state", "visible"})
+_VALID_VERIFY_TYPES = frozenset({"value", "state", "visible", "focus"})
 _VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
 # Steps that produce exactly one element, so their ref can be captured via
 # 'as' and referenced by later steps as "$name".
@@ -269,6 +269,7 @@ _EXPAND_STATES = frozenset({"expanded", "collapsed"})
 # The single state each element action must produce for its verification to
 # pass (when the element exposes the relevant states at all).
 _ACT_GOAL_STATES = {"select": "selected", "expand": "expanded", "collapse": "collapsed"}
+_CLICK_FOCUS_SETTLE_S = 0.05
 
 
 class ElementHandle:
@@ -670,8 +671,11 @@ class Window:
         - ``toggle``: reported toggle/expand states must change.
         - ``select``: element must report "selected" afterwards.
         - ``expand`` / ``collapse``: element must report the target state.
-        - ``click_element``: side effects are not state-verifiable; the
-          element is only re-resolved and its presence reported.
+        - ``click_element``: for an editable target (value pattern), the
+          provider's focus query must report focus on the element or a
+          descendant — a click that fails to transfer focus is reported as
+          a verification failure instead of passing silently. For other
+          targets the element is only re-resolved and its presence reported.
 
         Returns ``{"ok", "action", "ref", "verification"}`` where
         ``verification`` is ``{"performed", "passed", "detail", "before",
@@ -784,6 +788,34 @@ class Window:
                 True,
                 goal in after.states,
                 f"state {goal!r} {'set' if goal in after.states else 'NOT set after action'}",
+            )
+
+        if action == "click_element" and "value" in after.patterns:
+            time.sleep(_CLICK_FOCUS_SETTLE_S)
+            try:
+                contains = self._provider.focus_contains(after)
+            except NotImplementedError:
+                contains = None
+            if contains is None:
+                return _result(
+                    False,
+                    False,
+                    "focus check unavailable; click effect unverified — "
+                    "confirm the target field has focus before typing",
+                )
+            focused = self._provider.focused_control()
+            where = (
+                f"{focused.get('role')}/{focused.get('name')!r} "
+                f"(aid={focused.get('automation_id')!r})"
+                if focused
+                else "no focused control"
+            )
+            return _result(
+                True,
+                contains,
+                "focus is on the clicked field"
+                if contains
+                else f"focus did NOT move to the clicked field; it is on {where}",
             )
 
         return _result(
@@ -1106,6 +1138,17 @@ class Window:
         except (ProviderError, StaleRefError):
             return False
 
+    def verify_focus(self, element: ElementHandle) -> bool:
+        """Check (once, no retry) that keyboard focus is on the element or a descendant."""
+        try:
+            resolved = self._resolve(element.element.ref)
+        except (ProviderError, StaleRefError):
+            return False
+        try:
+            return self._provider.focus_contains(resolved) is True
+        except NotImplementedError:
+            return False
+
     def batch(
         self,
         steps: list[dict],
@@ -1127,8 +1170,11 @@ class Window:
           - ``locator``: optional dict with role/name/automation_id to
             resolve an element at execution time instead of using a ref
           - ``id``: optional step identifier echoed in results
-          - ``verify``: optional — verify_value/verify_state/verify_visible
-            after the action and include the result in the output
+          - ``verify``: optional — verify_value/verify_state/verify_visible/
+            verify_focus after the action and include the result in the
+            output. ``verify: "focus"`` (click_element only) checks that
+            keyboard focus landed on the clicked element or a descendant —
+            the cheap guard against typing into the wrong field.
           - ``as``: optional name (element actions and wait_for_element
             only) — capture the produced element's ref so later steps can
             reference it as ``"$name"``
@@ -1454,6 +1500,10 @@ class Window:
                 )
             if verify is not None and verify in ("value", "state") and "expected" not in step:
                 errors.append(f"step {i}: verify={verify!r} requires 'expected'")
+            if verify is not None and verify == "focus" and action != "click_element":
+                errors.append(
+                    f"step {i}: verify='focus' is only supported for click_element, got {action!r}"
+                )
             as_name = step.get("as")
             if as_name is not None:
                 if not isinstance(as_name, str) or not re.fullmatch(
@@ -1639,6 +1689,8 @@ class Window:
                         passed = self.verify_state(handle, step["expected"])
                     elif verify == "visible":
                         passed = self.verify_visible(handle)
+                    elif verify == "focus":
+                        passed = self.verify_focus(handle)
                     else:
                         passed = False
                     result["verification"] = {"performed": True, "passed": passed}

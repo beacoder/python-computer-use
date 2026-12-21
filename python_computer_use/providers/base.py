@@ -235,6 +235,13 @@ class DesktopProvider(abc.ABC):
         """
         return None
 
+    def focus_contains(self, element: Element) -> bool | None:
+        """Whether keyboard focus is on *element* or one of its descendants.
+
+        Optional capability: default returns None (unverified, not failure).
+        """
+        return None
+
     def read_element(self, element: Element) -> Element:
         """Re-read one element's live state (states, value, rect) without a tree walk.
 

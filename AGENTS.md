@@ -101,6 +101,19 @@ venv must exist at `./venv` or it cannot resolve imports.
   element (the snapshot history is bounded, so per-element snapshots evict
   useful history fast). Ref lookup is O(1) via a ref index; snapshots expire
   automatically (age + count) on every `new_snapshot`.
+- **Click focus verification**: `verified_element_action("click_element")`
+  on an editable target (value pattern) checks via the optional provider
+  capability `focus_contains(element)` (Windows: `GetFocusedElement` +
+  RawViewWalker parent walk comparing `GetRuntimeId()`, capped at 64
+  levels) that keyboard focus landed on the element or a descendant — a
+  click that fails to transfer focus is `ok=false` instead of a silent
+  false success. `None` from the provider = "unverified" (ok stays true,
+  `performed: false`). Batch steps can request the same check with
+  `verify: "focus"` (click_element only), and the MCP `verify` tool
+  supports `check="focus"`. NOTE: UIA nodes expose RuntimeId via
+  `GetRuntimeId()`, NOT `CurrentRuntimeId` (that attribute does not exist;
+  `_element_props` used to read it inside a suppress and silently stored
+  empty runtime ids for uncached nodes).
 - **UIA control-type table must match the real ids** (`providers/windows.py:
   UIA_CONTROL_TYPE_NAMES` — Edit = 50004, ListItem = 50007, Text = 50020,
   Document = 50030, ...); a shifted entry renames every role an agent

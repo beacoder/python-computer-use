@@ -497,6 +497,7 @@ def _post_click(hwnd: int, x: int, y: int, button: str) -> None:
 # 50004, ListItem = 50007, Text = 50020, Document = 50030, ...).  A table
 # that is off by a few entries silently renames every role an agent filters
 # on: Chrome's <textarea>/<input> are control type Edit (50004).
+UIA_WINDOW = 50032
 UIA_CONTROL_TYPE_NAMES = {
     50000: "button",
     50001: "calendar",
@@ -820,7 +821,7 @@ def _element_props(el: Any, mod: Any, cached: bool = False) -> dict[str, Any] | 
         help_text = getattr(el, pre + "HelpText") or ""
     runtime_id: tuple[int, ...] = ()
     with contextlib.suppress(Exception):
-        rid = el.GetCachedPropertyValue(30000) if cached else el.CurrentRuntimeId
+        rid = el.GetCachedPropertyValue(30000) if cached else el.GetRuntimeId()
         runtime_id = tuple(int(v) for v in rid)
     return {
         "role": role,
@@ -960,6 +961,65 @@ class WindowsProvider(DesktopProvider):
         except Exception:
             pass
         return info
+
+    def focus_contains(self, element: Element) -> bool | None:
+        """True when keyboard focus is on *element* or a descendant.
+
+        Fast path: identity + RuntimeId match. Otherwise walk up from the
+        focused element (capped 64 levels) comparing RuntimeIds. Uses
+        RuntimeId, not object identity (comtypes wraps each access in a
+        fresh object). Returns None when UIA cannot answer.
+        """
+        try:
+            uia = self._get_uia()
+            focused = uia.auto.GetFocusedElement()
+            if focused is None or not focused:
+                return None
+            try:
+                focused_rid = tuple(int(v) for v in focused.GetRuntimeId())
+            except Exception:
+                return None
+            try:
+                focused_identity = (
+                    UIA_CONTROL_TYPE_NAMES.get(
+                        int(focused.CurrentControlType),
+                        f"control_{int(focused.CurrentControlType)}",
+                    ),
+                    focused.CurrentName or "",
+                    focused.CurrentAutomationId or "",
+                )
+            except Exception:
+                focused_identity = None
+            # Fast path: focus is the clicked control itself.
+            if focused_identity == element.identity and (
+                not element.runtime_id or element.runtime_id == focused_rid
+            ):
+                return True
+            if not element.runtime_id:
+                return None
+            node = focused
+            for _ in range(64):
+                try:
+                    if tuple(int(v) for v in node.GetRuntimeId()) == element.runtime_id:
+                        return True
+                except Exception:
+                    return None
+                try:
+                    node = uia.walker.GetParentElement(node)
+                except Exception:
+                    return None
+                if node is None or not node:
+                    return None
+                try:
+                    if int(node.CurrentControlType) == UIA_WINDOW:
+                        return False
+                except Exception:
+                    return None
+            return None
+        except (ProviderError, ElementNotFoundError, AmbiguousElementError):
+            return None
+        except Exception:
+            return None
 
     # --- Windows -----------------------------------------------------------
 

@@ -153,9 +153,16 @@ class FakeProvider(DesktopProvider):
         # activate_window call count + "focus lands after N activations"
         self.activate_calls = 0
         self.activate_succeeds_after: int | None = None
-        # focused_control() fixture: the control that owns keyboard focus.
-        # None -> the provider cannot report a focused control.
+        # focused_control() fixture: None -> provider cannot report focus.
         self.focused: dict | None = None
+        # click_element moves focus here instead of the clicked element.
+        self.click_focus_override: dict | None = None
+        # click_element moves focus to an inner child (rich-text editor).
+        self.click_focus_descendant = False
+        # focus_contains returns False (focus elsewhere, not None).
+        self.focus_contains_false = False
+        # click_element clears focus (focused_control returns None).
+        self.click_clears_focus = False
         # when set, type_text appends this instead of the typed text
         # (simulates an input method mangling / dropping characters)
         self.type_mangle: str | None = None
@@ -300,6 +307,39 @@ class FakeProvider(DesktopProvider):
 
     def click_element(self, element):
         self.calls.append(("click_element", element.identity))
+        if self.click_clears_focus:
+            self.focused = None
+        elif self.click_focus_override is not None:
+            self.focused = dict(self.click_focus_override)
+        elif "value" in element.patterns:
+            focused = {
+                "role": element.role,
+                "name": element.name,
+                "automation_id": element.automation_id,
+            }
+            if self.click_focus_descendant:
+                # Focus lands on an inner child.
+                focused["automation_id"] = element.automation_id + "child"
+            focused["value"] = self.values.get(element.identity, "")
+            self.focused = focused
+
+    def focus_contains(self, element):
+        if self.focus_contains_false:
+            return False
+        focused = self.focused
+        if focused is None:
+            return None
+        if (
+            focused.get("role") == element.role
+            and focused.get("name") == element.name
+            and focused.get("automation_id") == element.automation_id
+        ):
+            return True
+        return (
+            focused.get("role") == element.role
+            and focused.get("name") == element.name
+            and focused.get("automation_id") == element.automation_id + "child"
+        )
 
     def set_value(self, element, value):
         self.calls.append(("set_value", element.identity, value))
@@ -1060,6 +1100,105 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(res["verification"]["performed"])
         self.assertIn("cannot be verified", res["verification"]["detail"])
 
+    def test_verified_click_editable_focus_lands(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verification"]["performed"])
+        self.assertTrue(res["verification"]["passed"])
+        self.assertIn("focus is on the clicked field", res["verification"]["detail"])
+
+    def test_verified_click_editable_focus_stays_away(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.click_focus_override = {
+            "role": "edit",
+            "name": "Other",
+            "automation_id": "other",
+            "value": "",
+        }
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["verification"]["performed"])
+        self.assertFalse(res["verification"]["passed"])
+        self.assertIn("did NOT move", res["verification"]["detail"])
+        self.assertIn("Other", res["verification"]["detail"])
+
+    def test_verified_click_editable_focus_on_descendant(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.click_focus_descendant = True
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verification"]["passed"])
+
+    def test_verified_click_editable_focus_unavailable(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.focused = None
+        self.desktop.provider.click_focus_override = None
+
+        def no_focus(_element):
+            return None
+
+        self.desktop.provider.focus_contains = no_focus  # type: ignore[method-assign]
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["verification"]["performed"])
+        self.assertIn("focus check unavailable", res["verification"]["detail"])
+
+    def test_verify_focus(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        self.assertFalse(excel.verify_focus(handle))
+        excel.verified_element_action("click_element", handle)
+        self.assertTrue(excel.verify_focus(handle))
+
+    def test_verified_click_editable_focus_unsupported_provider(self):
+        excel = self.desktop.connect("Excel")
+
+        def unsupported(_element):
+            raise NotImplementedError
+
+        self.desktop.provider.focus_contains = unsupported  # type: ignore[method-assign]
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["verification"]["performed"])
+        self.assertIn("focus check unavailable", res["verification"]["detail"])
+
+    def test_verified_click_editable_focus_on_descendant_no_value(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.click_focus_override = {
+            "role": "edit",
+            "name": "Title",
+            "automation_id": "edtTitlechild",
+        }
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verification"]["passed"])
+
+    def test_verified_click_editable_focus_elsewhere_no_focused_control(self):
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.click_clears_focus = True
+        self.desktop.provider.focus_contains_false = True
+        handle = excel.find(role="edit", name="Title")
+        res = excel.verified_element_action("click_element", handle)
+        self.assertFalse(res["ok"])
+        self.assertIn("no focused control", res["verification"]["detail"])
+
+    def test_verify_focus_unsupported_provider(self):
+        excel = self.desktop.connect("Excel")
+
+        def unsupported(_element):
+            raise NotImplementedError
+
+        self.desktop.provider.focus_contains = unsupported  # type: ignore[method-assign]
+        handle = excel.find(role="edit", name="Title")
+        self.assertFalse(excel.verify_focus(handle))
+
     def test_verify_element_effect_reports_gone_element(self):
         excel = self.desktop.connect("Excel")
         chk = excel.find(role="checkbox", name="Gridlines")
@@ -1648,6 +1787,39 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(result["results"][0]["verified"])
         self.assertFalse(result["results"][1]["verified"])
 
+    def test_batch_click_verify_focus(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        ref = handle.element.ref
+        result = excel.batch(
+            [
+                {"action": "click_element", "ref": ref, "verify": "focus"},
+                {"action": "click_element", "ref": ref, "verify": "focus"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["results"][0]["verification"]["passed"])
+        self.assertTrue(result["results"][1]["verification"]["passed"])
+        self.desktop.provider.click_focus_override = {
+            "role": "edit",
+            "name": "Other",
+            "automation_id": "other",
+            "value": "",
+        }
+        result = excel.batch([{"action": "click_element", "ref": ref, "verify": "focus"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["results"][0]["status"], "verification_failed")
+        self.assertFalse(result["results"][0]["verification"]["passed"])
+
+    def test_batch_verify_focus_rejected_for_non_click(self):
+        excel = self.desktop.connect("Excel")
+        handle = excel.find(role="edit", name="Title")
+        result = excel.batch(
+            [{"action": "set_value", "ref": handle.element.ref, "value": "x", "verify": "focus"}]
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("only supported for click_element", result["validation_errors"][0])
+
     def test_batch_locator(self):
         notepad = self.desktop.connect("Notepad")
         result = notepad.batch(
@@ -2092,6 +2264,9 @@ class CoreTests(unittest.TestCase):
             def GetCurrentPattern(self, _pid):
                 return None
 
+            def GetRuntimeId(self):
+                return self.CurrentRuntimeId
+
         class FakeWalker:
             def __init__(self, root):
                 self._root = root
@@ -2175,6 +2350,86 @@ class CoreTests(unittest.TestCase):
         ):
             prov._locate(root, el2)
         self.assertIn("search cap", str(ctx.exception))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_focus_contains(self):
+        from python_computer_use.providers.windows import WindowsProvider
+
+        class FNode:
+            def __init__(self, name, aid, rid, ctype, parent=None):
+                self.CurrentName = name
+                self.CurrentAutomationId = aid
+                self.CurrentRuntimeId = rid
+                self.CurrentControlType = ctype
+                self._parent = parent
+
+            def GetRuntimeId(self):
+                return self.CurrentRuntimeId
+
+        class FAuto:
+            def __init__(self, focused):
+                self._focused = focused
+
+            def GetFocusedElement(self):
+                return self._focused
+
+        class FWalker:
+            def GetParentElement(self, node):
+                return node._parent if node._parent is not None else None
+
+        prov = WindowsProvider()
+        prov._uia = type("U", (), {"mod": type("M", (), {})(), "walker": None, "cache": None})()
+        prov._uia.auto = FAuto(None)
+        prov._uia.walker = FWalker()
+
+        edit = Element(
+            "e1",
+            "edit",
+            "Title",
+            "edtTitle",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("edit", "Title", "edtTitle"),
+            runtime_id=(1, 2, 5),
+        )
+        # No focus -> None (unverified).
+        self.assertIsNone(prov.focus_contains(edit))
+        # Fast path: focus is the element itself.
+        prov._uia.auto = FAuto(FNode("Title", "edtTitle", (1, 2, 5), 50004))
+        self.assertTrue(prov.focus_contains(edit))
+        # Fast path without RuntimeId: identity match suffices.
+        edit_norid = Element(
+            "e2",
+            "edit",
+            "Title",
+            "edtTitle",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("edit", "Title", "edtTitle"),
+        )
+        self.assertTrue(prov.focus_contains(edit_norid))
+        # Identity match but different RuntimeId (duplicate): -> None.
+        prov._uia.auto = FAuto(FNode("Title", "edtTitle", (1, 2, 99), 50004))
+        self.assertIsNone(prov.focus_contains(edit))
+        prov._uia.auto = FAuto(FNode("Title", "edtTitle", (1, 2, 5), 50004))
+        # Descendant: parent chain reaches the element's RuntimeId.
+        inner = FNode(
+            "doc", "", (1, 2, 6), 50030, parent=FNode("Title", "edtTitle", (1, 2, 5), 50004)
+        )
+        prov._uia.auto = FAuto(inner)
+        self.assertTrue(prov.focus_contains(edit))
+        # Window boundary: focus in another window -> False.
+        other = FNode("OK", "CloseButton", (9, 9, 1), 50000, parent=FNode("Win", "", (9, 9), 50032))
+        prov._uia.auto = FAuto(other)
+        self.assertFalse(prov.focus_contains(edit))
+        # Walks to desktop root without hitting target -> None.
+        deep = FNode("a", "", (3, 3, 1), 50020, parent=FNode("b", "", (3, 3), 50033))
+        prov._uia.auto = FAuto(deep)
+        self.assertIsNone(prov.focus_contains(edit))
 
     def test_create_provider(self):
         import platform

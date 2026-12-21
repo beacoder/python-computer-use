@@ -58,7 +58,7 @@ WaitCondition = Literal[
     "window",
     "window_closed",
 ]
-VerifyCheck = Literal["value", "state", "visible"]
+VerifyCheck = Literal["value", "state", "visible", "focus"]
 ImageFormat = Literal["png", "jpeg"]
 MouseButton = Literal["left", "right", "middle"]
 OnError = Literal["stop", "continue", "abort"]
@@ -110,6 +110,7 @@ _VERIFY_REQUIRES: dict[str, tuple[str, ...]] = {
     "value": ("expected",),
     "state": ("state",),
     "visible": (),
+    "focus": (),
 }
 
 
@@ -596,8 +597,12 @@ def build_server() -> MCPServer:
             "- Element actions (click_element, set_value, toggle, select, "
             "expand, collapse) re-read the UIA tree afterwards: set_value "
             "reads the value back, toggle requires a state change, "
-            "select/expand/collapse require the target state. verification "
-            "reports {performed, passed, detail, before, after}.\n"
+            "select/expand/collapse require the target state. "
+            "click_element on an editable field additionally checks that "
+            "keyboard focus moved to it (or a descendant) — a click that "
+            "fails to transfer focus is reported ok=false instead of "
+            "passing silently. verification reports {performed, passed, "
+            "detail, before, after}.\n"
             "- Input actions (type_text, keypress, hotkey, click, ...) "
             "accept an optional window_id as the INTENDED target: if neither "
             "that window nor a dialog it owns is foreground, the input is refused with "
@@ -765,8 +770,10 @@ def build_server() -> MCPServer:
             "wait_for_state_change, wait_for_value, wait_for_stable, "
             "wait_for_active, screenshot, observe, verify_value, verify_state, "
             "verify_visible.\n\n"
-            "Optional 'verify' (value/state/visible) on element actions runs "
-            "a post-action check. 'on_error' controls failure handling: "
+            "Optional 'verify' (value/state/visible/focus) on element "
+            "actions runs a post-action check; verify='focus' (click_element "
+            "only) confirms keyboard focus landed on the clicked element or "
+            "a descendant. 'on_error' controls failure handling: "
             "stop (default), continue, or abort.\n\n"
             "Wait steps (wait_for_*) are self-verifying: when the condition "
             "is not met within the timeout the step is marked failed (with "
@@ -976,7 +983,9 @@ def build_server() -> MCPServer:
             "- check='state': Verify element's states contain the given state. "
             "Requires ref and state.\n"
             "- check='visible': Verify element is visible (not offscreen). "
-            "Requires ref.\n\n"
+            "Requires ref.\n"
+            "- check='focus': Verify keyboard focus is on the element or a "
+            "descendant. Requires ref.\n\n"
             "Returns {verified: bool}."
         ),
         annotations=_RO,
@@ -1002,6 +1011,8 @@ def build_server() -> MCPServer:
             ok = w.verify_state(handle, state)
         elif check == "visible":
             ok = w.verify_visible(handle)
+        elif check == "focus":
+            ok = w.verify_focus(handle)
         else:
             raise ValueError(f"Unknown verify check: {check!r}")
         return _text({"ref": ref, "verified": ok})

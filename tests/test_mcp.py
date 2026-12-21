@@ -673,6 +673,17 @@ class McpServerTests(unittest.TestCase):
         result = self._call("verify", check="visible", window_id="w2", ref=ref)
         self.assertFalse(result.is_error)
 
+    def test_verify_focus(self):
+        found = self._call("observe", window_id="w2", mode="find", role="edit", name="Title")
+        ref = json.loads(found.content[0].text)[0]["ref"]
+        result = self._call("verify", check="focus", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+        self.assertFalse(json.loads(result.content[0].text)["verified"])
+        self._call("act", action="click_element", window_id="w2", ref=ref)
+        result = self._call("verify", check="focus", window_id="w2", ref=ref)
+        self.assertFalse(result.is_error)
+        self.assertTrue(json.loads(result.content[0].text)["verified"])
+
     def test_verify_unknown_check_errors(self):
         result = self._call("verify", check="bogus", window_id="w2", ref="x")
         self.assertTrue(result.is_error)
