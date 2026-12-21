@@ -66,6 +66,11 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
     activation still proceeds.
 - **Element refs**: `observe()`/`find()` register elements in a snapshot;
   every action re-resolves the ref (`StaleRefError` if gone).
+  - Provider-side COM node cache (`WindowsProvider._node_cache`): bounded
+    LRU keyed by `(window_id, runtime_id)` — RuntimeId is unique only per
+    UIA provider process, so the window scopes the key. Populated by
+    `capture_tree` and by `_locate` results; a hit is validated
+    (RuntimeId + identity) before use, else it falls back to FindAll/walk.
   - Optional `read_element`/`find_elements` (UIA FindAll) replace tree
     walks; `NotImplementedError` falls back to walking (`Desktop._fast`).
   - Among identical controls the original RuntimeId wins, else

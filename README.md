@@ -105,7 +105,7 @@ Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · *
 ## How it works
 
 - **Accessibility-first**: UI Automation for discovery and actions; raw coordinates + typing as fallback for self-drawn UIs.
-- **Snapshot + ref lifecycle**: `observe()` returns elements with refs; every action re-resolves its ref against a fresh tree and raises `StaleRefError` if the UI changed — never retry a stale ref, re-observe.
+- **Snapshot + ref lifecycle**: `observe()` returns elements with refs; actions reuse the cached UIA reference from the snapshot when it is still valid, otherwise re-resolve the ref and raise `StaleRefError` if the UI changed — never retry a stale ref, re-observe.
 - **Verify, don't assume**: `verify_value` / `verify_state` / `verify_visible` confirm your action landed; `type_text` reads the focused control's value back after typing and reports a mismatch, and every input response names the focused control (`delivered_to.focused`) so "typed into the wrong box" is visible immediately.
 - **Multi-monitor aware**: on multi-monitor hosts `activate_window` moves the controlled window off the monitor the terminal runs on (maximize state preserved, `prefer_free_monitor=false` to opt out) so you can watch the automation; the result reports what happened under `monitor`. The terminal is found via the console window, the process ancestry, or — when a launcher cut that chain — a foreground terminal/IDE host; if it cannot be identified, nothing moves.
 - **Multi-line typing**: `type_text("a\nb")` presses Enter between lines (`\t` presses Tab) instead of dropping the newline; for text areas that expose a value pattern prefer `set_value`, which is one call and read back verbatim.

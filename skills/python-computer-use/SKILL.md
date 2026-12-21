@@ -14,8 +14,15 @@ Prefer element actions (refs or locators) when the accessibility tree exposes th
 
 **Observe → Act → Verify → Recover.**
 
-- `observe` before acting; re-observe when the UI is not what you expect.
-- Batch independent actions whenever possible; batch every sequence you already know; use `act` when a step's outcome decides the next one.
+- Observe only when you need UI information; reuse refs while
+  their snapshot is valid. Re-observe when the UI changes or a
+  ref goes stale.
+- Plan the full sequence before acting: if the steps are
+  predictable, submit them as one batch instead of one call per
+  step.
+- Batch independent actions whenever possible; batch every
+  sequence you already know; use `act` when a step's outcome
+  decides the next one.
 - `ok: true` means the action ran and its built-in check (if any) passed, not that the task succeeded. Check outcomes that matter.
 - On failure, read the error and the current state before retrying.
 
@@ -41,6 +48,8 @@ Combine them when both matter.
   UI was not walked: use `find`. Pass `format="outline"` for one text
   line per element (about 4x smaller) and `interactive_only=true` to keep
   only actionable controls.
+- Snapshot records are the UI at observation time; `info` reads
+  stored data, not current state.
 - `find`: `{snapshot_id, count, truncated, elements}` matching `role` /
   `name` / `automation_id` (exact match) across the whole window, up to
   `max_elements` (3000). `truncated: true` means matches may be missing.
@@ -160,9 +169,10 @@ JSON array:
 
 ## Patterns
 
-**Refs** are re-located by role, name, automation_id and UIA RuntimeId,
-so they survive redraws but go stale when the element is removed or
-renamed. Use `locator` steps for elements that come and go.
+**Refs** reuse cached UIA references from their snapshot instead
+of re-walking the tree. They go stale when the element is removed
+or the UI changes: re-observe and use fresh refs. Use `locator`
+steps for elements that come and go.
 
 **Owner-drawn UI** (no useful tree): screenshot, `click` with
 `coordinate_space="image"` + `image_id` / `type_text`, screenshot again to confirm.

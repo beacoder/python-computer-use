@@ -2799,6 +2799,152 @@ class CoreTests(unittest.TestCase):
         self.assertIn("search cap", str(ctx.exception))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_node_cache_hit_and_invalidation(self):
+        import python_computer_use.providers.windows as winmod
+        from python_computer_use.providers.windows import WindowsProvider
+
+        class CNode:
+            def __init__(self, rid, dead=False):
+                self.CurrentRuntimeId = rid
+                self.CurrentControlType = 50000
+                self.CurrentName = "OK"
+                self.CurrentAutomationId = ""
+                self.CurrentIsEnabled = True
+                self.CurrentIsOffscreen = False
+                self.CurrentBoundingRectangle = type(
+                    "R", (), {"left": 0, "top": 0, "right": 10, "bottom": 10}
+                )()
+                self.CurrentLabeledBy = None
+                self.CurrentHelpText = ""
+                self._dead = dead
+                self._children = []
+
+            def GetRuntimeId(self):
+                if self._dead:
+                    raise RuntimeError("NULL COM pointer access")
+                return self.CurrentRuntimeId
+
+            def GetCurrentPattern(self, _pid):
+                return None
+
+        class CWalker:
+            def __init__(self, root):
+                self._root = root
+
+            def GetFirstChildElement(self, node):
+                return node._children[0] if node._children else None
+
+            def GetNextSiblingElement(self, node):
+                return None
+
+        prov = WindowsProvider()
+        prov._uia = type("U", (), {"mod": type("M", (), {})(), "walker": None, "cache": None})()
+        el = Element(
+            "e1",
+            "button",
+            "OK",
+            "",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("button", "OK", ""),
+            runtime_id=(1, 2, 7),
+        )
+
+        # 1. Live cached node is returned without touching the walker.
+        live = CNode((1, 2, 7))
+        prov._node_cache[("w1", (1, 2, 7))] = live
+        prov._uia.walker = None
+        self.assertIs(prov._locate(None, el), live)
+
+        # 2. Dead cached node is evicted; walk finds the live control and caches it.
+        dead = CNode((1, 2, 7), dead=True)
+        prov._node_cache[("w1", (1, 2, 7))] = dead
+        root = CNode((1, 2))
+        child = CNode((1, 2, 7))
+        child._parent = root
+        root._children.append(child)
+        prov._uia.walker = CWalker(root)
+        self.assertIs(prov._locate(root, el), child)
+        self.assertIs(prov._node_cache[("w1", (1, 2, 7))], child)
+
+        # 2b. Same RuntimeId in another window is a different cache entry.
+        other = CNode((1, 2, 7))
+        prov._node_cache[("w2", (1, 2, 7))] = other
+        el2 = Element(
+            "e2",
+            "button",
+            "OK",
+            "",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w2",
+            ("button", "OK", ""),
+            runtime_id=(1, 2, 7),
+        )
+        self.assertIs(prov._locate(None, el2), other)
+        self.assertIs(prov._node_cache[("w1", (1, 2, 7))], child)
+
+        # 2c. Same RuntimeId but a renamed control is not the element: evicted.
+        renamed = CNode((1, 2, 7))
+        renamed.CurrentName = "Cancel"
+        prov._node_cache[("w1", (1, 2, 7))] = renamed
+        self.assertIs(prov._locate(root, el), child)
+        self.assertIs(prov._node_cache[("w1", (1, 2, 7))], child)
+
+        # 3. Cache is bounded: oldest entries evict first.
+        with patch.object(winmod, "_NODE_CACHE_MAX", 2):
+            prov._node_cache.clear()
+            prov._cache_node(
+                CNode((1, 2, 1)),
+                Element(
+                    "a",
+                    "button",
+                    "A",
+                    "",
+                    True,
+                    Rect(0, 0, 1, 1),
+                    None,
+                    "w1",
+                    ("button", "A", ""),
+                    runtime_id=(1, 2, 1),
+                ),
+            )
+            prov._cache_node(
+                CNode((1, 2, 2)),
+                Element(
+                    "b",
+                    "button",
+                    "B",
+                    "",
+                    True,
+                    Rect(0, 0, 1, 1),
+                    None,
+                    "w1",
+                    ("button", "B", ""),
+                    runtime_id=(1, 2, 2),
+                ),
+            )
+            prov._cache_node(
+                CNode((1, 2, 3)),
+                Element(
+                    "c",
+                    "button",
+                    "C",
+                    "",
+                    True,
+                    Rect(0, 0, 1, 1),
+                    None,
+                    "w1",
+                    ("button", "C", ""),
+                    runtime_id=(1, 2, 3),
+                ),
+            )
+        self.assertEqual(set(prov._node_cache), {("w1", (1, 2, 2)), ("w1", (1, 2, 3))})
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
     def test_focus_contains(self):
         from python_computer_use.providers.windows import WindowsProvider
 

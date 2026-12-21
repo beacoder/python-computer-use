@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -693,6 +694,9 @@ _CACHED_PROPERTY_IDS = (
 _TREE_TIMEOUT_S = 20.0
 # Healthy UIA FindAll finishes in ms; past 5s the tree is pathological, fail fast.
 _LOCATE_TIMEOUT_S = 5.0
+# Bounded LRU of live COM nodes by (window, RuntimeId): re-locating a
+# cached control skips FindAll/walk; evicted on overflow or failed validation.
+_NODE_CACHE_MAX = 2048
 # Pause after the Enter sent between typed lines (see type_text): gives
 # autocomplete / list-continuation handlers time to settle.
 _TYPE_LINE_DELAY_S = 0.02
@@ -1027,6 +1031,31 @@ class WindowsProvider(DesktopProvider):
         self._uia = None
         self._hwnds: dict[str, int] = {}
         self._next_hwnd = 1
+        self._node_cache: OrderedDict[tuple[str, tuple[int, ...]], Any] = OrderedDict()
+
+    def _cache_node(self, node: Any, element: Element) -> None:
+        """Remember a live COM node under (window, RuntimeId) — bounded LRU."""
+        if not element.runtime_id:
+            return
+        key = (element.window_id, element.runtime_id)
+        self._node_cache[key] = node
+        self._node_cache.move_to_end(key)
+        while len(self._node_cache) > _NODE_CACHE_MAX:
+            self._node_cache.popitem(last=False)
+
+    def _node_alive(self, node: Any, element: Element) -> bool:
+        """RuntimeId + identity must both match; a dead node raises and counts as gone."""
+        try:
+            if tuple(int(v) for v in node.GetRuntimeId()) != element.runtime_id:
+                return False
+            ctype = UIA_CONTROL_TYPE_NAMES.get(node.CurrentControlType, "")
+            return (
+                ctype,
+                node.CurrentName or "",
+                node.CurrentAutomationId or "",
+            ) == element.identity
+        except Exception:
+            return False
 
     @property
     def platform_name(self) -> str:
@@ -1398,6 +1427,7 @@ class WindowsProvider(DesktopProvider):
             )
             elements.append(el)
             el_by_node[id(node)] = el
+            self._cache_node(node, el)
             if parent is not None:
                 # Refs don't exist yet (StateManager assigns them after the
                 # walk), so link the parent object directly; new_snapshot
@@ -1408,18 +1438,24 @@ class WindowsProvider(DesktopProvider):
         return TreeCapture(elements=elements, truncated=truncated[0])
 
     def _locate(self, root: Any, element: Element):
-        """Re-locate *element*: an in-app FindAll on its identity, else a tree walk.
-
-        FindAll runs inside the target process and returns only the few nodes
-        sharing the identity, instead of reading every node over COM.
-        """
+        """Re-locate *element*: cached COM node, else in-app FindAll, else walk."""
+        if element.runtime_id:
+            key = (element.window_id, element.runtime_id)
+            node = self._node_cache.get(key)
+            if node is not None and self._node_alive(node, element):
+                self._node_cache.move_to_end(key)
+                return node
+            self._node_cache.pop(key, None)
         try:
-            return self._locate_fast(root, element)
+            node = self._locate_fast(root, element)
         except (AmbiguousElementError, ElementNotFoundError):
             raise
         except Exception:
-            pass  # FindAll unavailable or failed: walk instead
-        return self._locate_walk(root, element)
+            node = None  # FindAll unavailable or failed: walk instead
+        if node is None:
+            node = self._locate_walk(root, element)
+        self._cache_node(node, element)
+        return node
 
     def _locate_fast(self, root: Any, element: Element):
         uia = self._get_uia()
