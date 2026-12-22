@@ -31,6 +31,7 @@ from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
+    ProviderUnavailableError,
     StaleRefError,
     WindowNotFoundError,
 )
@@ -1086,6 +1087,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(strip_auto_list_marker("- item", ""), "- item")
         self.assertEqual(strip_auto_list_marker("plain", "- "), "plain")
 
+    def test_strip_auto_list_marker_keeps_marker_after_existing_item(self):
+        from python_computer_use.core.desktop import strip_auto_list_marker
+
+        # Last line is earlier content, not a fresh auto-inserted marker.
+        self.assertEqual(strip_auto_list_marker("- item", "- old item"), "- item")
+        self.assertEqual(strip_auto_list_marker("2. b", "1. a"), "2. b")
+
+    def test_settled_last_line_waits_for_the_enter(self):
+        from python_computer_use.core.desktop import settled_last_line
+
+        reads = iter([{"value": "- a"}, {"value": "- a"}, {"value": "- a\n- "}])
+        self.assertEqual(settled_last_line(lambda: next(reads), "- a"), "- ")
+        plain = iter([{"value": "x\r\n"}])  # plain editor: empty new line
+        self.assertEqual(settled_last_line(lambda: next(plain), "x"), "")
+        self.assertIsNone(settled_last_line(lambda: {"role": "edit"}, "- a"))
+        stuck = settled_last_line(lambda: {"value": "- a"}, "- a")
+        self.assertEqual(stuck, "- a")  # gives up; "- a" is not bare, so no strip
+        calls = {"n": 0}
+
+        def count():
+            calls["n"] += 1
+            return {"value": "- a"}
+
+        settled_last_line(count, "- a", retries=0)
+        self.assertEqual(calls["n"], 1)  # no waiting once the field is known to lag
+
     def test_strip_auto_list_marker_no_false_positives(self):
         from python_computer_use.core.desktop import strip_auto_list_marker
 
@@ -1867,6 +1894,49 @@ class CoreTests(unittest.TestCase):
         bad = excel._validate_batch_steps([{"action": "observe", "format": "yaml"}])
         self.assertTrue(any("format must be" in e for e in bad))
 
+    def test_wait_for_stable_survives_a_failing_first_read(self):
+        excel = self.desktop.connect("Excel")
+        provider = self.desktop.provider
+        real, calls = provider.capture_tree, {"n": 0}
+
+        def flaky(window_id, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProviderError("COM hiccup")
+            return real(window_id, **kw)
+
+        provider.capture_tree = flaky
+        self.assertTrue(excel.wait_for_stable(timeout=2, interval=0.02, settle=0.05))
+
+    def test_wait_for_element_fails_fast_when_window_closes(self):
+        import time
+
+        excel = self.desktop.connect("Excel")
+        self.desktop.provider.window_gone = True
+
+        def gone(*_a, **_k):
+            raise WindowNotFoundError("Window w2 was closed")
+
+        self.desktop.provider.capture_tree = gone
+        self.desktop.provider.find_elements = gone
+        started = time.monotonic()
+        with self.assertRaises(WindowNotFoundError):
+            excel.wait_for_element(name="Save", timeout=5, interval=0.05)
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_wait_for_element_timeout_names_the_last_error(self):
+        from python_computer_use.providers.base import WaitTimeout
+
+        excel = self.desktop.connect("Excel")
+
+        def broken(*_a, **_k):
+            raise ProviderError("UIA RPC timeout")
+
+        self.desktop.provider.capture_tree = broken
+        self.desktop.provider.find_elements = broken
+        with self.assertRaisesRegex(WaitTimeout, "last error: ProviderError: UIA RPC timeout"):
+            excel.wait_for_element(name="Save", timeout=0.1, interval=0.02)
+
     # ── cancellation and error codes ────────────────────────────────
 
     def test_cancel_event_stops_waits_and_batches(self):
@@ -1904,6 +1974,7 @@ class CoreTests(unittest.TestCase):
             "invalid_argument": ValueError("x"),
             "unsupported": NotImplementedError("x"),
             "provider_error": ProviderError("x"),
+            "unavailable": ProviderUnavailableError("x"),
             "internal": RuntimeError("x"),
         }
         for code, exc in cases.items():
@@ -2736,7 +2807,9 @@ class CoreTests(unittest.TestCase):
 
         prov = WindowsProvider()
         mod = type("M", (), {})()
-        uia = type("U", (), {"mod": mod, "walker": None, "cache": None})()
+        uia = type(
+            "U", (), {"mod": mod, "walker": None, "cache": None, "probe": None, "rid_probe": None}
+        )()
         prov._uia = uia
 
         el = Element(
@@ -2838,7 +2911,17 @@ class CoreTests(unittest.TestCase):
                 return None
 
         prov = WindowsProvider()
-        prov._uia = type("U", (), {"mod": type("M", (), {})(), "walker": None, "cache": None})()
+        prov._uia = type(
+            "U",
+            (),
+            {
+                "mod": type("M", (), {})(),
+                "walker": None,
+                "cache": None,
+                "probe": None,
+                "rid_probe": None,
+            },
+        )()
         el = Element(
             "e1",
             "button",
@@ -2894,6 +2977,73 @@ class CoreTests(unittest.TestCase):
         self.assertIs(prov._locate(root, el), child)
         self.assertIs(prov._node_cache[("w1", (1, 2, 7))], child)
 
+        # 2d. A labeled edit: raw UIA name is empty, stored name came from LabeledBy.
+        field = CNode((1, 2, 9))
+        field.CurrentControlType, field.CurrentName = 50004, ""
+        prov._node_cache[("w1", (1, 2, 9))] = field
+        labeled = Element(
+            "e3",
+            "edit",
+            "File name",
+            "",
+            True,
+            Rect(0, 0, 10, 10),
+            None,
+            "w1",
+            ("edit", "File name", ""),
+            runtime_id=(1, 2, 9),
+        )
+        self.assertIs(prov._locate(None, labeled), field)
+
+        # 2e. A control that left the screen (empty rect) is not reused.
+        hidden = CNode((1, 2, 7))
+        hidden.CurrentBoundingRectangle = type(
+            "R", (), {"left": 0, "top": 0, "right": 0, "bottom": 0}
+        )()
+        prov._node_cache[("w1", (1, 2, 7))] = hidden
+        self.assertIs(prov._locate(root, el), child)
+
+        # 2f. Actions also need the node under the window root; reads don't.
+        class PWalker(CWalker):
+            def GetParentElement(self, node):
+                return getattr(node, "_parent", None)
+
+        detached = CNode((1, 2, 7))  # answers reads but has no parent chain
+        prov._uia.walker = PWalker(root)
+        prov._node_cache[("w1", (1, 2, 7))] = detached
+        self.assertIs(prov._locate(root, el), detached)
+        self.assertIs(prov._locate(root, el, for_action=True), child)
+        self.assertIs(prov._node_cache[("w1", (1, 2, 7))], child)
+        self.assertIs(prov._locate(root, el, for_action=True), child)  # attached: hit
+
+        # 2g. With a UIA cache request: one BuildUpdatedCache read, cached parent walk.
+        class Cached:
+            def __init__(self, live):
+                self._live = live
+                for attr in ("ControlType", "Name", "AutomationId", "BoundingRectangle"):
+                    setattr(self, "Cached" + attr, getattr(live, "Current" + attr))
+
+            def GetCachedPropertyValue(self, _pid):
+                return self._live.GetRuntimeId()
+
+        class CachedNode(CNode):
+            def BuildUpdatedCache(self, _cr):
+                return Cached(self)
+
+        class CachedWalker(PWalker):
+            def GetParentElementBuildCache(self, node, _cr):
+                parent = getattr(getattr(node, "_live", node), "_parent", None)
+                return Cached(parent) if parent is not None else None
+
+        croot = CachedNode((1, 2))
+        cbutton = CachedNode((1, 2, 7))
+        cbutton._parent = croot
+        prov._uia.probe = prov._uia.rid_probe = object()
+        prov._uia.walker = CachedWalker(croot)
+        prov._node_cache[("w1", (1, 2, 7))] = cbutton
+        self.assertIs(prov._locate(croot, el, for_action=True), cbutton)
+        prov._uia.probe = prov._uia.rid_probe = None
+
         # 3. Cache is bounded: oldest entries evict first.
         with patch.object(winmod, "_NODE_CACHE_MAX", 2):
             prov._node_cache.clear()
@@ -2945,6 +3095,51 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(set(prov._node_cache), {("w1", (1, 2, 2)), ("w1", (1, 2, 3))})
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_window_ids_do_not_follow_a_reused_hwnd(self):
+        import python_computer_use.providers.windows as winmod
+        from python_computer_use.providers.windows import WindowsProvider
+
+        prov = WindowsProvider()
+        pids = {100: 1}
+        alive = {100}
+        with (
+            patch.object(winmod, "_window_pid", lambda h: pids[h]),
+            patch.object(winmod.user32, "IsWindow", lambda h: h in alive),
+        ):
+            wid = prov._register_hwnd(100)
+            self.assertEqual(prov._register_hwnd(100), wid)  # same window: same id
+            self.assertEqual(prov._hwnd(wid), 100)
+            prov._node_cache[(wid, (1,))] = object()
+            pids[100] = 2  # window closed, HWND reused by another process
+            with self.assertRaises(WindowNotFoundError):
+                prov._hwnd(wid)
+            self.assertNotIn((wid, (1,)), prov._node_cache)
+            new = prov._register_hwnd(100)
+            self.assertNotEqual(new, wid)
+            alive.clear()  # closed for good
+            with self.assertRaises(WindowNotFoundError):
+                prov._hwnd(new)
+            self.assertEqual(prov._hwnds, {})
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
+    def test_typelib_copy_refreshes_when_stale(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from python_computer_use.providers.windows import _stale_copy
+
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "src.dll"), os.path.join(d, "dst.dll")
+            Path(src).write_bytes(b"v1")
+            self.assertTrue(_stale_copy(src, dst))  # missing
+            Path(dst).write_bytes(b"v1")
+            os.utime(dst, (os.stat(src).st_atime, os.stat(src).st_mtime))
+            self.assertFalse(_stale_copy(src, dst))
+            Path(src).write_bytes(b"v2-new")  # Windows update
+            self.assertTrue(_stale_copy(src, dst))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only")
     def test_focus_contains(self):
         from python_computer_use.providers.windows import WindowsProvider
 
@@ -2971,7 +3166,17 @@ class CoreTests(unittest.TestCase):
                 return node._parent if node._parent is not None else None
 
         prov = WindowsProvider()
-        prov._uia = type("U", (), {"mod": type("M", (), {})(), "walker": None, "cache": None})()
+        prov._uia = type(
+            "U",
+            (),
+            {
+                "mod": type("M", (), {})(),
+                "walker": None,
+                "cache": None,
+                "probe": None,
+                "rid_probe": None,
+            },
+        )()
         prov._uia.auto = FAuto(None)
         prov._uia.walker = FWalker()
 

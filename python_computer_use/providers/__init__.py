@@ -4,6 +4,7 @@ from python_computer_use.providers.base import (
     ElementNotFoundError,
     OperationCancelled,
     ProviderError,
+    ProviderUnavailableError,
     SearchCapError,
     StaleRefError,
     WaitTimeout,
@@ -17,6 +18,7 @@ __all__ = [
     "ElementNotFoundError",
     "OperationCancelled",
     "ProviderError",
+    "ProviderUnavailableError",
     "SearchCapError",
     "StaleRefError",
     "WaitTimeout",
@@ -34,7 +36,7 @@ def create_provider() -> DesktopProvider:
 
         return WindowsProvider()
     if system == "Darwin":
-        raise ProviderError("macOS provider not implemented yet (Phase 5)")
+        raise ProviderUnavailableError("macOS provider not implemented yet (Phase 5)")
     if system == "Linux":
-        raise ProviderError("Linux provider not implemented yet (Phase 5)")
-    raise ProviderError(f"Unsupported platform: {system}")
+        raise ProviderUnavailableError("Linux provider not implemented yet (Phase 5)")
+    raise ProviderUnavailableError(f"Unsupported platform: {system}")

@@ -8,6 +8,7 @@ from python_computer_use.providers.base import (
     ElementNotFoundError,
     OperationCancelled,
     ProviderError,
+    ProviderUnavailableError,
     SearchCapError,
     StaleRefError,
     WaitTimeout,
@@ -27,6 +28,7 @@ HINTS = {
     "unsupported": "use another action (e.g. keyboard or coordinates)",
     "cancelled": "the call was cancelled",
     "provider_error": "retry once; if it fails again, observe and change the plan",
+    "unavailable": "desktop automation is not available here; retrying will not help",
 }
 
 
@@ -55,6 +57,8 @@ def error_code(exc: BaseException) -> str:
         return "unsupported"
     if isinstance(exc, ValueError | TypeError):
         return "invalid_argument"
+    if isinstance(exc, ProviderUnavailableError):
+        return "unavailable"
     if isinstance(exc, ProviderError):
         return "provider_error"
     return "internal"

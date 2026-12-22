@@ -31,6 +31,7 @@ from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
     ProviderError,
+    ProviderUnavailableError,
     SearchCapError,
     WindowNotFoundError,
 )
@@ -479,6 +480,16 @@ def _ancestor_pids() -> list[int]:
     return pids
 
 
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+
+
+def _window_pid(hwnd: int) -> int:
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
 def _window_class(hwnd: int) -> str:
     buf = ctypes.create_unicode_buffer(256)
     if user32.GetClassNameW(hwnd, buf, 256):
@@ -669,6 +680,9 @@ class _Uia:
     # node in the same cross-process call that fetches the node, instead of
     # one round-trip per property.  None disables caching (fallback path).
     cache: Any = None
+    # Small requests for node-cache checks: identity + rect, and RuntimeId only.
+    probe: Any = None
+    rid_probe: Any = None
 
 
 # UIA property ids fetched by the cache request (see _build_cache_request).
@@ -720,29 +734,53 @@ def _build_cache_request(auto: Any) -> Any:
         return None
 
 
+def _stale_copy(src: str, dst: str) -> bool:
+    """True when *dst* is missing or differs from *src* (e.g. after a Windows update)."""
+    try:
+        a, b = os.stat(src), os.stat(dst)
+    except FileNotFoundError:
+        return True
+    return a.st_size != b.st_size or int(a.st_mtime) != int(b.st_mtime)
+
+
+def _small_request(auto: Any, property_ids: tuple[int, ...]) -> Any:
+    """Cache request for just *property_ids* (no patterns); None if refused."""
+    try:
+        cr = auto.CreateCacheRequest()
+        for pid in property_ids:
+            cr.AddProperty(pid)
+        return cr
+    except Exception:
+        return None
+
+
 def _get_uia() -> _Uia:
-    # comtypes generates the wrapper from the type library; the DLL must be
-    # resolvable from the current directory, so copy it to a temp dir first.
+    # comtypes generates the wrapper from the type library, read from a temp
+    # copy of the DLL (refreshed when the system one changes).
     import shutil
 
     import comtypes.client  # type: ignore[import]
 
     src = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "UIAutomationCore.dll")
     dst = os.path.join(tempfile.gettempdir(), "UIAutomationCore.dll")
-    if not os.path.exists(dst):
-        shutil.copy2(src, dst)
-    cwd = os.getcwd()
-    os.chdir(tempfile.gettempdir())
-    try:
-        mod = comtypes.client.GetModule("UIAutomationCore.dll")
-    finally:
-        os.chdir(cwd)
+    if _stale_copy(src, dst):
+        # Copy then rename: another process may be reading the old copy.
+        tmp = f"{dst}.{os.getpid()}.tmp"
+        shutil.copy2(src, tmp)
+        try:
+            os.replace(tmp, dst)
+        except OSError:
+            os.remove(tmp)  # dst is in use; keep the existing copy this time
+    # A full path: no os.chdir, which would change the whole process's cwd.
+    mod = comtypes.client.GetModule(dst)
     auto = comtypes.client.CreateObject(mod.CUIAutomation, interface=mod.IUIAutomation)
     return _Uia(
         mod=mod,
         auto=auto,
         walker=auto.ControlViewWalker,
         cache=_build_cache_request(auto),
+        probe=_small_request(auto, (30000, 30001, 30003, 30005, 30011)),
+        rid_probe=_small_request(auto, (30000,)),
     )
 
 
@@ -1029,7 +1067,9 @@ def _walk(
 class WindowsProvider(DesktopProvider):
     def __init__(self) -> None:
         self._uia = None
-        self._hwnds: dict[str, int] = {}
+        # window_id -> (hwnd, pid); HWNDs are reused, so the pid guards the id.
+        self._hwnds: dict[str, tuple[int, int]] = {}
+        self._ids: dict[int, str] = {}
         self._next_hwnd = 1
         self._node_cache: OrderedDict[tuple[str, tuple[int, ...]], Any] = OrderedDict()
 
@@ -1044,18 +1084,57 @@ class WindowsProvider(DesktopProvider):
             self._node_cache.popitem(last=False)
 
     def _node_alive(self, node: Any, element: Element) -> bool:
-        """RuntimeId + identity must both match; a dead node raises and counts as gone."""
+        """Cached node is still *element*: RuntimeId, identity (raw name may be empty), rect.
+
+        One round trip when a cache request exists; removed controls report an empty rect.
+        """
+        uia = self._get_uia()
         try:
-            if tuple(int(v) for v in node.GetRuntimeId()) != element.runtime_id:
+            if uia.probe is not None:
+                node = node.BuildUpdatedCache(uia.probe)
+                rid = node.GetCachedPropertyValue(30000)
+                pre = "Cached"
+            else:
+                rid = node.GetRuntimeId()
+                pre = "Current"
+            if tuple(int(v) for v in rid) != element.runtime_id:
                 return False
-            ctype = UIA_CONTROL_TYPE_NAMES.get(node.CurrentControlType, "")
-            return (
-                ctype,
-                node.CurrentName or "",
-                node.CurrentAutomationId or "",
-            ) == element.identity
+            ctype = int(getattr(node, pre + "ControlType"))
+            name = getattr(node, pre + "Name") or ""
+            aid = getattr(node, pre + "AutomationId") or ""
+            r = getattr(node, pre + "BoundingRectangle")
         except Exception:
             return False
+        role, want_name, want_aid = element.identity
+        if UIA_CONTROL_TYPE_NAMES.get(ctype, f"control_{ctype}") != role or aid != want_aid:
+            return False
+        if name not in (want_name, ""):
+            return False
+        return r.right - r.left > 0 and r.bottom - r.top > 0
+
+    def _under_root(self, node: Any, root: Any) -> bool:
+        """True when *node* is still in *root*'s control-view subtree (parent walk)."""
+        uia = self._get_uia()
+        try:
+            root_rid = tuple(int(v) for v in root.GetRuntimeId())
+        except Exception:
+            return False
+        current = node
+        for _ in range(_LOCATE_MAX_DEPTH):
+            try:
+                if uia.rid_probe is not None:
+                    current = uia.walker.GetParentElementBuildCache(current, uia.rid_probe)
+                    rid = None if not current else current.GetCachedPropertyValue(30000)
+                else:
+                    current = uia.walker.GetParentElement(current)
+                    rid = None if not current else current.GetRuntimeId()
+            except Exception:
+                return False
+            if not current or rid is None:
+                return False
+            if tuple(int(v) for v in rid) == root_rid:
+                return True
+        return False
 
     @property
     def platform_name(self) -> str:
@@ -1063,7 +1142,12 @@ class WindowsProvider(DesktopProvider):
 
     def _get_uia(self) -> _Uia:
         if self._uia is None:
-            self._uia = _get_uia()
+            try:
+                self._uia = _get_uia()
+            except Exception as exc:
+                raise ProviderUnavailableError(
+                    f"UI Automation failed to start: {type(exc).__name__}: {exc}"
+                ) from exc
         return self._uia
 
     def focused_control(self) -> dict[str, Any] | None:
@@ -1160,19 +1244,35 @@ class WindowsProvider(DesktopProvider):
     # --- Windows -----------------------------------------------------------
 
     def _register_hwnd(self, hwnd: int) -> str:
-        for wid, h in self._hwnds.items():
-            if h == hwnd:
-                return wid
+        pid = _window_pid(hwnd)
+        wid = self._ids.get(hwnd)
+        if wid is not None and self._hwnds[wid][1] == pid:
+            return wid
+        if wid is not None:
+            self._forget(wid)  # the HWND now belongs to another process's window
         wid = f"w{self._next_hwnd}"
         self._next_hwnd += 1
-        self._hwnds[wid] = hwnd
+        self._hwnds[wid] = (hwnd, pid)
+        self._ids[hwnd] = wid
         return wid
+
+    def _forget(self, window_id: str) -> None:
+        hwnd, _ = self._hwnds.pop(window_id)
+        if self._ids.get(hwnd) == window_id:
+            del self._ids[hwnd]
+        for key in [k for k in self._node_cache if k[0] == window_id]:
+            del self._node_cache[key]
 
     def _hwnd(self, window_id: str) -> int:
         try:
-            return self._hwnds[window_id]
+            hwnd, pid = self._hwnds[window_id]
         except KeyError:
             raise WindowNotFoundError(f"Unknown window_id: {window_id}") from None
+        if not user32.IsWindow(hwnd) or _window_pid(hwnd) != pid:
+            # Closed; a reused HWND must not make the old id point at a new window.
+            self._forget(window_id)
+            raise WindowNotFoundError(f"Window {window_id} was closed")
+        return hwnd
 
     def _window_info(self, hwnd: int) -> WindowInfo | None:
         if not user32.IsWindowVisible(hwnd):
@@ -1437,12 +1537,20 @@ class WindowsProvider(DesktopProvider):
                     el._parent = parent_el
         return TreeCapture(elements=elements, truncated=truncated[0])
 
-    def _locate(self, root: Any, element: Element):
-        """Re-locate *element*: cached COM node, else in-app FindAll, else walk."""
+    def _locate(self, root: Any, element: Element, *, for_action: bool = False):
+        """Re-locate *element*: cached COM node, else in-app FindAll, else walk.
+
+        ``for_action``: a cache hit must also still be under *root*, so an
+        action never fires on a control that left the window.
+        """
         if element.runtime_id:
             key = (element.window_id, element.runtime_id)
             node = self._node_cache.get(key)
-            if node is not None and self._node_alive(node, element):
+            if (
+                node is not None
+                and self._node_alive(node, element)
+                and (not for_action or self._under_root(node, root))
+            ):
                 self._node_cache.move_to_end(key)
                 return node
             self._node_cache.pop(key, None)
@@ -1628,7 +1736,7 @@ class WindowsProvider(DesktopProvider):
     def click_element(self, element: Element) -> None:
         uia = self._get_uia()
         root = self._root_element(element.window_id)
-        node = self._locate(root, element)
+        node = self._locate(root, element, for_action=True)
         # Try the most specific pattern first: Invoke (buttons), then Toggle
         # (checkboxes/radios), then SelectionItem (list/tree items). Each
         # QueryInterface can raise on a NULL pattern pointer, so guard all.
@@ -1675,7 +1783,7 @@ class WindowsProvider(DesktopProvider):
     def set_value(self, element: Element, value: str) -> None:
         uia = self._get_uia()
         root = self._root_element(element.window_id)
-        node = self._locate(root, element)
+        node = self._locate(root, element, for_action=True)
         try:
             val = node.GetCurrentPattern(UIA_VALUE)
         except Exception:
@@ -1701,7 +1809,7 @@ class WindowsProvider(DesktopProvider):
     def _pattern_node(self, element: Element, pattern_id: int, pattern_name: str):
         uia = self._get_uia()
         root = self._root_element(element.window_id)
-        node = self._locate(root, element)
+        node = self._locate(root, element, for_action=True)
         try:
             pat = node.GetCurrentPattern(pattern_id)
         except Exception:
@@ -1917,10 +2025,11 @@ class WindowsProvider(DesktopProvider):
         # collapse into one line.  Map them to real Enter/Tab keystrokes and
         # pace the lines so autocomplete popups (mention lists, markdown
         # list continuation) settle between them.
-        from python_computer_use.core.desktop import strip_auto_list_marker
+        from python_computer_use.core.desktop import settled_last_line, strip_auto_list_marker
 
         lines = _normalize_newlines(text).split("\n")
         typed: list[str] = []
+        lagging = False  # the value never caught up once: stop waiting for it
         for index, line in enumerate(lines):
             if index:
                 _send([_key_input(VK["enter"]), _key_input(VK["enter"], up=True)])
@@ -1932,9 +2041,11 @@ class WindowsProvider(DesktopProvider):
                 if line.lstrip().startswith(("-", "*", "+")) or re.match(
                     r"\d{1,3}[.)]\s", line.lstrip()
                 ):
-                    focused = self.focused_control()
-                    if focused and "value" in focused:
-                        current_line = _normalize_newlines(focused["value"]).split("\n")[-1]
+                    current_line = settled_last_line(
+                        self.focused_control, typed[-1], retries=0 if lagging else 4
+                    )
+                    lagging = lagging or (current_line or "").rstrip() == typed[-1].rstrip()
+                    if current_line is not None:
                         line = strip_auto_list_marker(line, current_line)
             typed.append(line)
             inputs: list[_INPUT] = []

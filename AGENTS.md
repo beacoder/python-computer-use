@@ -38,7 +38,7 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 ## Conventions & gotchas
 
 - **Tests use `unittest`**, not pytest. `tests/test_windows_provider.py`
-  drives real Notepad and is skipped off Windows (34 skips on Linux).
+  drives real Notepad and is skipped off Windows (37 skips on Linux).
 - **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `cli.py`,
   `__main__.py` omitted). Don't lower it.
 - **mcp v2**: `from mcp.server.mcpserver import MCPServer`; pinned `>=2.0,<3`.
@@ -69,8 +69,10 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   - Provider-side COM node cache (`WindowsProvider._node_cache`): bounded
     LRU keyed by `(window_id, runtime_id)` — RuntimeId is unique only per
     UIA provider process, so the window scopes the key. Populated by
-    `capture_tree` and by `_locate` results; a hit is validated
-    (RuntimeId + identity) before use, else it falls back to FindAll/walk.
+    `capture_tree` and by `_locate` results. A hit needs RuntimeId,
+    identity (raw name may be empty, as in the walk) and a non-empty rect,
+    read in one `BuildUpdatedCache`; actions (`for_action=True`) also need
+    a parent walk back to the window root. Else FindAll/walk.
   - Optional `read_element`/`find_elements` (UIA FindAll) replace tree
     walks; `NotImplementedError` falls back to walking (`Desktop._fast`).
   - Among identical controls the original RuntimeId wins, else

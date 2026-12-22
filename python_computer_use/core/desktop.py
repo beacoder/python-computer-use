@@ -31,6 +31,7 @@ from python_computer_use.providers.base import (
     SearchCapError,
     StaleRefError,
     WaitTimeout,
+    WindowNotFoundError,
 )
 
 # Search budget for targeted lookups (MCP find, wait_for_element) and the
@@ -82,6 +83,8 @@ def _normalized(text: str) -> str:
 # A leading list marker: "- ", "* ", "+ ", "1. ", "2) " (up to 3 digits).
 # The trailing \s+ requirement keeps "-5" and "1.5x" from matching.
 LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+# A line holding nothing but a marker: what an editor inserts after Enter.
+_BARE_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s*$")
 
 
 def strip_auto_list_marker(line: str, current_line: str) -> str:
@@ -90,12 +93,35 @@ def strip_auto_list_marker(line: str, current_line: str) -> str:
     Markdown editors (GitHub, GitLab, Notion) auto-continue lists: pressing
     Enter on a "- item" line inserts a fresh "- " before the cursor, so
     typing the next "- item" verbatim produces "- - item". When both the
-    editor's current line and the line about to be typed start with a list
-    marker, the editor's one wins and the typed prefix is stripped.
+    editor's current line is a bare marker and the line about to be typed
+    starts with one, the editor's wins. A current line with content ("- old
+    item") is existing text, not an auto-insert, so nothing is stripped.
     """
-    if LIST_MARKER_RE.match(line) and LIST_MARKER_RE.match(current_line):
+    if LIST_MARKER_RE.match(line) and _BARE_MARKER_RE.match(current_line):
         return LIST_MARKER_RE.sub("", line, count=1)
     return line
+
+
+_ENTER_SETTLE_S, _ENTER_RETRIES = 0.05, 4
+
+
+def settled_last_line(
+    read: Callable[[], dict | None], previous: str, retries: int = _ENTER_RETRIES
+) -> str | None:
+    """The focused field's last line once it reflects the Enter just sent.
+
+    UIA values lag: while the last line still equals *previous* (the line typed
+    before Enter), re-read up to *retries* times. None when there is no value.
+    """
+    for attempt in range(retries + 1):
+        focused = read()
+        if not focused or "value" not in focused:
+            return None
+        last = _normalized(focused["value"]).split("\n")[-1]
+        if last.rstrip() != previous.rstrip() or attempt == retries:
+            return last
+        time.sleep(_ENTER_SETTLE_S)
+    return None
 
 
 # UIA CurrentValue is refreshed cross-thread and can lag the last keystroke;
@@ -1056,6 +1082,7 @@ class Window:
         """
         _validate_wait_args(timeout, interval)
         deadline = time.monotonic() + timeout
+        last_error: ProviderError | None = None
         while True:
             raw: list[Element] = []
             try:
@@ -1075,8 +1102,13 @@ class Window:
                     parent_ref=parent_ref,
                     enabled=enabled,
                 )
-            except ProviderError:
+            except WindowNotFoundError:
+                raise  # the window is gone: no element will appear in it
+            except ProviderError as exc:
+                last_error = exc
                 els = []
+            else:
+                last_error = None
             if len(els) == 1:
                 # Register the whole capture in ONE snapshot (same as find):
                 # a snapshot holding only the match would break parent_ref
@@ -1091,9 +1123,10 @@ class Window:
                     f"role={role!r} name={name!r} automation_id={automation_id!r}"
                 )
             if time.monotonic() >= deadline:
+                cause = f" (last error: {type(last_error).__name__}: {last_error})"
                 raise WaitTimeout(
                     f"Element role={role!r} name={name!r} aid={automation_id!r} "
-                    f"not found within {timeout}s"
+                    f"not found within {timeout}s" + (cause if last_error else "")
                 ) from None
             self._desktop._pause(interval)
 
@@ -1195,7 +1228,10 @@ class Window:
             return frozenset((e.identity, e.enabled, e.offscreen) for e in w._capture())
 
         deadline = time.monotonic() + timeout
-        last = _fingerprint(self)
+        try:
+            last: frozenset | None = _fingerprint(self)
+        except ProviderError:
+            last = None  # like the polls below: a transient error is "not yet"
         last_changed = time.monotonic()
         while time.monotonic() < deadline:
             self._desktop._pause(interval)
@@ -1204,7 +1240,7 @@ class Window:
                 cur = _fingerprint(self)
             except ProviderError:
                 continue
-            if cur != last:
+            if last is None or cur != last:
                 last = cur
                 last_changed = now
             elif now - last_changed >= settle:

@@ -105,12 +105,16 @@ Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · *
 ## How it works
 
 - **Accessibility-first**: UI Automation for discovery and actions; raw coordinates + typing as fallback for self-drawn UIs.
-- **Snapshot + ref lifecycle**: `observe()` returns elements with refs; actions reuse the cached UIA reference from the snapshot when it is still valid, otherwise re-resolve the ref and raise `StaleRefError` if the UI changed — never retry a stale ref, re-observe.
+- **Snapshot + ref lifecycle**: `observe()` returns elements with refs; every action re-checks its ref and raises `StaleRefError` if the UI changed — never retry a stale ref, re-observe. The Windows provider keeps a cache of live UIA nodes, so re-checking a ref is usually one cross-process call, and actions also confirm the node is still in the window.
+- **Compact trees**: `observe(format="outline")` returns one text line per element (`button "Save" [e12] aid=FileSave`), about 4x smaller than JSON; `interactive_only=true` hides non-actionable elements.
+- **Errors you can act on**: MCP errors read `[code] Type: message Next: hint` (`stale_ref`, `ambiguous`, `not_foreground`, `timeout`, `unavailable`, ...); batch steps carry `error_code`; the CLI prints one line and exits 1 (check failed/timeout), 2 (bad arguments), 3 (not found) or 4 (other).
+- **Waiting built in**: element actions in `act` and `batch` wait for a disabled target to become enabled (`timeout` / `auto_wait`, 5s) and scroll offscreen targets into view; batch steps can be `optional`.
+- **Mouse delivery**: raw mouse actions use real input by default (`method="input"`, moves the cursor, works in every app); `method="message"` posts window messages and leaves the cursor alone, but Chromium/WPF ignore them.
 - **Verify, don't assume**: `verify_value` / `verify_state` / `verify_visible` confirm your action landed; `type_text` reads the focused control's value back after typing and reports a mismatch, and every input response names the focused control (`delivered_to.focused`) so "typed into the wrong box" is visible immediately.
 - **Multi-monitor aware**: on multi-monitor hosts `activate_window` moves the controlled window off the monitor the terminal runs on (maximize state preserved, `prefer_free_monitor=false` to opt out) so you can watch the automation; the result reports what happened under `monitor`. The terminal is found via the console window, the process ancestry, or — when a launcher cut that chain — a foreground terminal/IDE host; if it cannot be identified, nothing moves.
 - **Multi-line typing**: `type_text("a\nb")` presses Enter between lines (`\t` presses Tab) instead of dropping the newline; for text areas that expose a value pattern prefer `set_value`, which is one call and read back verbatim.
 - **Provider-independent core**: `Desktop`/`Window`/`ElementHandle` never touch OS APIs; new platforms implement `DesktopProvider`.
-- **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native).
+- **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native). Each screenshot returns an `image_id`; `act coordinate_space="image"` with that id takes pixels as seen in the image, even when downscaled.
 
 ## Roadmap
 

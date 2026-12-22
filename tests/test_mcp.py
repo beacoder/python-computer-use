@@ -255,12 +255,14 @@ class McpServerTests(unittest.TestCase):
         self.assertLess(calls.index("scroll_into_view"), calls.index("set_value"))
 
     def test_wait_window_honours_interval(self):
-        import time
-
-        started = time.monotonic()
-        self._call("wait", condition="window", title="nope", timeout=0.1, interval=0.02)
-        self._call("wait", condition="window_closed", window_id="w1", timeout=0.1, interval=0.02)
-        self.assertLess(time.monotonic() - started, 0.8)
+        # Server-side elapsed_ms: ignoring interval (0.25s) would take >= 250ms.
+        for args in (
+            {"condition": "window", "title": "nope"},
+            {"condition": "window_closed", "window_id": "w1"},
+        ):
+            result = self._call("wait", timeout=0.1, interval=0.02, **args)
+            elapsed = json.loads(result.content[0].text)["elapsed_ms"]
+            self.assertLess(elapsed, 220, args)
 
     def test_find_reports_truncation(self):
         result = json.loads(
@@ -309,13 +311,16 @@ class McpServerTests(unittest.TestCase):
     def test_desktop_creation_error_reaches_the_client(self):
         from unittest.mock import patch
 
-        from python_computer_use.providers.base import ProviderError
+        from python_computer_use.providers.base import ProviderUnavailableError
 
         mcp_server._desktop = None
-        with patch.object(mcp_server, "Desktop", side_effect=ProviderError("no provider here")):
+        error = ProviderUnavailableError("no provider here")
+        with patch.object(mcp_server, "Desktop", side_effect=error):
             result = self._call("list_windows")
         self.assertTrue(result.is_error)
-        self.assertIn("[provider_error] ProviderError: no provider here", result.content[0].text)
+        text = result.content[0].text
+        self.assertIn("[unavailable] ProviderUnavailableError: no provider here", text)
+        self.assertIn("retrying will not help", text)
 
     def test_tool_count(self):
         srv = mcp_server.build_server()

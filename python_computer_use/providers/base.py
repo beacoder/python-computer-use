@@ -28,6 +28,10 @@ class StaleRefError(ProviderError):
     pass
 
 
+class ProviderUnavailableError(ProviderError):
+    """No usable provider: unsupported platform, or the automation backend failed to start."""
+
+
 class ElementDisabledError(ProviderError):
     """The element stayed disabled, so the action was not attempted."""
 
