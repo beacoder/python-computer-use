@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import unittest
 
@@ -378,6 +379,7 @@ class FastProvider(FakeProvider):
     def __init__(self) -> None:
         super().__init__()
         self.walks = 0
+        self.reads = 0
         self.list_calls = 0
         self.cap_hit = False
 
@@ -394,6 +396,7 @@ class FastProvider(FakeProvider):
         return super().capture_tree(window_id).elements
 
     def read_element(self, element):
+        self.reads += 1
         if self.cap_hit:
             raise SearchCapError("cap")
         matches = [e for e in self._live(element.window_id) if e.identity == element.identity]
@@ -474,6 +477,76 @@ class FastPathTests(unittest.TestCase):
         handle.set_value("x")
         self.assertEqual(handle.get_value(), "x")
         self.assertIs(plain._desktop._fast["read"], False)
+        self.assertIn(("get_value", ("edit", "Title", "edtTitle")), plain._provider.calls)
+
+    def _get_values(self):
+        return [c for c in self.provider.calls if c[0] == "get_value"]
+
+    def test_element_actions_read_the_target_once_before_and_once_after(self):
+        title = self.excel.find(automation_id="edtTitle")
+        self.provider.reads = 0
+        result = self.excel.verified_element_action("set_value", title, value="v")
+        self.assertTrue(result["verification"]["passed"], result)
+        self.assertEqual(self.provider.reads, 2)  # before + after; readback uses the after read
+        self.assertEqual(self._get_values(), [])
+
+    def test_value_reads_use_the_live_read(self):
+        title = self.excel.find(automation_id="edtTitle")
+        title.set_value("v")
+        self.provider.reads = 0
+        self.assertEqual(title.get_value(), "v")
+        self.assertTrue(self.excel.verify_value(title, "v"))
+        self.assertTrue(self.excel.wait_for_value(title, "v", timeout=0))
+        self.assertTrue(self.excel.check(title, "value", "v")["verified"])
+        self.assertEqual(self.provider.reads, 4)
+        self.assertEqual(self._get_values(), [])
+
+    def test_batch_element_steps_reuse_the_resolved_target(self):
+        cases = {
+            "plain": ({}, 1),
+            "auto_verify": ({"auto_verify": True}, 2),
+            "no capture_reuse": ({"capture_reuse": False}, 1),
+        }
+        for name, (options, reads) in cases.items():
+            with self.subTest(name):
+                self.provider.reads = 0
+                result = self.excel.batch(
+                    [
+                        {
+                            "action": "set_value",
+                            "locator": {"automation_id": "edtTitle"},
+                            "value": "a",
+                        }
+                    ],
+                    **options,
+                )
+                self.assertEqual(result["status"], "success", result)
+                self.assertEqual(self.provider.reads, reads)
+        self.assertEqual(self._get_values(), [])
+
+    def test_scrolled_target_is_read_again_before_acting(self):
+        self.provider.show_offscreen = True
+        for e in self.provider.tree["w2"]:
+            if e.automation_id == "edtTitle":
+                e.offscreen = True
+        self.provider.reads = 0
+        result = self.excel.batch(
+            [{"action": "set_value", "locator": {"automation_id": "edtTitle"}, "value": "a"}]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertTrue(result["results"][0].get("auto_scrolled"), result)
+        self.assertEqual(self.provider.reads, 2)  # before the scroll, then the new position
+
+    def test_passing_focus_checks_skip_the_focused_control_read(self):
+        title = self.excel.find(automation_id="edtTitle")
+        result = self.excel.verified_element_action("click_element", title)
+        self.assertTrue(result["verification"]["passed"], result)
+        self.provider.focused_reads = 0
+        self.assertEqual(self.excel.check(title, "focus"), {"verified": True})
+        self.assertEqual(self.provider.focused_reads, 0)
+        self.provider.focus_contains_false = True
+        self.assertFalse(self.excel.check(title, "focus")["verified"])
+        self.assertEqual(self.provider.focused_reads, 1)
 
 
 class McpPayloadTests(unittest.TestCase):
@@ -579,6 +652,63 @@ class BatchContractTests(unittest.TestCase):
         errors = self.excel._validate_batch_steps([step, dict(step)])
         self.assertEqual(len(errors), 1)
         self.assertIn("already used", errors[0])
+
+    def test_capture_must_be_declared_by_an_earlier_step(self):
+        hotkey = {"action": "hotkey", "keys": ["ctrl", "s"]}
+        wait = {"action": "wait_for_element", "role": "dialog", "as": "dlg"}
+        cases = {
+            "undeclared": [hotkey, {"action": "click_element", "ref": "$save"}],
+            "forward": [hotkey, {"action": "click_element", "ref": "$dlg"}, wait],
+            "self": [{"action": "click_element", "ref": "$btn", "as": "btn"}],
+            "parent_ref": [
+                hotkey,
+                {"action": "click_element", "locator": {"name": "OK"}, "parent_ref": "$dlg"},
+                wait,
+            ],
+        }
+        for name, steps in cases.items():
+            with self.subTest(name):
+                result = self.excel.batch(steps, focus_policy="ignore")
+                self.assertEqual(len(result["validation_errors"]), 1, result)
+                self.assertIn("refers to no earlier step's 'as'", result["validation_errors"][0])
+                self.assertFalse([c for c in self.provider.calls if c[0] == "hotkey"])
+        declared = [
+            wait,
+            {"action": "click_element", "locator": {"name": "OK"}, "parent_ref": "$dlg"},
+        ]
+        self.assertEqual(self.excel._validate_batch_steps(declared), [])
+
+    def test_ref_excludes_locator_and_parent_ref(self):
+        for key, val in (("locator", {"role": "button", "name": "Save"}), ("parent_ref", "e2")):
+            with self.subTest(key):
+                errors = self.excel._validate_batch_steps(
+                    [{"action": "click_element", "ref": "e1", key: val}]
+                )
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"either 'ref' or {key!r}", errors[0])
+
+    def test_non_finite_numbers_are_rejected(self):
+        for key, action in (("timeout", "wait_for_active"), ("interval", "wait_for_active")):
+            for bad in (math.inf, math.nan):
+                with self.subTest(key=key, value=bad):
+                    errors = self.excel._validate_batch_steps([{"action": action, key: bad}])
+                    self.assertEqual(len(errors), 1, errors)
+        for option in ("step_timeout", "batch_timeout", "auto_wait"):
+            for bad in (math.inf, -math.inf, math.nan):
+                with self.subTest(option=option, value=bad), self.assertRaises(ValueError):
+                    self.excel.batch([], **{option: bad})
+        with self.assertRaises(ValueError):
+            self.excel.batch([], on_error=[])  # type: ignore[arg-type]
+
+    def test_unhashable_enum_values_are_validation_errors(self):
+        steps = [
+            {"action": "click_element", "ref": "e1", "verify": []},
+            {"action": "observe", "format": {}},
+        ]
+        errors = self.excel._validate_batch_steps(steps)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("verify must be one of", errors[0])
+        self.assertIn("format must be one of", errors[1])
 
     def test_auto_wait_stops_at_the_batch_deadline(self):
         started = time.monotonic()

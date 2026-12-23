@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import math
 import re
 import time
 from collections.abc import Callable
@@ -148,7 +149,8 @@ def _is_int(v: Any) -> bool:
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool)
+    """A finite real number: inf/nan would disable the deadlines built from it."""
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _is_str(v: Any) -> bool:
@@ -179,8 +181,8 @@ _STEP_VALUE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
         k: (lambda v: v is None or _is_str(v), "a string")
         for k in ("ref", "parent_ref", "role", "name", "automation_id")
     },
-    **{k: (lambda v: _is_num(v) and v >= 0, "a number >= 0") for k in ("timeout", "settle")},
-    "interval": (lambda v: _is_num(v) and v > 0, "a number > 0"),
+    **{k: (lambda v: _is_num(v) and v >= 0, "a finite number >= 0") for k in ("timeout", "settle")},
+    "interval": (lambda v: _is_num(v) and v > 0, "a finite number > 0"),
     "max_depth": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
     "max_elements": (lambda v: _is_int(v) and v >= 1, "an integer >= 1"),
     "max_width": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
@@ -191,7 +193,10 @@ _STEP_VALUE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
     ),
     "button": (lambda v: v in ("left", "right", "middle"), "one of ['left', 'middle', 'right']"),
     "method": (lambda v: v in MOUSE_METHODS, f"one of {list(MOUSE_METHODS)}"),
-    "format": (lambda v: v in _OBSERVE_FORMATS, f"one of {sorted(_OBSERVE_FORMATS)}"),
+    "format": (
+        lambda v: isinstance(v, str) and v in _OBSERVE_FORMATS,
+        f"one of {sorted(_OBSERVE_FORMATS)}",
+    ),
     **{
         k: (lambda v: isinstance(v, bool), "true or false")
         for k in ("optional", "include_offscreen", "interactive_only")
@@ -254,6 +259,14 @@ def validate_steps(steps: list[dict]) -> list[str]:
         )
         if needs_ref and "ref" not in step and "locator" not in step:
             errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+        # A ref names one element; a locator or parent_ref next to it would be ignored.
+        if step.get("ref"):
+            for key in ("locator", "parent_ref"):
+                if step.get(key):
+                    errors.append(
+                        f"step {i}: give either 'ref' or {key!r}, not both "
+                        f"({key!r} would be ignored)"
+                    )
         locator = step.get("locator")
         if "locator" in step:
             if not isinstance(locator, dict):
@@ -283,7 +296,9 @@ def validate_steps(steps: list[dict]) -> list[str]:
                 f"step {i}: 'verify' is not supported for action {action!r} "
                 f"(supported: {sorted(_AS_CAPABLE_ACTIONS)}); add a verify_* step instead"
             )
-        if verify is not None and verify not in _VALID_VERIFY_TYPES:
+        if verify is not None and (
+            not isinstance(verify, str) or verify not in _VALID_VERIFY_TYPES
+        ):
             errors.append(
                 f"step {i}: verify must be one of {sorted(_VALID_VERIFY_TYPES)}, got {verify!r}"
             )
@@ -300,6 +315,17 @@ def validate_steps(steps: list[dict]) -> list[str]:
             check = _STEP_VALUE_CHECKS.get(key)
             if check is not None and not check[0](val):
                 errors.append(f"step {i}: {key} must be {check[1]}, got {val!r}")
+        # Before this step's own 'as' is registered: a step cannot reference itself.
+        for key in ("ref", "parent_ref"):
+            val = step.get(key)
+            if not (isinstance(val, str) and val.startswith("$")):
+                continue
+            if not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val):
+                errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
+            elif val[1:] not in seen_as:
+                errors.append(
+                    f"step {i}: {key}={val!r} refers to no earlier step's 'as': {val[1:]!r}"
+                )
         as_name = step.get("as")
         if as_name is not None:
             if not isinstance(as_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", as_name):
@@ -313,14 +339,6 @@ def validate_steps(steps: list[dict]) -> list[str]:
                     f"step {i}: 'as' is not supported for action {action!r} "
                     f"(supported: {sorted(_AS_CAPABLE_ACTIONS)})"
                 )
-        for key in ("ref", "parent_ref"):
-            val = step.get(key)
-            if (
-                isinstance(val, str)
-                and val.startswith("$")
-                and not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val)
-            ):
-                errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
     return errors
 
 
@@ -332,14 +350,15 @@ def validate_options(
     focus_policy: str | None,
 ) -> None:
     """Raise ValueError for an invalid batch-level option (checked before the steps)."""
-    if on_error not in _VALID_ON_ERROR:
+    if not isinstance(on_error, str) or on_error not in _VALID_ON_ERROR:
         raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
-    if step_timeout <= 0:
-        raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
-    if batch_timeout <= 0:
-        raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
-    if auto_wait < 0:
-        raise ValueError(f"auto_wait must be >= 0, got {auto_wait}")
+    # _is_num first: nan compares False to everything and would pass "<= 0".
+    if not _is_num(step_timeout) or step_timeout <= 0:
+        raise ValueError(f"step_timeout must be a finite number > 0, got {step_timeout}")
+    if not _is_num(batch_timeout) or batch_timeout <= 0:
+        raise ValueError(f"batch_timeout must be a finite number > 0, got {batch_timeout}")
+    if not _is_num(auto_wait) or auto_wait < 0:
+        raise ValueError(f"auto_wait must be a finite number >= 0, got {auto_wait}")
     if focus_policy is not None and focus_policy not in FOCUS_POLICIES:
         raise ValueError(
             f"focus_policy must be one of {list(FOCUS_POLICIES)}, got {focus_policy!r}"
@@ -781,11 +800,15 @@ class _BatchRun:
                     raise
                 return handle._resolved()
 
-    def _actionable(self, step: dict, action: str, ctx: dict, result: dict) -> ElementHandle:
+    def _actionable(
+        self, step: dict, action: str, ctx: dict, result: dict
+    ) -> tuple[ElementHandle, Element | None]:
         """Resolve an element step's target, waiting until it exists and is enabled.
 
         Waits up to the step's ``timeout`` (default: the batch ``auto_wait``),
         never past the step or batch deadline. Offscreen targets are scrolled into view.
+        Returns the handle and the element it resolved to (for the action to
+        reuse), or None when only the snapshot record was checked.
         """
         started = time.monotonic()
         limit = started + step.get("timeout", ctx.get("auto_wait", 0.0))
@@ -803,12 +826,13 @@ class _BatchRun:
                     ctx["capture_fn"](fresh=True)
                 handle = self._resolve_batch_ref(step, action, ctx)
                 if attempt:
-                    live = handle._resolved(fresh=True)
+                    live = resolved = handle._resolved(fresh=True)
                 elif ctx.get("capture_reuse"):
-                    live = self._warm_ref(handle, ctx)
+                    live = resolved = self._warm_ref(handle, ctx)
                 else:
                     # A cheap provider read when available; never an extra tree walk.
-                    live = self.w._read(handle.element.ref) or handle.element
+                    resolved = self.w._read(handle.element.ref)
+                    live = resolved or handle.element
             except LookupError as exc:
                 if str(exc).startswith("Ambiguous") or time.monotonic() >= limit:
                     raise
@@ -822,7 +846,7 @@ class _BatchRun:
         if attempt:
             result["waited_ms"] = round((time.monotonic() - started) * 1000, 1)
         self.w._scroll_if_offscreen(handle, live, action, result)
-        return handle
+        return handle, resolved
 
     def _escalate(self, ctx: dict) -> bool:
         """Re-walk at the deep budget if the last walk was truncated; False if pointless."""
@@ -911,29 +935,33 @@ class _BatchRun:
     def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
         """Dispatch a single batch action. May set keys on result."""
         if action in _BATCH_ELEMENT_ACTIONS:
-            handle = self._actionable(step, action, ctx, result)
+            handle, live = self._actionable(step, action, ctx, result)
             result["_handle"] = handle
+            if result.get("auto_scrolled"):
+                live = None  # the scroll moved it: the action reads its new position
             if action == "get_value":
-                result["value"] = handle.get_value()
+                result["value"] = handle.get_value(resolved=live)
             elif ctx["auto_verify"] and "verify" not in step:
-                payload = self.w.verified_element_action(action, handle, value=step.get("value"))
+                payload = self.w.verified_element_action(
+                    action, handle, value=step.get("value"), resolved=live
+                )
                 result["verification"] = payload["verification"]
                 if not payload["ok"]:
                     result["_auto_verify_failed"] = True
             elif action == "click_element":
-                handle.click()
+                handle.click(resolved=live)
             elif action == "set_value":
-                handle.set_value(step["value"])
+                handle.set_value(step["value"], resolved=live)
             elif action == "toggle":
-                handle.toggle()
+                handle.toggle(resolved=live)
             elif action == "select":
-                handle.select()
+                handle.select(resolved=live)
             elif action == "expand":
-                handle.expand()
+                handle.expand(resolved=live)
             elif action == "collapse":
-                handle.collapse()
+                handle.collapse(resolved=live)
             elif action == "scroll_into_view":
-                handle.scroll_into_view()
+                handle.scroll_into_view(resolved=live)
         elif action in _BATCH_INPUT_ACTIONS:
             desktop = self.w._desktop
             if ctx["focus_policy"] != "ignore":

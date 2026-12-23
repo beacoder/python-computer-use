@@ -257,7 +257,7 @@ class McpServerTests(unittest.TestCase):
             step_timeout=0,
         )
         self.assertTrue(result.is_error)
-        self.assertIn("step_timeout must be > 0", result.content[0].text)
+        self.assertIn("step_timeout must be a finite number > 0", result.content[0].text)
 
     def test_batch_accepts_explicit_desktop_coordinate_space(self):
         provider = self.desktop.provider

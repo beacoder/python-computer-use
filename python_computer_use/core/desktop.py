@@ -337,6 +337,17 @@ class Window:
         live.ref, live.parent_ref = original.ref, original.parent_ref
         return live
 
+    def _value_of(self, live: Element) -> str:
+        """Value of an element ``ElementHandle._resolved`` just returned.
+
+        With ``read_element``, every resolve is a live provider read that
+        already carries the value, so no second lookup is needed. Otherwise
+        the element may come from a cached capture: ask the provider.
+        """
+        if self._desktop._fast.get("read") is True and live.value is not None:
+            return live.value
+        return self._provider.get_value(live)
+
     def _fast_find(
         self,
         *,
@@ -631,11 +642,17 @@ class Window:
     def _scroll_if_offscreen(handle: ElementHandle, live: Element, action: str, out: dict) -> None:
         if live.offscreen and action not in ("scroll_into_view", "get_value"):
             with contextlib.suppress(ProviderError):
-                handle.scroll_into_view()
+                handle.scroll_into_view(resolved=live)
                 out["auto_scrolled"] = True
 
     def verified_element_action(
-        self, action: str, handle: ElementHandle, value: str | None = None, *, wait: float = 0.0
+        self,
+        action: str,
+        handle: ElementHandle,
+        value: str | None = None,
+        *,
+        wait: float = 0.0,
+        resolved: Element | None = None,
     ) -> dict:
         """Perform an element action, then verify its effect deterministically.
 
@@ -665,30 +682,36 @@ class Window:
         ``performed`` is False so callers know the result is unverified.
 
         ``wait`` > 0 first waits that long for the element to be enabled and
-        scrolls it into view (see ``await_actionable``).
+        scrolls it into view (see ``await_actionable``). ``resolved`` is the
+        element the caller just resolved, already waited for and scrolled
+        (batch steps): it becomes the pre-action state without another read.
         """
         extras: dict[str, Any] = {}
-        if wait > 0:
+        if resolved is not None:
+            before = resolved
+        elif wait > 0:
             before, extras = self.await_actionable(handle, action, wait)
         else:
             before = handle._resolved()
             self._scroll_if_offscreen(handle, before, action, extras)
+        # A scroll moved the target: let the action read its new position.
+        target = None if extras.get("auto_scrolled") else before
         if action == "click_element":
-            handle.click()
+            handle.click(resolved=target)
         elif action == "set_value":
             if value is None:
                 raise ValueError("set_value requires value")
-            handle.set_value(value)
+            handle.set_value(value, resolved=target)
         elif action == "toggle":
-            handle.toggle()
+            handle.toggle(resolved=target)
         elif action == "select":
-            handle.select()
+            handle.select(resolved=target)
         elif action == "expand":
-            handle.expand()
+            handle.expand(resolved=target)
         elif action == "collapse":
-            handle.collapse()
+            handle.collapse(resolved=target)
         elif action == "scroll_into_view":
-            handle.scroll_into_view()
+            handle.scroll_into_view(resolved=target)
         else:
             raise ValueError(f"Unknown element action: {action!r}")
         try:
@@ -741,7 +764,8 @@ class Window:
                     "element has no value pattern; readback verification unavailable",
                 )
             try:
-                actual = handle.get_value()
+                # `after` was just read fresh; with read_element it carries the value.
+                actual = self._value_of(after)
             except (ProviderError, StaleRefError) as exc:
                 return _result(True, False, f"readback failed: {exc}")
             return _result(
@@ -802,6 +826,9 @@ class Window:
                     "focus check unavailable; click effect unverified — "
                     "confirm the target field has focus before typing",
                 )
+            if contains:
+                return _result(True, True, "focus is on the clicked field")
+            # The focused control is only needed to explain a failure.
             focused = self._provider.focused_control()
             where = (
                 f"{focused.get('role')}/{focused.get('name')!r} "
@@ -810,11 +837,7 @@ class Window:
                 else "no focused control"
             )
             return _result(
-                True,
-                contains,
-                "focus is on the clicked field"
-                if contains
-                else f"focus did NOT move to the clicked field; it is on {where}",
+                True, False, f"focus did NOT move to the clicked field; it is on {where}"
             )
 
         return _result(
@@ -1159,7 +1182,7 @@ class Window:
         try:
             live = element._resolved(fresh=True)
             if check == "value":
-                actual: Any = self._provider.get_value(live)
+                actual: Any = self._value_of(live)
                 ok = actual == expected
             elif check == "state":
                 actual = sorted(live.states)
@@ -1172,7 +1195,8 @@ class Window:
                     ok = self._provider.focus_contains(live) is True
                 except NotImplementedError:
                     ok = False
-                focused = self._provider.focused_control()
+                # The focused control is only reported on failure.
+                focused = None if ok else self._provider.focused_control()
                 actual = _preview_control(focused) if focused else None
             else:
                 raise ValueError(f"unknown check {check!r}")

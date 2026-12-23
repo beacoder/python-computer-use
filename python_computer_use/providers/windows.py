@@ -684,6 +684,10 @@ class _Uia:
     # Small requests for node-cache checks: identity + rect, and RuntimeId only.
     probe: Any = None
     rid_probe: Any = None
+    # Focus queries: identity + RuntimeId + value pattern for the focused
+    # element, RuntimeId + ControlType per parent step of focus_contains.
+    focus: Any = None
+    parent_probe: Any = None
 
 
 # UIA property ids fetched by the cache request (see _build_cache_request).
@@ -744,12 +748,16 @@ def _stale_copy(src: str, dst: str) -> bool:
     return a.st_size != b.st_size or int(a.st_mtime) != int(b.st_mtime)
 
 
-def _small_request(auto: Any, property_ids: tuple[int, ...]) -> Any:
-    """Cache request for just *property_ids* (no patterns); None if refused."""
+def _small_request(
+    auto: Any, property_ids: tuple[int, ...], pattern_ids: tuple[int, ...] = ()
+) -> Any:
+    """Cache request for just *property_ids* and *pattern_ids*; None if refused."""
     try:
         cr = auto.CreateCacheRequest()
         for pid in property_ids:
             cr.AddProperty(pid)
+        for pid in pattern_ids:
+            cr.AddPattern(pid)
         return cr
     except Exception:
         return None
@@ -782,6 +790,9 @@ def _get_uia() -> _Uia:
         cache=_build_cache_request(auto),
         probe=_small_request(auto, (30000, 30001, 30003, 30005, 30011)),
         rid_probe=_small_request(auto, (30000,)),
+        # RuntimeId, ControlType, Name, AutomationId, Value.Value (+ value pattern).
+        focus=_small_request(auto, (30000, 30003, 30005, 30011, 30045), (10002,)),
+        parent_probe=_small_request(auto, (30000, 30003)),
     )
 
 
@@ -1085,6 +1096,8 @@ class WindowsProvider(DesktopProvider):
         # window_id -> (hwnd, pid); HWNDs are reused, so the pid guards the id.
         self._hwnds: dict[str, tuple[int, int]] = {}
         self._ids: dict[int, str] = {}
+        # window_id -> process name: fixed for the (hwnd, pid) the id stands for.
+        self._names: dict[str, str] = {}
         self._next_hwnd = 1
         self._node_cache: OrderedDict[tuple[str, tuple[int, ...]], Any] = OrderedDict()
 
@@ -1165,34 +1178,52 @@ class WindowsProvider(DesktopProvider):
                 ) from exc
         return self._uia
 
+    def _focused_element(self) -> tuple[Any, str]:
+        """(focused element or None, accessor prefix): one cached call when possible."""
+        uia = self._get_uia()
+        if uia.focus is not None:
+            try:
+                el = uia.auto.GetFocusedElementBuildCache(uia.focus)
+                if el is None or not el:
+                    return el, "Cached"
+                # A local read: raises when the cache was not filled (e.g. the
+                # element is outside the request's control-view filter).
+                el.CachedControlType  # noqa: B018
+                el.GetCachedPropertyValue(30000)
+                return el, "Cached"
+            except Exception:
+                pass  # refused or not cached: read live below
+        return uia.auto.GetFocusedElement(), "Current"
+
     def focused_control(self) -> dict[str, Any] | None:
         """The control that owns keyboard focus right now (UIA focused element).
 
-        Deliberately lightweight: one GetFocusedElement call plus the four
-        properties an agent needs to tell "where would my text land?" —
-        role, name, automation id and (when the element exposes a value
-        pattern) the current value. Never walks the tree; returns None when
-        UIA cannot answer (secure desktop, no foreground focus, COM error).
+        Deliberately lightweight: one GetFocusedElement call (with a cache
+        request, it carries all properties) plus the four properties an agent
+        needs to tell "where would my text land?" — role, name, automation id
+        and (when the element exposes a value pattern) the current value.
+        Never walks the tree; returns None when UIA cannot answer (secure
+        desktop, no foreground focus, COM error).
         """
         try:
             uia = self._get_uia()
-            el = uia.auto.GetFocusedElement()
+            el, pre = self._focused_element()
             if el is None or not el:
                 return None
-            ctype = int(el.CurrentControlType)
+            ctype = int(getattr(el, pre + "ControlType"))
             info: dict[str, Any] = {
                 "role": UIA_CONTROL_TYPE_NAMES.get(ctype, f"control_{ctype}"),
-                "name": el.CurrentName or "",
-                "automation_id": el.CurrentAutomationId or "",
+                "name": getattr(el, pre + "Name") or "",
+                "automation_id": getattr(el, pre + "AutomationId") or "",
             }
         except Exception:
             return None
         try:
-            pat = el.GetCurrentPattern(UIA_VALUE)
+            cached = pre == "Cached"
+            pat = el.GetCachedPattern(UIA_VALUE) if cached else el.GetCurrentPattern(UIA_VALUE)
             if pat is not None and pat:
-                info["value"] = (
-                    pat.QueryInterface(uia.mod.IUIAutomationValuePattern).CurrentValue or ""
-                )
+                p = pat.QueryInterface(uia.mod.IUIAutomationValuePattern)
+                info["value"] = _pat_prop(p, "Value", cached) or ""
         except Exception:
             pass
         return info
@@ -1201,27 +1232,35 @@ class WindowsProvider(DesktopProvider):
         """True when keyboard focus is on *element* or a descendant.
 
         Fast path: identity + RuntimeId match. Otherwise walk up from the
-        focused element (capped 64 levels) comparing RuntimeIds. Uses
-        RuntimeId, not object identity (comtypes wraps each access in a
-        fresh object). Returns None when UIA cannot answer.
+        focused element (capped 64 levels) comparing RuntimeIds; with cache
+        requests each level is one call. Uses RuntimeId, not object identity
+        (comtypes wraps each access in a fresh object). Returns None when UIA
+        cannot answer.
         """
         try:
             uia = self._get_uia()
-            focused = uia.auto.GetFocusedElement()
+            focused, pre = self._focused_element()
             if focused is None or not focused:
                 return None
+
+            def rid_of(node: Any, prefix: str) -> tuple[int, ...]:
+                raw = (
+                    node.GetCachedPropertyValue(30000)
+                    if prefix == "Cached"
+                    else (node.GetRuntimeId())
+                )
+                return tuple(int(v) for v in raw)
+
             try:
-                focused_rid = tuple(int(v) for v in focused.GetRuntimeId())
+                focused_rid = rid_of(focused, pre)
             except Exception:
                 return None
             try:
+                ctype = int(getattr(focused, pre + "ControlType"))
                 focused_identity = (
-                    UIA_CONTROL_TYPE_NAMES.get(
-                        int(focused.CurrentControlType),
-                        f"control_{int(focused.CurrentControlType)}",
-                    ),
-                    focused.CurrentName or "",
-                    focused.CurrentAutomationId or "",
+                    UIA_CONTROL_TYPE_NAMES.get(ctype, f"control_{ctype}"),
+                    getattr(focused, pre + "Name") or "",
+                    getattr(focused, pre + "AutomationId") or "",
                 )
             except Exception:
                 focused_identity = None
@@ -1232,22 +1271,27 @@ class WindowsProvider(DesktopProvider):
                 return True
             if not element.runtime_id:
                 return None
-            node = focused
+            if focused_rid == element.runtime_id:
+                return True
+            node, node_pre = focused, pre
             for _ in range(64):
                 try:
-                    if tuple(int(v) for v in node.GetRuntimeId()) == element.runtime_id:
-                        return True
-                except Exception:
-                    return None
-                try:
-                    node = uia.walker.GetParentElement(node)
+                    if uia.parent_probe is not None:
+                        node = uia.walker.GetParentElementBuildCache(node, uia.parent_probe)
+                        node_pre = "Cached"
+                    else:
+                        node = uia.walker.GetParentElement(node)
+                        node_pre = "Current"
                 except Exception:
                     return None
                 if node is None or not node:
                     return None
                 try:
-                    if int(node.CurrentControlType) == UIA_WINDOW:
+                    # Same order as before: the window boundary ends the walk first.
+                    if int(getattr(node, node_pre + "ControlType")) == UIA_WINDOW:
                         return False
+                    if rid_of(node, node_pre) == element.runtime_id:
+                        return True
                 except Exception:
                     return None
             return None
@@ -1273,6 +1317,7 @@ class WindowsProvider(DesktopProvider):
 
     def _forget(self, window_id: str) -> None:
         hwnd, _ = self._hwnds.pop(window_id)
+        self._names.pop(window_id, None)
         if self._ids.get(hwnd) == window_id:
             del self._ids[hwnd]
         for key in [k for k in self._node_cache if k[0] == window_id]:
@@ -1298,12 +1343,16 @@ class WindowsProvider(DesktopProvider):
         title = buf.value
         rect = wt.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        pid = wt.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        process_name = _process_name(pid.value)
+        # Registering first re-checks the pid, so a cached name never outlives its process.
+        window_id = self._register_hwnd(hwnd)
+        process_name = self._names.get(window_id)
+        if process_name is None:
+            process_name = _process_name(self._hwnds[window_id][1])
+            if process_name:  # "" = lookup failed (exiting, access denied): retry next time
+                self._names[window_id] = process_name
         is_active = user32.GetForegroundWindow() == hwnd
         return WindowInfo(
-            window_id=self._register_hwnd(hwnd),
+            window_id=window_id,
             title=title,
             process_name=process_name,
             rect=Rect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
@@ -1942,7 +1991,8 @@ class WindowsProvider(DesktopProvider):
             else:
                 shot = sct.grab(region.__dict__)
                 rect = region
-            img = Image.frombytes("RGB", shot.size, shot.rgb)
+            # BGRA -> RGB inside Pillow: mss's .rgb converts in Python (~6x slower).
+            img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
         src_width = img.width
         scale = 1.0
         if max_width and img.width > max_width:
@@ -1951,10 +2001,11 @@ class WindowsProvider(DesktopProvider):
             scale = max_width / src_width
         buf = io.BytesIO()
         if fmt == "png":
-            img.save(buf, "PNG")
+            # Level 1: ~4x faster than the default 6; UI captures barely grow.
+            img.save(buf, "PNG", compress_level=1)
             mime = "image/png"
         else:
-            img.convert("RGB").save(buf, "JPEG", quality=quality)
+            img.save(buf, "JPEG", quality=quality)
             mime = "image/jpeg"
         return Screenshot(png_bytes=buf.getvalue(), rect=rect, mime_type=mime, scale=scale)
 

@@ -95,7 +95,13 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   renames every role. MCP `find` defaults to 20/3000, deeper than `tree`.
 - **Cached reads everywhere**: `capture_tree`, `read_element` and
   `get_children` use the UIA cache request. Uncached reads apply LabeledBy
-  to every role, so identities stop matching.
+  to every role, so identities stop matching. Focus queries use small
+  cache requests (`_Uia.focus`, `parent_probe`); uncached reads are the
+  fallback.
+- **Resolve once per action**: `ElementHandle` actions take `resolved=`
+  (the element the caller just read) instead of reading it again; the
+  provider still re-locates the live control. With `read_element`,
+  `Window._value_of` uses the read's value, no extra `get_value`.
 - **Mouse `method`**: `"input"` (default, SendInput, moves the cursor) or
   `"message"` (PostMessage, which Chromium/WPF ignore silently). SendInput
   needs `MOUSEEVENTF_ABSMOVE` (includes VIRTUALDESK, else only the primary
@@ -133,7 +139,9 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 - **Window listings** serialize the `WindowInfo` already returned; re-reading
   fails if a window closes mid-call.
 - **Batch locators** are validated up front: an object with at least one of
-  role/name/automation_id. `wait_for_element` requires one.
+  role/name/automation_id. `wait_for_element` requires one. Also up front:
+  `$name` must be an earlier step's `as`, `ref` excludes `locator`/
+  `parent_ref`, numbers must be finite (`_is_num`).
 - **`act` element actions** wait the same way (`Window.await_actionable`,
   `timeout`); MCP `find` returns `{snapshot_id, count, truncated,
   elements}`; `verify` uses `Window.check`, which adds `actual` on failure.

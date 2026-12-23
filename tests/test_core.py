@@ -295,7 +295,10 @@ class FakeProvider(DesktopProvider):
                     window_id,
                     e.identity,
                     patterns=e.patterns,
-                    value=e.value,
+                    # Like the real provider: value-pattern elements carry their current value.
+                    value=self.values.get(e.identity, e.value)
+                    if "value" in e.patterns
+                    else e.value,
                     states=states,
                     help_text=e.help_text,
                     offscreen=e.offscreen,
@@ -1530,12 +1533,25 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result["results"][1]["captured"], "late")
         self.assertIn(("click_element", ("button", "Late", "lateBtn")), provider.calls)
 
-    def test_batch_unknown_capture_name_fails_step(self):
+    def test_batch_unknown_capture_name_fails_validation(self):
         excel = self.desktop.connect("Excel")
         result = excel.batch([{"action": "click_element", "ref": "$nope"}])
         self.assertEqual(result["status"], "failed")
-        self.assertFalse(result["results"][0].get("action_ok"))
-        self.assertIn("unknown capture '$nope'", result["results"][0]["error"])
+        self.assertEqual(result["results"], [])
+        self.assertIn("refers to no earlier step's 'as'", result["validation_errors"][0])
+
+    def test_batch_capture_from_failed_step_fails_the_using_step(self):
+        excel = self.desktop.connect("Excel")
+        result = excel.batch(
+            [
+                {"action": "wait_for_element", "name": "Nope", "timeout": 0, "as": "nope"},
+                {"action": "click_element", "ref": "$nope"},
+            ],
+            on_error="continue",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["results"][1].get("action_ok"))
+        self.assertIn("unknown capture '$nope'", result["results"][1]["error"])
 
     def test_batch_as_validation(self):
         excel = self.desktop.connect("Excel")

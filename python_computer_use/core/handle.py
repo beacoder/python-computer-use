@@ -48,30 +48,37 @@ class ElementHandle:
             )
         return self._window._resolve(self._element.ref)
 
-    def click(self) -> None:
-        self._window._provider.click_element(self._resolved())
+    # ``resolved``: an element this handle's caller just resolved (``_resolved``),
+    # so the action skips resolving again. The provider still re-locates the
+    # live control before acting, so a reused element cannot act on a gone one.
 
-    def set_value(self, value: str) -> None:
-        self._window._provider.set_value(self._resolved(), value)
+    def _target(self, resolved: Element | None) -> Element:
+        return resolved if resolved is not None else self._resolved()
 
-    def get_value(self) -> str:
-        return self._window._provider.get_value(self._resolved())
+    def click(self, *, resolved: Element | None = None) -> None:
+        self._window._provider.click_element(self._target(resolved))
 
-    def toggle(self) -> None:
-        self._window._provider.toggle(self._resolved())
+    def set_value(self, value: str, *, resolved: Element | None = None) -> None:
+        self._window._provider.set_value(self._target(resolved), value)
 
-    def select(self) -> None:
-        self._window._provider.select(self._resolved())
+    def get_value(self, *, resolved: Element | None = None) -> str:
+        return self._window._value_of(self._target(resolved))
 
-    def expand(self) -> None:
-        self._window._provider.expand(self._resolved())
+    def toggle(self, *, resolved: Element | None = None) -> None:
+        self._window._provider.toggle(self._target(resolved))
 
-    def collapse(self) -> None:
-        self._window._provider.collapse(self._resolved())
+    def select(self, *, resolved: Element | None = None) -> None:
+        self._window._provider.select(self._target(resolved))
 
-    def scroll_into_view(self) -> None:
+    def expand(self, *, resolved: Element | None = None) -> None:
+        self._window._provider.expand(self._target(resolved))
+
+    def collapse(self, *, resolved: Element | None = None) -> None:
+        self._window._provider.collapse(self._target(resolved))
+
+    def scroll_into_view(self, *, resolved: Element | None = None) -> None:
         try:
-            self._window._provider.scroll_into_view(self._resolved())
+            self._window._provider.scroll_into_view(self._target(resolved))
         except NotImplementedError:
             raise ProviderError("this provider cannot scroll elements into view") from None
 
