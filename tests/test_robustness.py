@@ -647,6 +647,47 @@ class BatchContractTests(unittest.TestCase):
         ]
         self.assertEqual(self.excel._validate_batch_steps(steps), [])
 
+    def test_empty_ref_is_always_rejected(self):
+        cases = [
+            ({"action": "click_element", "ref": ""}, "'ref' must be a non-empty string"),
+            (
+                {"action": "get_value", "ref": "", "locator": {"name": "Title"}},
+                "'ref' must be a non-empty string",
+            ),
+            ({"action": "click_element", "ref": None}, "requires 'ref' or 'locator'"),
+        ]
+        for step, needle in cases:
+            with self.subTest(step=step):
+                errors = self.excel._validate_batch_steps([step])
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(needle, errors[0])
+        # None means "not given", so with a locator it stays legal.
+        self.assertEqual(
+            self.excel._validate_batch_steps(
+                [{"action": "get_value", "ref": None, "locator": {"name": "Title"}}]
+            ),
+            [],
+        )
+
+    def test_empty_parent_ref_is_rejected(self):
+        step = {"action": "get_value", "ref": "e1", "parent_ref": ""}
+        errors = self.excel._validate_batch_steps([step])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("'parent_ref' must be a non-empty string", errors[0])
+        # None means "not given".
+        self.assertEqual(
+            self.excel._validate_batch_steps(
+                [{"action": "get_value", "ref": "e1", "parent_ref": None}]
+            ),
+            [],
+        )
+
+    def test_bool_options_must_be_bools(self):
+        for option in ("auto_verify", "verify_focus", "capture_reuse"):
+            with self.subTest(option=option), self.assertRaises(ValueError) as raised:
+                self.excel.batch([], **{option: "false"})  # type: ignore[arg-type]
+            self.assertIn(f"{option} must be true or false", str(raised.exception))
+
     def test_duplicate_capture_name_is_rejected(self):
         step = {"action": "click_element", "locator": {"name": "Save"}, "as": "btn"}
         errors = self.excel._validate_batch_steps([step, dict(step)])

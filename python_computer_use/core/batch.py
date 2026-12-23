@@ -257,8 +257,15 @@ def validate_steps(steps: list[dict]) -> list[str]:
             or action in _BATCH_ELEMENT_WAIT_ACTIONS
             or action in _BATCH_VERIFY_ACTIONS
         )
-        if needs_ref and "ref" not in step and "locator" not in step:
+        # None = not given; "" is always an error.
+        ref = step.get("ref")
+        if needs_ref and isinstance(ref, str) and not ref:
+            errors.append(f"step {i}: 'ref' must be a non-empty string, got {ref!r}")
+        elif needs_ref and ref is None and "locator" not in step:
             errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+        parent_ref = step.get("parent_ref")
+        if isinstance(parent_ref, str) and not parent_ref:
+            errors.append(f"step {i}: 'parent_ref' must be a non-empty string, got {parent_ref!r}")
         # A ref names one element; a locator or parent_ref next to it would be ignored.
         if step.get("ref"):
             for key in ("locator", "parent_ref"):
@@ -348,10 +355,21 @@ def validate_options(
     batch_timeout: float,
     auto_wait: float,
     focus_policy: str | None,
+    *,
+    auto_verify: bool = False,
+    verify_focus: bool = True,
+    capture_reuse: bool = True,
 ) -> None:
     """Raise ValueError for an invalid batch-level option (checked before the steps)."""
     if not isinstance(on_error, str) or on_error not in _VALID_ON_ERROR:
         raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
+    for name, val in (
+        ("auto_verify", auto_verify),
+        ("verify_focus", verify_focus),
+        ("capture_reuse", capture_reuse),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"{name} must be true or false, got {val!r}")
     # _is_num first: nan compares False to everything and would pass "<= 0".
     if not _is_num(step_timeout) or step_timeout <= 0:
         raise ValueError(f"step_timeout must be a finite number > 0, got {step_timeout}")
@@ -494,7 +512,16 @@ def run_batch(
     that detected nothing.
     """
     run = _BatchRun(window)
-    validate_options(on_error, step_timeout, batch_timeout, auto_wait, focus_policy)
+    validate_options(
+        on_error,
+        step_timeout,
+        batch_timeout,
+        auto_wait,
+        focus_policy,
+        auto_verify=auto_verify,
+        verify_focus=verify_focus,
+        capture_reuse=capture_reuse,
+    )
     if focus_policy is None:
         focus_policy = "activate" if verify_focus else "ignore"
     errors = validate_steps(steps)
