@@ -72,6 +72,7 @@ MouseButton = Literal["left", "right", "middle"]
 MouseMethod = Literal["input", "message"]
 CoordinateSpace = Literal["desktop", "image"]
 OnError = Literal["stop", "continue", "abort"]
+FocusPolicy = Literal["activate", "require", "ignore"]
 
 
 # Required parameters per mode/action, checked at the top of each tool.
@@ -370,6 +371,23 @@ def _remember(shot: Screenshot) -> str:
     return image_id
 
 
+def _image_meta(shot: Screenshot) -> dict:
+    """Remember *shot* and describe it; shared by observe and batch screenshots."""
+    return {
+        "image_id": _remember(shot),
+        "width": shot.image_width,
+        "height": shot.image_height,
+        "mime_type": shot.mime_type,
+        "scale": shot.scale,
+        "source": {
+            "left": shot.rect.left,
+            "top": shot.rect.top,
+            "width": shot.rect.width,
+            "height": shot.rect.height,
+        },
+    }
+
+
 def _image(shot: Screenshot) -> list[TextContent | ImageContent]:
     """Encode a screenshot as MCP content: the image plus a size/scale note.
 
@@ -378,21 +396,7 @@ def _image(shot: Screenshot) -> list[TextContent | ImageContent]:
     image sits in the ``source`` (virtual-desktop) space. Also remembers the
     shot for act ``coordinate_space='image'``.
     """
-    meta = {
-        "image": {
-            "image_id": _remember(shot),
-            "width": shot.image_width,
-            "height": shot.image_height,
-            "mime_type": shot.mime_type,
-            "scale": shot.scale,
-            "source": {
-                "left": shot.rect.left,
-                "top": shot.rect.top,
-                "width": shot.rect.width,
-                "height": shot.rect.height,
-            },
-        }
-    }
+    meta = {"image": _image_meta(shot)}
     return [
         ImageContent(
             type="image",
@@ -443,19 +447,20 @@ def _win_dict(i: WindowInfo) -> dict:
 def _batch_content(result: dict) -> list[TextContent | ImageContent]:
     """Move screenshot steps' base64 out of the JSON into image blocks.
 
-    Each such step keeps ``image_index``: its position among the image blocks.
+    Each such step gets ``image_index`` (position among the image blocks) and
+    the same ``image`` metadata as an observe screenshot.
     """
     images: list[ImageContent] = []
     for step in result.get("results", []):
         data = step.pop("image", None)
         if data is not None:
-            step["image_index"] = len(images)
-            step["image_id"] = _remember(
-                Screenshot(
-                    b"", Rect(**step["rect"]), mime_type=step["mime_type"], scale=step["scale"]
-                )
+            mime = step.pop("mime_type")
+            shot = Screenshot(
+                b"", Rect(**step.pop("rect")), mime_type=mime, scale=step.pop("scale")
             )
-            images.append(ImageContent(type="image", data=data, mime_type=step["mime_type"]))
+            step["image_index"] = len(images)
+            step["image"] = _image_meta(shot)
+            images.append(ImageContent(type="image", data=data, mime_type=mime))
     return [*_text(result), *images]
 
 
@@ -627,7 +632,7 @@ def build_server() -> MCPServer:
 
     @server.tool(
         description=(
-            "One action, self-verified: ok=false means the effect was not observed.\n"
+            "One action. ok=true means it was dispatched; verification.performed says whether the effect was also checked (ok=false if that check failed). Raw input other than type_text is not checked: verify or screenshot afterwards.\n"
             "Element actions (window_id + ref): click_element, set_value (value), get_value, toggle, select, expand, collapse, scroll_into_view. verification = {performed, passed, detail, before, after}.\n"
             "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y).\n"
             "- window_id on input actions: refuse unless that window or its dialog is foreground.\n"
@@ -794,6 +799,8 @@ def build_server() -> MCPServer:
                 payload["verification"] = verification
                 if verification["performed"] and not verification["passed"]:
                     payload["ok"] = False
+            else:
+                payload["verification"] = {"performed": False, "passed": False}
             return _text(payload)
         else:
             raise ValueError(f"Unknown action: {action!r}")
@@ -807,8 +814,8 @@ def build_server() -> MCPServer:
             "- observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
             "- 'as': 'name' captures a step's element; later steps use ref '$name'.\n"
             "- 'verify': value|state|visible|focus checks an element step; a wait that times out fails the step.\n"
-            "- on_error: stop (default), continue, abort. auto_verify (false): act-style checks on element steps. verify_focus (true): input steps need this window in front (one auto-activate). capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
-            "Returns per-step status, action_ok, verification, delivered_to, elapsed_ms; screenshot images follow the JSON (step.image_index)."
+            "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason. auto_verify (false): act-style checks on element steps. focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore; verify_focus=false = ignore. capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
+            "Returns per-step status, action_ok, verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe."
         ),
         annotations=_WR,
     )
@@ -821,6 +828,7 @@ def build_server() -> MCPServer:
         on_error: OnError = "stop",
         auto_verify: bool = False,
         verify_focus: bool = True,
+        focus_policy: FocusPolicy | None = None,
         capture_reuse: bool = True,
         step_timeout: float = 10.0,
         batch_timeout: float = 60.0,
@@ -836,6 +844,7 @@ def build_server() -> MCPServer:
                 on_error=on_error,
                 auto_verify=auto_verify,
                 verify_focus=verify_focus,
+                focus_policy=focus_policy,
                 capture_reuse=capture_reuse,
                 step_timeout=step_timeout,
                 batch_timeout=batch_timeout,

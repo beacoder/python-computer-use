@@ -1,0 +1,1087 @@
+"""``Window.batch``: step validation and execution."""
+
+from __future__ import annotations
+
+import difflib
+import re
+import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from python_computer_use.core.errors import error_code
+from python_computer_use.core.handle import ElementHandle
+from python_computer_use.core.locator import DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS, Locator
+from python_computer_use.core.types import MOUSE_METHODS, Element, Point
+from python_computer_use.providers.base import (
+    ElementDisabledError,
+    NotForegroundError,
+    OperationCancelled,
+    ProviderError,
+    StaleRefError,
+)
+
+if TYPE_CHECKING:
+    from python_computer_use.core.desktop import Window
+
+_DEEP_BUDGET = {"max_depth": DEEP_MAX_DEPTH, "max_elements": DEEP_MAX_ELEMENTS}
+
+_BATCH_ELEMENT_ACTIONS = frozenset(
+    {
+        "click_element",
+        "set_value",
+        "get_value",
+        "toggle",
+        "select",
+        "expand",
+        "collapse",
+        "scroll_into_view",
+    }
+)
+_BATCH_INPUT_ACTIONS = frozenset(
+    {
+        "type_text",
+        "keypress",
+        "hotkey",
+        "click",
+        "double_click",
+        "right_click",
+        "scroll",
+        "drag",
+    }
+)
+_BATCH_WAIT_ACTIONS = frozenset(
+    {
+        "wait_for_element",
+        "wait_for_hidden",
+        "wait_for_enabled",
+        "wait_for_state",
+        "wait_for_state_change",
+        "wait_for_value",
+        "wait_for_stable",
+        "wait_for_active",
+    }
+)
+_BATCH_OBSERVE_ACTIONS = frozenset({"screenshot", "observe"})
+_BATCH_VERIFY_ACTIONS = frozenset({"verify_value", "verify_state", "verify_visible"})
+_BATCH_ALL_ACTIONS = (
+    _BATCH_ELEMENT_ACTIONS
+    | _BATCH_INPUT_ACTIONS
+    | _BATCH_WAIT_ACTIONS
+    | _BATCH_OBSERVE_ACTIONS
+    | _BATCH_VERIFY_ACTIONS
+)
+_BATCH_REQUIRED: dict[str, frozenset[str]] = {
+    "set_value": frozenset({"value"}),
+    "type_text": frozenset({"text"}),
+    "keypress": frozenset({"key"}),
+    "hotkey": frozenset({"keys"}),
+    "click": frozenset({"x", "y"}),
+    "double_click": frozenset({"x", "y"}),
+    "right_click": frozenset({"x", "y"}),
+    "scroll": frozenset({"x", "y"}),
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y"}),
+    "wait_for_state": frozenset({"state"}),
+    "wait_for_state_change": frozenset({"from_state", "to_state"}),
+    "wait_for_value": frozenset({"expected"}),
+    "verify_value": frozenset({"expected"}),
+    "verify_state": frozenset({"state"}),
+}
+_BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
+    {
+        "wait_for_hidden",
+        "wait_for_enabled",
+        "wait_for_state",
+        "wait_for_state_change",
+        "wait_for_value",
+    }
+)
+# Keys each step may carry; anything else (usually a typo) fails validation.
+_EL_KEYS = frozenset({"ref", "locator", "parent_ref"})
+# Element-action steps also take "timeout": how long to wait for the target.
+_ACT_KEYS = _EL_KEYS | {"timeout"}
+# Actions that need an enabled target (get_value / scroll_into_view do not).
+_ENABLED_ACTIONS = frozenset(
+    {"click_element", "set_value", "toggle", "select", "expand", "collapse"}
+)
+_OBSERVE_FORMATS = frozenset({"json", "outline"})
+_WAIT_KEYS = frozenset({"timeout", "interval"})
+_XY_KEYS = frozenset({"x", "y"})
+_STEP_KEYS: dict[str, frozenset[str]] = {
+    **{a: _ACT_KEYS for a in _BATCH_ELEMENT_ACTIONS},
+    "set_value": _ACT_KEYS | {"value"},
+    "type_text": frozenset({"text"}),
+    "keypress": frozenset({"key"}),
+    "hotkey": frozenset({"keys"}),
+    "click": _XY_KEYS | {"button", "method"},
+    "double_click": _XY_KEYS | {"method"},
+    "right_click": _XY_KEYS | {"method"},
+    "scroll": _XY_KEYS | {"dx", "dy", "method"},
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button", "method"}),
+    "wait_for_element": _WAIT_KEYS
+    | {"role", "name", "automation_id", "locator", "parent_ref"}
+    | {"max_depth", "max_elements", "include_offscreen"},
+    "wait_for_hidden": _EL_KEYS | _WAIT_KEYS,
+    "wait_for_enabled": _EL_KEYS | _WAIT_KEYS,
+    "wait_for_state": _EL_KEYS | _WAIT_KEYS | {"state"},
+    "wait_for_state_change": _EL_KEYS | _WAIT_KEYS | {"from_state", "to_state"},
+    "wait_for_value": _EL_KEYS | _WAIT_KEYS | {"expected"},
+    "wait_for_stable": _WAIT_KEYS | {"settle"},
+    "wait_for_active": _WAIT_KEYS,
+    "screenshot": frozenset({"max_width", "image_format", "quality"}),
+    "observe": frozenset(
+        {"format", "interactive_only", "max_depth", "max_elements", "include_offscreen"}
+    ),
+    "verify_value": _EL_KEYS | {"expected"},
+    "verify_state": _EL_KEYS | {"state"},
+    "verify_visible": _EL_KEYS,
+}
+_VALID_VERIFY_TYPES = frozenset({"value", "state", "visible", "focus"})
+_LOCATOR_KEYS = frozenset({"role", "name", "automation_id"})
+_VALID_ON_ERROR = frozenset({"stop", "continue", "abort"})
+# "activate" (default): bring the window forward if needed; "require": fail
+# instead of stealing focus; "ignore": no foreground check.
+FOCUS_POLICIES = ("activate", "require", "ignore")
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+def _is_word(v: Any) -> bool:
+    return isinstance(v, str) and bool(v)
+
+
+# Value checks per step key, run before any step executes.
+_STEP_VALUE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
+    **{
+        k: (_is_int, "an integer")
+        for k in ("x", "y", "dx", "dy", "start_x", "start_y", "end_x", "end_y")
+    },
+    "keys": (
+        lambda v: isinstance(v, list) and bool(v) and all(_is_word(k) for k in v),
+        "a non-empty list of key names",
+    ),
+    "key": (_is_word, "a non-empty string"),
+    "text": (_is_str, "a string"),
+    "value": (_is_str, "a string"),
+    "expected": (_is_str, "a string"),
+    **{k: (_is_word, "a non-empty string") for k in ("state", "from_state", "to_state")},
+    # null = not given, as the executor treats these.
+    **{
+        k: (lambda v: v is None or _is_str(v), "a string")
+        for k in ("ref", "parent_ref", "role", "name", "automation_id")
+    },
+    **{k: (lambda v: _is_num(v) and v >= 0, "a number >= 0") for k in ("timeout", "settle")},
+    "interval": (lambda v: _is_num(v) and v > 0, "a number > 0"),
+    "max_depth": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
+    "max_elements": (lambda v: _is_int(v) and v >= 1, "an integer >= 1"),
+    "max_width": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
+    "quality": (lambda v: _is_int(v) and 1 <= v <= 100, "an integer from 1 to 100"),
+    "image_format": (
+        lambda v: isinstance(v, str) and v.lower() in ("png", "jpeg", "jpg"),
+        "one of ['jpeg', 'jpg', 'png']",
+    ),
+    "button": (lambda v: v in ("left", "right", "middle"), "one of ['left', 'middle', 'right']"),
+    "method": (lambda v: v in MOUSE_METHODS, f"one of {list(MOUSE_METHODS)}"),
+    "format": (lambda v: v in _OBSERVE_FORMATS, f"one of {sorted(_OBSERVE_FORMATS)}"),
+    **{
+        k: (lambda v: isinstance(v, bool), "true or false")
+        for k in ("optional", "include_offscreen", "interactive_only")
+    },
+}
+# Steps that produce exactly one element, so their ref can be captured via
+# 'as' and referenced by later steps as "$name".
+_AS_CAPABLE_ACTIONS = _BATCH_ELEMENT_ACTIONS | {"wait_for_element"}
+# Batch wait steps report their condition outcome under these keys; a False
+# value means the condition was NOT met within the timeout, which must mark
+# the step failed instead of returning a silently "successful" wait.
+_WAIT_RESULT_KEYS = (
+    "hidden",
+    "enabled",
+    "has_state",
+    "transitioned",
+    "value_matches",
+    "stable",
+    "active",
+)
+
+
+def validate_steps(steps: list[dict]) -> list[str]:
+    """Pre-validate all steps before executing any. Returns list of error strings."""
+    errors: list[str] = []
+    seen_as: set[str] = set()
+    if not isinstance(steps, list):
+        return ["steps must be a list"]
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            errors.append(f"step {i}: must be a dict, got {type(step).__name__}")
+            continue
+        action = step.get("action", "")
+        if not action:
+            errors.append(f"step {i}: missing 'action'")
+            continue
+        if action not in _BATCH_ALL_ACTIONS:
+            errors.append(
+                f"step {i}: unknown action {action!r}. Supported: {sorted(_BATCH_ALL_ACTIONS)}"
+            )
+            continue
+        # "as" and "verify" get their own, more specific errors below.
+        allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify", "optional"}
+        if "verify" in step:
+            allowed = allowed | {"expected"}
+        for key in sorted(set(step) - allowed):
+            close = difflib.get_close_matches(key, allowed, n=1)
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            errors.append(
+                f"step {i}: unknown key {key!r} for {action!r}{hint}; allowed: {sorted(allowed)}"
+            )
+        required = _BATCH_REQUIRED.get(action, frozenset())
+        for key in required:
+            if key not in step:
+                errors.append(f"step {i}: action {action!r} requires {key!r}")
+        needs_ref = (
+            action in _BATCH_ELEMENT_ACTIONS
+            or action in _BATCH_ELEMENT_WAIT_ACTIONS
+            or action in _BATCH_VERIFY_ACTIONS
+        )
+        if needs_ref and "ref" not in step and "locator" not in step:
+            errors.append(f"step {i}: action {action!r} requires 'ref' or 'locator'")
+        locator = step.get("locator")
+        if "locator" in step:
+            if not isinstance(locator, dict):
+                errors.append(
+                    f"step {i}: 'locator' must be an object with role/name/automation_id, "
+                    f"got {type(locator).__name__}"
+                )
+            else:
+                for key in sorted(set(locator) - _LOCATOR_KEYS):
+                    errors.append(
+                        f"step {i}: unknown locator key {key!r}; allowed: {sorted(_LOCATOR_KEYS)}"
+                    )
+                if not any(locator.get(k) for k in _LOCATOR_KEYS):
+                    errors.append(
+                        f"step {i}: 'locator' needs at least one of {sorted(_LOCATOR_KEYS)}"
+                    )
+        if action == "wait_for_element" and not (
+            any(step.get(k) for k in _LOCATOR_KEYS)
+            or (isinstance(locator, dict) and any(locator.get(k) for k in _LOCATOR_KEYS))
+        ):
+            errors.append(
+                f"step {i}: action {action!r} requires a 'locator' or role/name/automation_id"
+            )
+        verify = step.get("verify")
+        if verify is not None and action not in _AS_CAPABLE_ACTIONS:
+            errors.append(
+                f"step {i}: 'verify' is not supported for action {action!r} "
+                f"(supported: {sorted(_AS_CAPABLE_ACTIONS)}); add a verify_* step instead"
+            )
+        if verify is not None and verify not in _VALID_VERIFY_TYPES:
+            errors.append(
+                f"step {i}: verify must be one of {sorted(_VALID_VERIFY_TYPES)}, got {verify!r}"
+            )
+        if verify is not None and verify in ("value", "state") and "expected" not in step:
+            errors.append(f"step {i}: verify={verify!r} requires 'expected'")
+        if verify is not None and verify == "focus" and action != "click_element":
+            errors.append(
+                f"step {i}: verify='focus' is only supported for click_element, got {action!r}"
+            )
+        values = dict(step)
+        if isinstance(locator, dict):
+            values.update({k: v for k, v in locator.items() if k in _LOCATOR_KEYS})
+        for key, val in values.items():
+            check = _STEP_VALUE_CHECKS.get(key)
+            if check is not None and not check[0](val):
+                errors.append(f"step {i}: {key} must be {check[1]}, got {val!r}")
+        as_name = step.get("as")
+        if as_name is not None:
+            if not isinstance(as_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", as_name):
+                errors.append(f"step {i}: 'as' must be a valid identifier, got {as_name!r}")
+            elif as_name in seen_as:
+                errors.append(f"step {i}: 'as' name {as_name!r} already used by an earlier step")
+            else:
+                seen_as.add(as_name)
+            if action not in _AS_CAPABLE_ACTIONS:
+                errors.append(
+                    f"step {i}: 'as' is not supported for action {action!r} "
+                    f"(supported: {sorted(_AS_CAPABLE_ACTIONS)})"
+                )
+        for key in ("ref", "parent_ref"):
+            val = step.get(key)
+            if (
+                isinstance(val, str)
+                and val.startswith("$")
+                and not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val)
+            ):
+                errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
+    return errors
+
+
+def run_batch(
+    window: Window,
+    steps: list[dict],
+    *,
+    on_error: str = "stop",
+    auto_verify: bool = False,
+    verify_focus: bool = True,
+    focus_policy: str | None = None,
+    capture_reuse: bool = True,
+    step_timeout: float = 10.0,
+    batch_timeout: float = 60.0,
+    auto_wait: float = 5.0,
+) -> dict:
+    """Execute multiple actions in one call.
+
+    Each step is a dict with keys:
+      - ``action``: one of the supported batch actions (see below)
+      - ``ref``: element ref (for element actions/waits/verifies); may
+        be ``"$name"`` to reference an element captured by an earlier
+        step's ``as`` (dynamic refs for UI created mid-batch)
+      - ``locator``: optional dict with role/name/automation_id to
+        resolve an element at execution time instead of using a ref
+      - ``id``: optional step identifier echoed in results
+      - ``verify``: optional — verify_value/verify_state/verify_visible/
+        verify_focus after the action and include the result in the
+        output. ``verify: "focus"`` (click_element only) checks that
+        keyboard focus landed on the clicked element or a descendant —
+        the cheap guard against typing into the wrong field.
+      - ``as``: optional name (element actions and wait_for_element
+        only) — capture the produced element's ref so later steps can
+        reference it as ``"$name"``
+
+    Batch-level parameters:
+      - ``auto_verify``: when True, element actions without an explicit
+        ``verify`` run the same deterministic readback verification as
+        the ``act`` tool (set_value readback, toggle state change, ...)
+        and the step becomes ``verification_failed`` on mismatch.
+      - ``verify_focus``: when True (default), input actions (type_text,
+        keypress, hotkey, clicks, ...) fail unless this window is the
+        foreground window — SendInput events go to whatever has focus,
+        and a wrong-focus batch silently types into the wrong app.
+      - ``focus_policy``: how input steps treat the foreground check;
+        overrides ``verify_focus`` when given. ``"activate"`` (what
+        ``verify_focus=True`` means) activates the window once if needed,
+        ``"require"`` fails instead of stealing focus, ``"ignore"`` (what
+        ``verify_focus=False`` means) skips the check.
+      - ``capture_reuse``: when True (default), element re-location
+        within the batch reuses one captured tree instead of re-walking
+        the whole UIA tree per step. Safe: provider actions still
+        re-locate the live control by identity+RuntimeId, so a stale
+        cache fails loudly rather than acting on a gone element. When a
+        ref cannot be matched against the cache (element created
+        mid-batch), the resolver automatically retries with a fresh
+        capture. Per-step ``fresh_capture`` is implied by ``$name`` refs.
+
+    Supported action categories:
+
+    **Element actions** (require ``ref`` or ``locator``):
+    click_element, set_value (``value``), get_value, toggle, select,
+    expand, collapse, scroll_into_view
+
+    **Input actions** (desktop-level, no ref):
+    type_text (``text``), keypress (``key``), hotkey (``keys`` list),
+    click (``x``, ``y``), double_click (``x``, ``y``),
+    right_click (``x``, ``y``), scroll (``x``, ``y``, ``dx``, ``dy``),
+    drag (``start_x``, ``start_y``, ``end_x``, ``end_y``)
+
+    **Wait actions**:
+    wait_for_element (``locator`` or role/name/automation_id, ``timeout``),
+    wait_for_hidden (``ref``, ``timeout``),
+    wait_for_enabled (``ref``, ``timeout``),
+    wait_for_state (``ref``, ``state``, ``timeout``),
+    wait_for_state_change (``ref``, ``from_state``, ``to_state``, ``timeout``),
+    wait_for_value (``ref``, ``expected``, ``timeout``),
+    wait_for_stable (``timeout``, ``settle``),
+    wait_for_active (``timeout``)
+
+    **Observe actions**:
+    screenshot (optional ``max_width``, ``image_format``
+    "png"|"jpeg", ``quality`` — returns image data plus ``mime_type``,
+    ``scale`` and ``rect`` in the result),
+    observe (returns elements)
+
+    **Verify actions**:
+    verify_value (``ref``, ``expected``),
+    verify_state (``ref``, ``state``),
+    verify_visible (``ref``)
+
+    ``on_error`` controls what happens when a step fails:
+    - ``stop`` (default): stop executing; overall status ``failed``
+    - ``continue``: continue executing remaining steps
+    - ``abort``: stop executing; overall status ``aborted``
+
+    Every step in ``steps`` gets a result: steps not run are ``skipped`` with
+    ``reason`` ``previous_step_failed`` or ``batch_timeout``.
+
+    ``step_timeout`` (default 10s) and ``batch_timeout`` (default 60s)
+    bound worst-case execution time. Both are soft: waits are cut to the
+    time left, but a running action is never interrupted. An action that
+    succeeds past ``step_timeout`` stays ``success`` with a ``warning``;
+    once ``batch_timeout`` elapses, remaining steps are skipped.
+
+    Returns a dict with:
+    - ``status``: overall status (success, failed, aborted)
+    - ``total_steps``: number of steps in the input
+    - ``completed_steps``: steps that were executed (including failures)
+    - ``failed_steps``: count of failed steps
+    - ``results``: per-step result dicts
+
+    Each result dict has:
+    - ``step``: index, ``id``: step id if provided, ``action``: action name
+    - ``status``: success, failed, verification_failed, skipped
+    - ``action_ok``: whether the action itself succeeded
+    - ``verification``: ``{"performed": bool, "passed": bool}`` if verify
+      was requested or auto_verify produced a check
+    - ``delivered_to``: for input actions, the window that has focus
+    - ``captured``: the ``as`` name, when the step captured a ref
+    - ``error``: error message if failed
+    - ``elapsed_ms``: wall time spent on the step, in milliseconds
+    - ``value``: for get_value
+    - ``image``: base64 PNG for screenshot
+    - ``elements``: for observe
+
+    Wait steps (``wait_for_*``) are marked ``failed`` — and counted in
+    ``failed_steps`` — when their condition is not met within the timeout
+    (e.g. ``active: false``), instead of reporting a "successful" wait
+    that detected nothing.
+    """
+    run = _BatchRun(window)
+    if on_error not in _VALID_ON_ERROR:
+        raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
+    if step_timeout <= 0:
+        raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
+    if batch_timeout <= 0:
+        raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
+    if auto_wait < 0:
+        raise ValueError(f"auto_wait must be >= 0, got {auto_wait}")
+    if focus_policy is None:
+        focus_policy = "activate" if verify_focus else "ignore"
+    elif focus_policy not in FOCUS_POLICIES:
+        raise ValueError(
+            f"focus_policy must be one of {list(FOCUS_POLICIES)}, got {focus_policy!r}"
+        )
+    errors = validate_steps(steps)
+    if errors:
+        return {
+            "status": "failed",
+            "total_steps": len(steps),
+            "completed_steps": 0,
+            "failed_steps": 0,
+            "results": [],
+            "validation_errors": errors,
+        }
+
+    ctx: dict = {
+        "captured": {},
+        "pinned": [],
+        "auto_verify": auto_verify,
+        "focus_policy": focus_policy,
+        "capture_reuse": capture_reuse,
+        "cache": {"elements": None, "snapshot": None, "truncated": False},
+        "capture_budget": None,
+        "auto_wait": auto_wait,
+    }
+
+    def capture_fn(fresh: bool = False) -> list[Element]:
+        if fresh or not capture_reuse or ctx["cache"]["elements"] is None:
+            budget = ctx.get("capture_budget") or {}
+            cap = window._provider.capture_tree(
+                window.window_id,
+                max_depth=budget.get("max_depth", 8),
+                max_elements=budget.get("max_elements", 500),
+            )
+            ctx["cache"]["elements"] = cap.elements
+            ctx["cache"]["truncated"] = cap.truncated
+            # A new capture invalidates the snapshot built from the old
+            # one: its refs point at elements that are no longer the
+            # objects the cache holds.
+            ctx["cache"]["snapshot"] = None
+        return ctx["cache"]["elements"]
+
+    def snapshot_fn():
+        """Snapshot of the current capture, reused until the cache refreshes.
+
+        Locator steps need a snapshot to assign refs, but registering a
+        new snapshot per step would churn the ref index and evict the
+        snapshots the batch pinned. One snapshot per capture generation
+        keeps locator steps as cheap as ref steps.
+        """
+        snap = ctx["cache"]["snapshot"]
+        if snap is None:
+            snap = window._state.new_snapshot(window.window_id, capture_fn())
+            ctx["cache"]["snapshot"] = snap
+        return snap
+
+    ctx["capture_fn"] = capture_fn
+    ctx["snapshot_fn"] = snapshot_fn
+
+    def pin_ref(ref) -> None:
+        if not ref or (isinstance(ref, str) and ref.startswith("$")):
+            return
+        sid = window._state.snapshot_id_of(ref)
+        if sid and sid not in ctx["pinned"]:
+            window._state.pin(sid)
+            ctx["pinned"].append(sid)
+
+    try:
+        for step in steps:
+            if isinstance(step, dict):
+                for key in ("ref", "parent_ref"):
+                    pin_ref(step.get(key))
+
+        results: list[dict] = []
+        failed = 0
+        aborted = False
+        skip_reason: str | None = None
+        batch_deadline = time.monotonic() + batch_timeout
+        for i, step in enumerate(steps):
+            window._desktop.check_cancelled()
+            if skip_reason:
+                results.append(
+                    {
+                        "step": i,
+                        "id": step.get("id"),
+                        "action": step.get("action", ""),
+                        "status": "skipped",
+                        "reason": skip_reason,
+                    }
+                )
+                continue
+
+            if time.monotonic() >= batch_deadline:
+                results.append(
+                    {
+                        "step": i,
+                        "id": step.get("id"),
+                        "action": step.get("action", ""),
+                        "status": "skipped",
+                        "reason": "batch_timeout",
+                        "error": f"batch_timeout ({batch_timeout}s) exceeded",
+                    }
+                )
+                aborted = True
+                skip_reason = "batch_timeout"
+                continue
+
+            step, sub_error = run._substitute_captures(step, ctx["captured"])
+            if sub_error:
+                result = {
+                    "step": i,
+                    "id": step.get("id") if isinstance(step, dict) else None,
+                    "action": step.get("action", "") if isinstance(step, dict) else "",
+                    "status": "failed",
+                    "action_ok": False,
+                    "error": sub_error,
+                    "error_code": "invalid_argument",
+                }
+            else:
+                step_start = time.monotonic()
+                ctx["step_deadline"] = step_start + step_timeout
+                ctx["batch_deadline"] = batch_deadline
+                result = run._execute_batch_step(i, step, ctx)
+                activate_elapsed = ctx.pop("activate_elapsed", 0.0)
+                if (
+                    result["status"] == "success"
+                    and step.get("action", "") not in _BATCH_WAIT_ACTIONS
+                    and time.monotonic() - step_start - activate_elapsed > step_timeout
+                ):
+                    # The action already happened; failing it would stop the batch wrongly.
+                    result["warning"] = f"step took longer than step_timeout ({step_timeout}s)"
+            if (
+                isinstance(step, dict)
+                and step.get("optional")
+                and result["status"] in ("failed", "verification_failed")
+            ):
+                result["status"] = "optional_failed"
+            results.append(result)
+            if result["status"] not in ("success", "optional_failed"):
+                failed += 1
+                if on_error != "continue":
+                    skip_reason = "previous_step_failed"
+                    aborted = on_error == "abort"
+
+        completed = len(results)
+        skipped = sum(1 for r in results if r["status"] == "skipped")
+        if aborted:
+            status = "aborted"
+        elif failed > 0:
+            status = "failed"
+        else:
+            status = "success"
+        return {
+            "status": status,
+            "total_steps": len(steps),
+            "completed_steps": completed - skipped,
+            "failed_steps": failed,
+            "results": results,
+        }
+    finally:
+        for sid in ctx["pinned"]:
+            window._state.unpin(sid)
+
+
+# Bound as Window.batch: errors and help() keep naming the public method.
+run_batch.__name__, run_batch.__qualname__ = "batch", "Window.batch"
+
+
+class _BatchRun:
+    """Per-call helpers for ``run_batch``; ``w`` is the window being driven."""
+
+    def __init__(self, window: Window) -> None:
+        self.w = window
+
+    def _substitute_captures(self, step: dict, captured: dict[str, str]) -> tuple[dict, str | None]:
+        """Replace ``"$name"`` refs with refs captured by earlier ``as`` steps.
+
+        Returns the (possibly copied) step and an error message when the
+        reference is unknown. Never mutates the caller's step dict.
+        """
+        if not isinstance(step, dict):
+            return step, None
+        out = step
+        for key in ("ref", "parent_ref"):
+            val = step.get(key)
+            if isinstance(val, str) and val.startswith("$"):
+                ref = captured.get(val[1:])
+                if ref is None:
+                    return step, (
+                        f"unknown capture {val!r}: no earlier step declared 'as': {val[1:]!r}"
+                    )
+                if out is step:
+                    out = dict(step)
+                out[key] = ref
+        return out, None
+
+    def _resolve_batch_ref(self, step: dict, action: str, ctx: dict | None = None) -> ElementHandle:
+        """Resolve a ref or locator to an ElementHandle for batch steps.
+
+        Locator steps resolve against the batch capture (not a private
+        ``find`` walk) so they share the capture cache and the escalated
+        budget with ref steps; otherwise a deep element reachable only at
+        the find-level budget would fail for locator steps while succeeding
+        for ref steps.
+        """
+        ref = step.get("ref")
+        if ref:
+            el = self.w._state.get_element(ref)
+            capture = ctx["capture_fn"] if ctx else None
+            return ElementHandle(self.w, el, capture=capture)
+        locator = step.get("locator")
+        if locator or action == "wait_for_element":
+            loc = locator or step
+            capture = ctx["capture_fn"] if ctx else None
+
+            parent_ref = step.get("parent_ref")
+
+            def find_one(snap) -> Element:
+                pool = snap.elements
+                if parent_ref:
+                    pool = self.w._children_of(pool, parent_ref)
+                return Locator(pool).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+
+            if parent_ref:
+                found = self.w._scoped_children(parent_ref, DEEP_MAX_ELEMENTS, False)
+            else:
+                found = self.w._fast_find(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+            if found is not None:
+                el = Locator(found).find_one(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
+                sid = ctx.get("fast_snapshot") if ctx else None
+                if sid and sid in self.w._state._snapshots:
+                    self.w._state.extend_snapshot(sid, [el])
+                else:
+                    sid = self.w._state.new_snapshot(self.w.window_id, [el]).snapshot_id
+                    if ctx:
+                        ctx["fast_snapshot"] = sid
+                        self.w._state.pin(sid)
+                        ctx["pinned"].append(sid)
+                return ElementHandle(self.w, el, capture=capture)
+            if not ctx:
+                return ElementHandle(
+                    self.w,
+                    find_one(self.w._state.new_snapshot(self.w.window_id, self.w._capture())),
+                )
+            try:
+                return ElementHandle(self.w, find_one(ctx["snapshot_fn"]()), capture=capture)
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous"):
+                    raise
+            # Missing from the cache: the UI may have changed (a dialog opened),
+            # so re-walk at the current budget; go deep only if that walk was cut off.
+            ctx["capture_fn"](fresh=True)
+            try:
+                return ElementHandle(self.w, find_one(ctx["snapshot_fn"]()), capture=capture)
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous") or not self._escalate(ctx):
+                    raise
+            return ElementHandle(self.w, find_one(ctx["snapshot_fn"]()), capture=capture)
+        raise ProviderError(f"Action {action!r} requires 'ref' or 'locator'")
+
+    def _warm_ref(self, handle: ElementHandle, ctx: dict) -> Element:
+        """Resolve the ref once up front so capture-cache misses retry fresh.
+
+        With capture reuse, a ref captured mid-batch (``as``) is not in the
+        cached tree yet; resolving it against the cache would raise
+        StaleRefError even though the element is live. Retrying after a
+        fresh capture fixes the mapping. Resolution only — the provider
+        still re-locates the live control at act time, so this can never
+        cause double-clicking: an exception here fails the step before any
+        action runs.
+
+        If the fresh capture (default 8/500 budget) still cannot find the
+        element and that walk was truncated, escalates to find-level budget (20/3000) before declaring
+        the ref stale. This handles deep web/Electron trees where the
+        element exists but is beyond the default capture depth. The
+        escalated budget is written back into the batch cache so subsequent
+        steps benefit from the deeper capture without re-walking.
+
+        Only used with ``capture_reuse``: the escalation needs a pre-flight
+        resolve, which costs an extra capture. With ``capture_reuse=False``
+        every action already walks the tree fresh at the default budget, so
+        a pre-flight would double the walks for no benefit.
+        """
+        try:
+            return handle._resolved()
+        except (ProviderError, StaleRefError):
+            if self.w._desktop._fast.get("read"):
+                raise  # the provider read the live control; a re-walk can't help
+            try:
+                return handle._resolved(fresh=True)
+            except (ProviderError, StaleRefError):
+                if not self._escalate(ctx):
+                    raise
+                return handle._resolved()
+
+    def _actionable(self, step: dict, action: str, ctx: dict, result: dict) -> ElementHandle:
+        """Resolve an element step's target, waiting until it exists and is enabled.
+
+        Waits up to the step's ``timeout`` (default: the batch ``auto_wait``),
+        never past the step or batch deadline. Offscreen targets are scrolled into view.
+        """
+        started = time.monotonic()
+        limit = started + step.get("timeout", ctx.get("auto_wait", 0.0))
+        for deadline in (ctx.get("step_deadline"), ctx.get("batch_deadline")):
+            if deadline is not None:
+                limit = min(limit, deadline)
+        attempt = 0
+        while True:
+            try:
+                if (
+                    attempt
+                    and step.get("locator")
+                    and self.w._desktop._fast.get("find") is not True
+                ):
+                    ctx["capture_fn"](fresh=True)
+                handle = self._resolve_batch_ref(step, action, ctx)
+                if attempt:
+                    live = handle._resolved(fresh=True)
+                elif ctx.get("capture_reuse"):
+                    live = self._warm_ref(handle, ctx)
+                else:
+                    # A cheap provider read when available; never an extra tree walk.
+                    live = self.w._read(handle.element.ref) or handle.element
+            except LookupError as exc:
+                if str(exc).startswith("Ambiguous") or time.monotonic() >= limit:
+                    raise
+            else:
+                if action not in _ENABLED_ACTIONS or live.enabled:
+                    break
+                if time.monotonic() >= limit:
+                    raise ElementDisabledError(f"{live.role}/{live.name!r} is disabled")
+            attempt += 1
+            self.w._desktop._pause(0.1)
+        if attempt:
+            result["waited_ms"] = round((time.monotonic() - started) * 1000, 1)
+        self.w._scroll_if_offscreen(handle, live, action, result)
+        return handle
+
+    def _escalate(self, ctx: dict) -> bool:
+        """Re-walk at the deep budget if the last walk was truncated; False if pointless."""
+        if not ctx["cache"]["truncated"] or ctx.get("capture_budget") == _DEEP_BUDGET:
+            return False
+        ctx["capture_budget"] = dict(_DEEP_BUDGET)
+        ctx["capture_fn"](fresh=True)
+        return True
+
+    def _execute_batch_step(self, i: int, step: dict, ctx: dict) -> dict:
+        """Execute a single batch step and return its result dict."""
+        action = step.get("action", "")
+        step_id = step.get("id")
+        started = time.monotonic()
+        result: dict = {
+            "step": i,
+            "id": step_id,
+            "action": action,
+            "status": "failed",
+            "action_ok": False,
+        }
+        try:
+            self._run_batch_action(action, step, result, ctx)
+            result["action_ok"] = True
+            # A wait step whose condition timed out is a failure, not a
+            # success: the booleans below are False exactly when the
+            # condition was not met, and treating that as "success" hides
+            # the very situation waits exist to detect.
+            unmet = [k for k in _WAIT_RESULT_KEYS if result.get(k) is False]
+            result["status"] = "success"
+            as_name = step.get("as")
+            if as_name is not None:
+                handle = result.get("_handle")
+                if handle is None:
+                    result["status"] = "failed"
+                    result["error"] = (
+                        f"action {action!r} does not produce an element; 'as' cannot capture"
+                    )
+                else:
+                    ref = handle.element.ref
+                    ctx["captured"][as_name] = ref
+                    result["captured"] = as_name
+                    sid = self.w._state.snapshot_id_of(ref)
+                    if sid and sid not in ctx["pinned"]:
+                        self.w._state.pin(sid)
+                        ctx["pinned"].append(sid)
+            if result.pop("_auto_verify_failed", False) and result["status"] == "success":
+                result["status"] = "verification_failed"
+            if result.get("verified") is False:
+                result["status"] = "verification_failed"
+            verify = step.get("verify")
+            if verify:
+                handle = result.pop("_handle", None)
+                if handle is None and action in _BATCH_ELEMENT_ACTIONS:
+                    ref = step.get("ref")
+                    if ref:
+                        el = self.w._state.get_element(ref)
+                        handle = ElementHandle(self.w, el)
+                if handle is not None:
+                    seen = self.w.check(handle, verify, step.get("expected"))
+                    passed = seen["verified"]
+                    result["verification"] = {"performed": True, "passed": passed}
+                    for key in ("actual", "error_code"):
+                        if key in seen:
+                            result["verification"][key] = seen[key]
+                    if not passed:
+                        result["status"] = "verification_failed"
+                else:
+                    result["verification"] = {"performed": False, "passed": False}
+                    result["verification_error"] = "no element handle available for verify"
+            if unmet and result["status"] == "success":
+                result["status"] = "failed"
+                result["error"] = "wait condition not met within timeout: " + ", ".join(
+                    f"{k}=false" for k in unmet
+                )
+                result["error_code"] = "timeout"
+        except OperationCancelled:
+            raise
+        except Exception as exc:
+            result["error"] = str(exc)
+            result["error_code"] = error_code(exc)
+        result.pop("_handle", None)
+        result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+        return result
+
+    def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
+        """Dispatch a single batch action. May set keys on result."""
+        if action in _BATCH_ELEMENT_ACTIONS:
+            handle = self._actionable(step, action, ctx, result)
+            result["_handle"] = handle
+            if action == "get_value":
+                result["value"] = handle.get_value()
+            elif ctx["auto_verify"] and "verify" not in step:
+                payload = self.w.verified_element_action(action, handle, value=step.get("value"))
+                result["verification"] = payload["verification"]
+                if not payload["ok"]:
+                    result["_auto_verify_failed"] = True
+            elif action == "click_element":
+                handle.click()
+            elif action == "set_value":
+                handle.set_value(step["value"])
+            elif action == "toggle":
+                handle.toggle()
+            elif action == "select":
+                handle.select()
+            elif action == "expand":
+                handle.expand()
+            elif action == "collapse":
+                handle.collapse()
+            elif action == "scroll_into_view":
+                handle.scroll_into_view()
+        elif action in _BATCH_INPUT_ACTIONS:
+            desktop = self.w._desktop
+            if ctx["focus_policy"] != "ignore":
+
+                def on_target(win: Window | None) -> bool:
+                    return desktop.receives_input_for(self.w.window_id, win and win.window_id)
+
+                active = desktop.get_active_window()
+                if not on_target(active) and ctx["focus_policy"] == "require":
+                    raise NotForegroundError(
+                        "input would be delivered to "
+                        f"{active.title if active else 'no active window'!r}, "
+                        f"not this window ({self.w.title!r}); focus_policy='require' "
+                        "does not activate it"
+                    )
+                if not on_target(active):
+                    activate_start = time.monotonic()
+                    act_result = self.w.activate()
+                    ctx["activate_elapsed"] = time.monotonic() - activate_start
+                    active = desktop.get_active_window()
+                    if not on_target(active):
+                        raise NotForegroundError(
+                            "input would be delivered to "
+                            f"{active.title if active else 'no active window'!r}, "
+                            f"not this window ({self.w.title!r}); auto-activate "
+                            f"failed (attempts={act_result['attempts']}, "
+                            f"foreground={act_result.get('foreground')}); "
+                            "set focus_policy='ignore' to bypass"
+                        )
+                    result["auto_activated"] = True
+            result["delivered_to"] = desktop.focus_snapshot()
+            method = step.get("method", "input")
+            if action == "type_text":
+                verification = desktop.type_text_with_readback(step["text"])
+                result["verification"] = verification
+                if verification["performed"] and not verification["passed"]:
+                    result["_auto_verify_failed"] = True
+            elif action == "keypress":
+                desktop.press_key(step["key"])
+            elif action == "hotkey":
+                desktop.hotkey(*step["keys"])
+            elif action == "click":
+                desktop.click(
+                    step["x"], step["y"], button=step.get("button", "left"), method=method
+                )
+            elif action == "double_click":
+                desktop.double_click(step["x"], step["y"], method=method)
+            elif action == "right_click":
+                desktop.right_click(step["x"], step["y"], method=method)
+            elif action == "scroll":
+                desktop.scroll(
+                    step["x"],
+                    step["y"],
+                    dx=step.get("dx", 0),
+                    dy=step.get("dy", 0),
+                    method=method,
+                )
+            elif action == "drag":
+                desktop.drag(
+                    Point(step["start_x"], step["start_y"]),
+                    Point(step["end_x"], step["end_y"]),
+                    button=step.get("button", "left"),
+                    method=method,
+                )
+        elif action in _BATCH_WAIT_ACTIONS:
+            timeout = step.get("timeout", 10.0)
+            interval = step.get("interval", 0.25)
+            # A wait step's own timeout must not outlive the step/batch
+            # budget: otherwise a single wait_for_* with timeout=60 blows
+            # through a 15s step_timeout and a 120s batch_timeout, and the
+            # post-hoc check can only report the overrun after the fact.
+            remaining = [
+                limit - time.monotonic()
+                for limit in (ctx.get("step_deadline"), ctx.get("batch_deadline"))
+                if limit is not None
+            ]
+            if remaining:
+                timeout = max(0.0, min(timeout, min(remaining)))
+            if action == "wait_for_element":
+                handle = self.w.wait_for_element(
+                    role=step.get("role") or step.get("locator", {}).get("role"),
+                    name=step.get("name") or step.get("locator", {}).get("name"),
+                    automation_id=step.get("automation_id")
+                    or step.get("locator", {}).get("automation_id"),
+                    parent_ref=step.get("parent_ref"),
+                    timeout=timeout,
+                    interval=interval,
+                    max_depth=step.get("max_depth", DEEP_MAX_DEPTH),
+                    max_elements=step.get("max_elements", DEEP_MAX_ELEMENTS),
+                    include_offscreen=step.get("include_offscreen", True),
+                )
+                result["_handle"] = handle
+                result["element"] = handle.element.to_dict()
+            elif action == "wait_for_hidden":
+                handle = self._resolve_batch_ref(step, action, ctx)
+                result["hidden"] = self.w.wait_for_hidden(
+                    handle, timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_enabled":
+                handle = self._resolve_batch_ref(step, action, ctx)
+                result["enabled"] = self.w.wait_for_enabled(
+                    handle, timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_state":
+                handle = self._resolve_batch_ref(step, action, ctx)
+                result["has_state"] = self.w.wait_for_state(
+                    handle, step["state"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_state_change":
+                handle = self._resolve_batch_ref(step, action, ctx)
+                result["transitioned"] = self.w.wait_for_state_change(
+                    handle, step["from_state"], step["to_state"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_value":
+                handle = self._resolve_batch_ref(step, action, ctx)
+                result["value_matches"] = self.w.wait_for_value(
+                    handle, step["expected"], timeout=timeout, interval=interval
+                )
+            elif action == "wait_for_stable":
+                settle = step.get("settle", 0.5)
+                result["stable"] = self.w.wait_for_stable(
+                    timeout=timeout, interval=interval, settle=settle
+                )
+            elif action == "wait_for_active":
+                result["active"] = self.w.wait_for_active(timeout=timeout, interval=interval)
+        elif action in _BATCH_OBSERVE_ACTIONS:
+            if action == "screenshot":
+                import base64
+
+                shot = self.w.screenshot(
+                    max_width=step.get("max_width", 0),
+                    image_format=step.get("image_format", "png"),
+                    quality=step.get("quality", 85),
+                )
+                result["image"] = base64.b64encode(shot.png_bytes).decode("ascii")
+                result["mime_type"] = shot.mime_type
+                result["scale"] = shot.scale
+                result["rect"] = {
+                    "left": shot.rect.left,
+                    "top": shot.rect.top,
+                    "width": shot.rect.width,
+                    "height": shot.rect.height,
+                }
+            elif action == "observe":
+                obs = self.w.observe(
+                    max_depth=step.get("max_depth", 8),
+                    max_elements=step.get("max_elements", 500),
+                    include_offscreen=step.get("include_offscreen", False),
+                    interactive_only=step.get("interactive_only", False),
+                    format=step.get("format", "json"),
+                )
+                for key in ("elements", "outline", "snapshot_id", "truncated"):
+                    if key in obs:
+                        result[key] = obs[key]
+        elif action in _BATCH_VERIFY_ACTIONS:
+            handle = self._resolve_batch_ref(step, action, ctx)
+            result["_handle"] = handle
+            kind = action.removeprefix("verify_")
+            seen = self.w.check(handle, kind, step.get("expected" if kind == "value" else "state"))
+            result["verified"] = seen["verified"]
+            if "actual" in seen:
+                result["actual"] = seen["actual"]

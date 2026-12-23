@@ -21,6 +21,21 @@
   `warning` instead of being marked failed.
 - **`coordinate_space="image"` requires `image_id`**, returned with every
   screenshot (observe and batch).
+- **Batch validates value types up front** (coordinates, `keys`, text,
+  timeouts, budgets, enums, duplicate `as` names); a bad step fails the
+  whole batch before anything runs.
+- **`on_error="stop"` returns every step**: steps not run are `skipped`
+  with `reason` (`previous_step_failed` or `batch_timeout`), as with `abort`.
+- **MCP batch screenshot steps** carry the same `image` metadata as observe
+  (`image_id`, `width`, `height`, `mime_type`, `scale`, `source`) instead of
+  top-level `image_id`/`rect`/`mime_type`/`scale`.
+- **New batch `focus_policy`**: `activate` (default), `require` (never
+  steals focus), `ignore`; `verify_focus` still works as before.
+- **MCP `act` raw input** reports `verification: {performed: false}`; `ok`
+  means dispatched, not verified.
+- Batch element steps' `auto_wait` now also stops at `batch_timeout`.
+- Batch input steps blocked by focus report `error_code` `not_foreground`
+  (was `provider_error`), raised as the new `NotForegroundError`.
 - **Error text format**: MCP errors read `[code] Type: message Next: hint`;
   window lookups raise `WindowNotFoundError` (an `ElementNotFoundError`).
 - **CLI exit codes**: 1 check failed/timeout, 2 bad arguments, 3 not found,

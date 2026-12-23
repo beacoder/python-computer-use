@@ -40,6 +40,10 @@ class WindowNotFoundError(ElementNotFoundError):
     """The window_id is unknown, or its window is closed or hidden."""
 
 
+class NotForegroundError(ProviderError):
+    """Input would go to another window, so it was not sent."""
+
+
 class OutcomeUnknownError(ProviderError):
     """An action was issued but errored on return; it may have taken effect. Never retry blindly."""
 

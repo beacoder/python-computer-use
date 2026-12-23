@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from python_computer_use.core.types import Element
 
+# Search budget for targeted lookups (MCP find, wait_for_element) and the
+# fallback when a default-budget walk is truncated: browser pages bury their
+# fields far below the window chrome.
+DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS = 20, 3000
+
 
 class Locator:
     """Query a snapshot's elements by role / name / automation_id / parent."""

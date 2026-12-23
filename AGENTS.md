@@ -25,9 +25,11 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 
 ## Architecture
 
-- `core/`: `Desktop`/`Window`/`ElementHandle` (desktop.py), `Locator`,
-  `StateManager`, types, monitor geometry (monitors.py), keys (keys.py).
-  Never touches OS APIs.
+- `core/`: `Desktop`/`Window` (desktop.py), `ElementHandle` (handle.py),
+  batch validation and execution (batch.py; `Window.batch` is
+  `run_batch`), `Locator` and `DEEP_MAX_*` (locator.py), `StateManager`,
+  types, monitor geometry (monitors.py), keys (keys.py). desktop.py
+  re-exports the moved public names. Never touches OS APIs.
 - `providers/base.py`: `DesktopProvider` ABC, exceptions, `retry()`.
 - `providers/windows.py`: UIA (comtypes) + SendInput. Fails on import off
   Windows; always go through `create_provider()`.
@@ -135,7 +137,9 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 - **Batch element steps** wait for an existing, enabled target
   (`_actionable`, `auto_wait` / per-step `timeout`) and scroll offscreen
   targets into view. `optional` failures are `optional_failed`; a step
-  over `step_timeout` that succeeded only gets a `warning`.
+  over `step_timeout` that succeeded only gets a `warning`. Value types are
+  checked up front (`_STEP_VALUE_CHECKS`); steps not run come back `skipped`
+  with a `reason`. `focus_policy`: activate (default) / require / ignore.
 - **MCP payloads**: compact JSON, empty element fields dropped (`_slim`);
   dict payloads and batch steps carry `elapsed_ms` (`@_timed`).
 - **CI** runs every job on `windows-latest`; the wheel smoke test runs from

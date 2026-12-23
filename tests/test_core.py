@@ -1683,7 +1683,9 @@ class CoreTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["completed_steps"], 2)
-        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual(len(result["results"]), 3)
+        self.assertEqual(result["results"][2]["status"], "skipped")
+        self.assertEqual(result["results"][2]["reason"], "previous_step_failed")
 
     def test_batch_abort_on_error(self):
         notepad = self.desktop.connect("Notepad")
@@ -1859,7 +1861,7 @@ class CoreTests(unittest.TestCase):
         bad = excel._validate_batch_steps(
             [{"action": "click_element", "locator": {"name": "x"}, "optional": "yes"}]
         )
-        self.assertTrue(any("'optional' must be" in e for e in bad))
+        self.assertTrue(any("optional must be" in e for e in bad))
 
     def test_batch_slow_step_is_a_warning_not_a_failure(self):
         import time

@@ -135,7 +135,7 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(mcp_server._images), mcp_server._MAX_IMAGES)
         result = self._call("batch", window_id="w1", steps=[{"action": "screenshot"}])
         step = json.loads(result.content[0].text)["results"][0]
-        self.assertIn(step["image_id"], mcp_server._images)
+        self.assertIn(step["image"]["image_id"], mcp_server._images)
 
     def test_act_timeout_zero_still_scrolls(self):
         provider = self.desktop.provider
@@ -217,6 +217,81 @@ class McpServerTests(unittest.TestCase):
 
         self.assertLess(asyncio.run(scenario()), 2.0)
         self.assertIsNone(self.desktop.cancel_event)
+
+    def test_cancelled_queued_call_never_runs(self):
+        import threading
+        from unittest.mock import patch
+
+        provider = self.desktop.provider
+        started, release = threading.Event(), threading.Event()
+        real_list = provider.list_windows
+
+        def blocking_list_windows():
+            started.set()
+            release.wait(5)
+            return real_list()
+
+        real_worker = mcp_server._worker
+        submitted: list[object] = []
+
+        class CountingWorker:
+            def submit(self, fn):
+                submitted.append(fn)
+                return real_worker.submit(fn)
+
+        srv = mcp_server.build_server()
+
+        async def scenario():
+            provider.list_windows = blocking_list_windows
+            blocker = asyncio.create_task(srv.call_tool("list_windows", {}))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            queued = asyncio.create_task(srv.call_tool("act", {"action": "click", "x": 7, "y": 8}))
+            while len(submitted) < 2:  # the click is queued behind the blocker
+                await asyncio.sleep(0)
+            queued.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await queued
+            release.set()
+            await blocker
+            provider.list_windows = real_list
+            await srv.call_tool("list_windows", {})  # FIFO: anything queued has run by now
+
+        with patch.object(mcp_server, "_worker", CountingWorker()):
+            asyncio.run(asyncio.wait_for(scenario(), 10))
+        self.assertEqual(len(submitted), 3)
+        self.assertNotIn(("click", 7, 8, "left"), provider.calls)
+
+    def test_act_raw_input_reports_unverified(self):
+        payload = json.loads(self._call("act", action="click", x=5, y=6).content[0].text)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["verification"], {"performed": False, "passed": False})
+
+    def test_batch_screenshot_maps_scaled_negative_coordinates(self):
+        import dataclasses
+
+        provider = self.desktop.provider
+        provider.windows["w1"] = dataclasses.replace(
+            provider.windows["w1"], rect=Rect(-1000, -200, 1000, 500)
+        )
+        steps = [{"action": "screenshot", "max_width": 500}, {"action": "screenshot"}]
+        result = self._call("batch", window_id="w1", steps=steps)
+        first, second = json.loads(result.content[0].text)["results"]
+        self.assertEqual(first["image"]["scale"], 0.5)
+        self.assertEqual(first["image"]["source"]["left"], -1000)
+        self.assertNotEqual(first["image"]["image_id"], second["image"]["image_id"])
+        payload = json.loads(
+            self._call(
+                "act",
+                action="click",
+                x=250,
+                y=100,
+                coordinate_space="image",
+                image_id=first["image"]["image_id"],
+            )
+            .content[0]
+            .text
+        )
+        self.assertEqual(payload["desktop_coordinates"], {"x": -499, "y": 1})
 
     def _find_ref(self, window_id, **locator):
         found = self._call("observe", window_id=window_id, mode="find", **locator)

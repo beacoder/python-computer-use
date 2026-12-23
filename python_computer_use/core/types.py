@@ -4,6 +4,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+# "input" = real mouse (moves the cursor); "message" = posted (many apps ignore it).
+MOUSE_METHODS = ("input", "message")
+
 
 @dataclass(frozen=True)
 class Point:

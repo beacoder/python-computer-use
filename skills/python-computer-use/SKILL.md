@@ -140,14 +140,18 @@ JSON array:
   `timeout: 0` for dialogs that only sometimes appear), `format:
   "outline"` / `interactive_only` on `observe`. Per batch:
   `step_timeout` (10s), `batch_timeout` (60s; raise for long batches),
-  `on_error` (`stop` default; `abort` also marks the rest `skipped`;
+  `on_error` (`stop` default; `abort` ends with status `aborted`; either
+  way steps not run come back `skipped` with a `reason`;
   `continue` only for independent steps).
-- **Focus.** With `verify_focus` (default on), input steps go to the
+- **Focus.** With `focus_policy="activate"` (default), input steps go to the
   batch window or a dialog it owns (Save As, a message box); otherwise
   the window is activated once, and the step fails if focus still isn't
-  there. `delivered_to` names the receiving window and control.
+  there. `focus_policy="require"` fails without activating (don't steal
+  focus); `"ignore"` skips the check. `delivered_to` names the receiving
+  window and control.
 - **Finish with what you need next**: a `verify_*` step or `screenshot`
-  (image block after the JSON, step has `image_index`). Avoid `observe`
+  (image block after the JSON, step has `image_index` and the same `image`
+  metadata as `observe`). Avoid `observe`
   steps on large trees.
 - **On failure** (`status` `failed` / `aborted`): the first step whose
   `status` isn't `success` has the `error`. Earlier steps already ran:

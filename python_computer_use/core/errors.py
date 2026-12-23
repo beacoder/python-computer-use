@@ -6,6 +6,7 @@ from python_computer_use.providers.base import (
     AmbiguousElementError,
     ElementDisabledError,
     ElementNotFoundError,
+    NotForegroundError,
     OperationCancelled,
     OutcomeUnknownError,
     ProviderError,
@@ -50,6 +51,8 @@ def error_code(exc: BaseException) -> str:
         return "timeout"
     if isinstance(exc, ElementDisabledError):
         return "disabled"
+    if isinstance(exc, NotForegroundError):
+        return "not_foreground"
     if isinstance(exc, WindowNotFoundError):
         return "unknown_window"
     if isinstance(exc, ElementNotFoundError):

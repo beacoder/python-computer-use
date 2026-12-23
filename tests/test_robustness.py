@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import unittest
 
 from python_computer_use.core.desktop import DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS, Desktop
@@ -167,7 +168,7 @@ class DeepRefTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["results"][0]["status"], "verification_failed")
-        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][1]["status"], "skipped")
 
     def test_batch_wait_for_element_is_deep(self):
         result = self.window.batch([{"action": "wait_for_element", "automation_id": "deep"}])
@@ -197,7 +198,8 @@ class McpTests(unittest.TestCase):
         payload = json.loads(content[0].text)
         self.assertEqual([c.type for c in content], ["text", "image", "image"])
         self.assertEqual([r["image_index"] for r in payload["results"]], [0, 1])
-        self.assertNotIn("image", payload["results"][0])
+        self.assertEqual(payload["results"][0]["image"]["width"], 800)
+        self.assertNotIn("rect", payload["results"][0])
         self.assertIn("elapsed_ms", payload)
         opts = mcp_server._desktop.provider.screenshot_opts
         self.assertEqual([o["max_width"] for o in opts], [1600, 0])
@@ -295,7 +297,7 @@ class BatchImprovementTests(unittest.TestCase):
             [{"action": "type_text", "text": "report"}, {"action": "keypress", "key": "enter"}]
         )
         self.assertEqual(result["results"][0]["status"], "verification_failed")
-        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][1]["status"], "skipped")
         self.assertNotIn(("press_key", "enter"), self.provider.calls)
 
     def test_input_step_reports_focused_control(self):
@@ -538,3 +540,89 @@ class ReviewFixTests(unittest.TestCase):
         # Same control re-rendered with a new RuntimeId: still resolvable.
         resolved = state.resolve(ref, "w1", lambda: [_el("button", "OK", "", (9,))])
         self.assertEqual(resolved.ref, ref)
+
+
+class BatchContractTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = FakeProvider()
+        self.desktop = Desktop(self.provider)
+        self.excel = self.desktop.connect("Excel")
+
+    def test_bad_value_types_fail_before_any_step_runs(self):
+        result = self.excel.batch(
+            [
+                {"action": "hotkey", "keys": ["ctrl", "s"]},
+                {"action": "click", "x": "abc", "y": 100},
+                {"action": "hotkey", "keys": "ctrl+s"},
+                {"action": "wait_for_stable", "interval": 0},
+                {"action": "observe", "max_depth": 2.5},
+            ],
+            focus_policy="ignore",
+        )
+        errors = result["validation_errors"]
+        self.assertEqual(result["completed_steps"], 0)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertIn("x must be an integer", errors[0])
+        self.assertIn("keys must be a non-empty list", errors[1])
+        self.assertFalse([c for c in self.provider.calls if c[0] == "hotkey"])
+
+    def test_values_the_executor_accepts_still_validate(self):
+        steps = [
+            {"action": "screenshot", "image_format": "jpg"},
+            {"action": "screenshot", "image_format": "JPEG"},
+            {"action": "click_element", "ref": None, "locator": {"role": "button", "name": None}},
+        ]
+        self.assertEqual(self.excel._validate_batch_steps(steps), [])
+
+    def test_duplicate_capture_name_is_rejected(self):
+        step = {"action": "click_element", "locator": {"name": "Save"}, "as": "btn"}
+        errors = self.excel._validate_batch_steps([step, dict(step)])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("already used", errors[0])
+
+    def test_auto_wait_stops_at_the_batch_deadline(self):
+        started = time.monotonic()
+        result = self.excel.batch(
+            [{"action": "click_element", "locator": {"name": "Nope"}}],
+            batch_timeout=0.3,
+            step_timeout=10,
+            auto_wait=5,
+        )
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(result["results"][0]["status"], "failed")
+
+    def test_focus_policy_require_does_not_activate(self):
+        self.provider.activate_succeeds_after = 1
+        result = self.excel.batch([{"action": "keypress", "key": "enter"}], focus_policy="require")
+        self.assertEqual(result["results"][0]["status"], "failed")
+        self.assertIn("focus_policy='require'", result["results"][0]["error"])
+        self.assertEqual(result["results"][0]["error_code"], "not_foreground")
+        self.assertNotIn(("activate", "w2"), self.provider.calls)
+        self.assertNotIn(("press_key", "enter"), self.provider.calls)
+
+    def test_focus_policy_ignore_skips_the_check(self):
+        result = self.excel.batch([{"action": "keypress", "key": "enter"}], focus_policy="ignore")
+        self.assertEqual(result["status"], "success")
+        self.assertNotIn(("activate", "w2"), self.provider.calls)
+
+    def test_focus_policy_is_validated(self):
+        with self.assertRaises(ValueError):
+            self.excel.batch([], focus_policy="steal")
+
+    def test_stop_and_batch_timeout_skips_carry_a_reason(self):
+        steps = [
+            {"action": "verify_visible", "locator": {"name": "Nope"}},
+            {"action": "get_value", "locator": {"name": "Nope"}},
+        ]
+        result = self.excel.batch(steps, auto_wait=0)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([r["status"] for r in result["results"]], ["failed", "skipped"], result)
+        self.assertEqual(result["results"][1]["reason"], "previous_step_failed")
+        self.assertEqual(result["completed_steps"], 1)
+        slow = [{"action": "wait_for_stable", "timeout": 0.2, "settle": 1}, steps[1]]
+        result = self.excel.batch(slow, batch_timeout=0.1, on_error="continue")
+        self.assertEqual(result["results"][1]["reason"], "batch_timeout")
+
+    def test_batch_errors_name_the_public_method(self):
+        with self.assertRaisesRegex(TypeError, r"^Window\.batch\(\) got an unexpected"):
+            self.excel.batch([], on_eror="stop")
