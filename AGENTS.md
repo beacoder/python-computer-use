@@ -102,9 +102,12 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   monitor is reachable); pixel mapping is `core.monitors.input_axis`. Drags
   cap at 25 intermediate moves. Posted coordinates use `pack_point`
   (negative-safe) and `PostMessageW` has typed argtypes.
-- **Image coordinates**: MCP `act coordinate_space="image"` needs the
-  `image_id` every screenshot (observe or batch) returns; the last 16 are
-  kept (`_images`) and mapped via `Screenshot.to_desktop`.
+- **Image coordinates**: MCP `act coordinate_space="image"` and batch
+  mouse steps with `coordinate_space="image"` need the `image_id` every
+  screenshot (observe or batch) returns; the last 16 are kept (`_images`)
+  and mapped via `Screenshot.to_desktop` (shared `_resolve_image_coords`).
+  Batch conversion is MCP-only (`_convert_image_steps`, before the run);
+  the server adds `desktop_coordinates` to step results, core never sees it.
 - **`click_element` fallback** (no pattern) clicks the live rect center
   only if that point belongs to the target window or a dialog it owns.
 - **Outline**: `observe(format="outline", interactive_only=...)` renders

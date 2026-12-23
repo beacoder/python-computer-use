@@ -16,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
+from python_computer_use.core.batch import validate_options, validate_steps
 from python_computer_use.core.desktop import (
     DEEP_MAX_DEPTH,
     DEEP_MAX_ELEMENTS,
@@ -140,6 +141,86 @@ def _parse_steps(steps: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
     if not isinstance(parsed, list) or not all(isinstance(s, dict) for s in parsed):
         raise ValueError("steps must be a JSON array of step objects")
     return parsed
+
+
+_DRAG_COORDS = ("start_x", "start_y", "end_x", "end_y")
+
+
+def _resolve_image_coords(
+    action: str,
+    image_id: Any,
+    coords: dict[str, Any],
+    context: str = "",
+) -> dict[str, int]:
+    """Map a mouse action's image pixels to desktop coordinates (act and batch)."""
+    prefix = f"step {context}: " if context else ""
+    if not isinstance(action, str) or action not in _MOUSE_ACTIONS:
+        raise ValueError(
+            f"{prefix}coordinate_space='image' applies to mouse actions, not {action!r}"
+        )
+    if not isinstance(image_id, str) or not image_id:
+        raise ValueError(f"{prefix}coordinate_space='image' requires image_id (a string)")
+    names = _DRAG_COORDS if action == "drag" else ("x", "y")
+    missing = [n for n in names if coords.get(n) is None]
+    if missing:
+        raise ValueError(f"{prefix}{action} requires {', '.join(missing)}")
+    for n in names:
+        v = coords[n]
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise ValueError(f"{prefix}{n} must be an integer, got {v!r}")
+    shot = _images.get(image_id)
+    if shot is None:
+        raise ValueError(f"{prefix}unknown or expired image_id {image_id!r}; take a new screenshot")
+    try:
+        if action == "drag":
+            start = shot.to_desktop(coords["start_x"], coords["start_y"])
+            end = shot.to_desktop(coords["end_x"], coords["end_y"])
+            return {"start_x": start.x, "start_y": start.y, "end_x": end.x, "end_y": end.y}
+        point = shot.to_desktop(coords["x"], coords["y"])
+    except ValueError as e:
+        raise ValueError(f"{prefix}{e}") from None
+    return {"x": point.x, "y": point.y}
+
+
+def _convert_image_steps(
+    steps: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, int]], dict[int, str]]:
+    """Convert image-space batch steps; returns (steps, desktop coords by index, errors).
+
+    ``coordinate_space`` and ``image_id`` are MCP-only and stripped here.
+    """
+    out: list[dict[str, Any]] = []
+    converted: dict[int, dict[str, int]] = {}
+    errors: dict[int, str] = {}
+    for i, step in enumerate(steps):
+        step_id = step.get("id")
+        context = f"{i} (id {step_id!r})" if step_id is not None else str(i)
+        new = {k: v for k, v in step.items() if k not in ("coordinate_space", "image_id")}
+        out.append(new)
+        space = step.get("coordinate_space")
+        try:
+            if "desktop_coordinates" in step:
+                raise ValueError(
+                    f"step {context}: desktop_coordinates is reported in the result, not an input"
+                )
+            if space is None or space == "desktop":
+                if "image_id" in step:
+                    raise ValueError(f"step {context}: image_id requires coordinate_space='image'")
+                continue
+            if space != "image":
+                raise ValueError(
+                    f"step {context}: coordinate_space must be 'desktop' or 'image', got {space!r}"
+                )
+            action = step.get("action", "")
+            names = _DRAG_COORDS if action == "drag" else ("x", "y")
+            coords = {n: step.get(n) for n in names}
+            desktop = _resolve_image_coords(action, step.get("image_id"), coords, context)
+        except ValueError as e:
+            errors[i] = str(e)
+            continue
+        new.update(desktop)
+        converted[i] = desktop
+    return out, converted, errors
 
 
 def _init_worker() -> None:
@@ -356,14 +437,14 @@ def _text(payload: Any) -> list[TextContent | ImageContent]:
     return [TextContent(type="text", text=text)]
 
 
-# Last observe screenshot, for act coordinate_space='image'.
+# Recent screenshots by image_id, for coordinate_space='image' (act and batch).
 _images: collections.OrderedDict[str, Screenshot] = collections.OrderedDict()
 _image_ids = itertools.count(1)
 _MAX_IMAGES = 16
 
 
 def _remember(shot: Screenshot) -> str:
-    """Keep *shot* for act coordinate_space='image'; returns its image_id."""
+    """Keep *shot* for coordinate_space='image'; returns its image_id."""
     image_id = f"img_{next(_image_ids)}"
     _images[image_id] = shot
     while len(_images) > _MAX_IMAGES:
@@ -394,7 +475,7 @@ def _image(shot: Screenshot) -> list[TextContent | ImageContent]:
     The note tells the model the image may have been downscaled (max_width)
     so it knows to crop a region when small text must be read, and where the
     image sits in the ``source`` (virtual-desktop) space. Also remembers the
-    shot for act ``coordinate_space='image'``.
+    shot for ``coordinate_space='image'``.
     """
     meta = {"image": _image_meta(shot)}
     return [
@@ -532,7 +613,7 @@ def build_server() -> MCPServer:
             "- tree (default): accessibility tree with snapshot_id and refs; truncated=true means part was not walked (use find). format='outline' = one text line per element (~4x smaller); interactive_only=true hides non-actionable elements.\n"
             "- find: {snapshot_id, count, truncated, elements} matching role/name/automation_id (exact) across the window; max_elements caps the search (3000), truncated=true means matches may be missing. Roles are UIA types ('edit', 'document', 'button', ...).\n"
             "- children: direct children of ref. info: stored record of ref.\n"
-            "- screenshot (all monitors), screenshot_window, screenshot_region (left/top/width/height): image plus {image: {width, height, scale, source}}. max_width defaults to 1600 (regions: native); image_format png|jpeg; quality for jpeg.\n"
+            "- screenshot (all monitors), screenshot_window, screenshot_region (left/top/width/height): image plus {image: {image_id, width, height, scale, source}}. max_width defaults to 1600 (regions: native); image_format png|jpeg; quality for jpeg.\n"
             "Coordinates are virtual-desktop physical pixels."
         ),
         annotations=_RO,
@@ -634,12 +715,12 @@ def build_server() -> MCPServer:
         description=(
             "One action. ok=true means it was dispatched; verification.performed says whether the effect was also checked (ok=false if that check failed). Raw input other than type_text is not checked: verify or screenshot afterwards.\n"
             "Element actions (window_id + ref): click_element, set_value (value), get_value, toggle, select, expand, collapse, scroll_into_view. verification = {performed, passed, detail, before, after}.\n"
-            "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y).\n"
+            "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y, button).\n"
             "- window_id on input actions: refuse unless that window or its dialog is foreground.\n"
             "- Element actions wait up to timeout (5s) for a disabled target to enable and scroll offscreen targets into view (waited_ms, auto_scrolled).\n"
             "- Responses report delivered_to (focused window and control).\n"
             "- method: 'input' (default, real mouse) or 'message' (cursor stays; Chromium/WPF ignore it).\n"
-            "- coordinate_space='image' + image_id (from a screenshot's metadata): x/y are pixels of that image; the response reports desktop_coordinates."
+            "- coordinate_space='image' + image_id (from a screenshot's metadata): mouse coordinates are pixels of that image; the response reports desktop_coordinates."
         ),
         annotations=_WR,
     )
@@ -671,34 +752,21 @@ def build_server() -> MCPServer:
         _require(f"act action={action!r}", _ACT_REQUIRES[action], locals())
         d = _d()
         desktop_coords: dict[str, int] | None = None
+        if coordinate_space != "image" and image_id is not None:
+            raise ValueError("image_id requires coordinate_space='image'")
         if coordinate_space == "image":
-            if action not in _MOUSE_ACTIONS:
-                raise ValueError(
-                    f"coordinate_space='image' applies to mouse actions, not {action!r}"
-                )
-            if image_id is None:
-                raise ValueError("coordinate_space='image' requires image_id from a screenshot")
-            shot = _images.get(image_id)
-            if shot is None:
-                raise ValueError(f"unknown or expired image_id {image_id!r}; take a new screenshot")
-            if x is not None and y is not None:
-                point = shot.to_desktop(x, y)
-                x, y = point.x, point.y
-                desktop_coords = {"x": x, "y": y}
-            if (
-                start_x is not None
-                and start_y is not None
-                and end_x is not None
-                and end_y is not None
-            ):
-                start, end = shot.to_desktop(start_x, start_y), shot.to_desktop(end_x, end_y)
-                start_x, start_y, end_x, end_y = start.x, start.y, end.x, end.y
-                desktop_coords = {
-                    "start_x": start_x,
-                    "start_y": start_y,
-                    "end_x": end_x,
-                    "end_y": end_y,
-                }
+            names = _DRAG_COORDS if action == "drag" else ("x", "y")
+            given = {"x": x, "y": y, "start_x": start_x, "start_y": start_y}
+            given |= {"end_x": end_x, "end_y": end_y}
+            desktop_coords = _resolve_image_coords(action, image_id, {n: given[n] for n in names})
+            if action == "drag":
+                start_x = desktop_coords["start_x"]
+                start_y = desktop_coords["start_y"]
+                end_x = desktop_coords["end_x"]
+                end_y = desktop_coords["end_y"]
+            else:
+                x = desktop_coords["x"]
+                y = desktop_coords["y"]
         if action in (
             "click_element",
             "set_value",
@@ -813,8 +881,11 @@ def build_server() -> MCPServer:
             "- optional: true = a failure is reported as optional_failed and does not stop the batch.\n"
             "- observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
             "- 'as': 'name' captures a step's element; later steps use ref '$name'.\n"
+            "- Mouse steps take coordinate_space='image' + image_id like act; the step result reports desktop_coordinates. The image must come from an earlier call, not a screenshot step in this batch.\n"
             "- 'verify': value|state|visible|focus checks an element step; a wait that times out fails the step.\n"
-            "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason. auto_verify (false): act-style checks on element steps. focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore; verify_focus=false = ignore. capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
+            "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason.\n"
+            "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. verify_focus=false is the same as ignore.\n"
+            "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
             "Returns per-step status, action_ok, verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe."
         ),
         annotations=_WR,
@@ -838,19 +909,42 @@ def build_server() -> MCPServer:
             {"max_width": _DEFAULT_MAX_WIDTH, **s} if s.get("action") == "screenshot" else s
             for s in _parse_steps(steps)
         ]
-        return _batch_content(
-            _window(window_id).batch(
-                parsed,
-                on_error=on_error,
-                auto_verify=auto_verify,
-                verify_focus=verify_focus,
-                focus_policy=focus_policy,
-                capture_reuse=capture_reuse,
-                step_timeout=step_timeout,
-                batch_timeout=batch_timeout,
-                auto_wait=auto_wait,
+        window = _window(window_id)
+        parsed, converted, image_errors = _convert_image_steps(parsed)
+        if image_errors:
+            validate_options(on_error, step_timeout, batch_timeout, auto_wait, focus_policy)
+            # Same shape as the core's validation failure, with its errors for the other steps.
+            others = [
+                e
+                for e in validate_steps(parsed)
+                if not any(e.startswith(f"step {i}:") for i in image_errors)
+            ]
+            return _text(
+                {
+                    "status": "failed",
+                    "total_steps": len(parsed),
+                    "completed_steps": 0,
+                    "failed_steps": 0,
+                    "results": [],
+                    "validation_errors": [*image_errors.values(), *others],
+                }
             )
+        result = window.batch(
+            parsed,
+            on_error=on_error,
+            auto_verify=auto_verify,
+            verify_focus=verify_focus,
+            focus_policy=focus_policy,
+            capture_reuse=capture_reuse,
+            step_timeout=step_timeout,
+            batch_timeout=batch_timeout,
+            auto_wait=auto_wait,
         )
+        for step_result in result.get("results", []):
+            coords = converted.get(step_result.get("step"))
+            if coords is not None and step_result.get("status") != "skipped":
+                step_result["desktop_coordinates"] = coords
+        return _batch_content(result)
 
     @server.tool(
         description=(

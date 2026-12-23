@@ -114,7 +114,7 @@ Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · *
 - **Multi-monitor aware**: on multi-monitor hosts `activate_window` moves the controlled window off the monitor the terminal runs on (maximize state preserved, `prefer_free_monitor=false` to opt out) so you can watch the automation; the result reports what happened under `monitor`. The terminal is found via the console window, the process ancestry, or — when a launcher cut that chain — a foreground terminal/IDE host; if it cannot be identified, nothing moves.
 - **Multi-line typing**: `type_text("a\nb")` presses Enter between lines (`\t` presses Tab) instead of dropping the newline; for text areas that expose a value pattern prefer `set_value`, which is one call and read back verbatim.
 - **Provider-independent core**: `Desktop`/`Window`/`ElementHandle` never touch OS APIs; new platforms implement `DesktopProvider`.
-- **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native). Each screenshot returns an `image_id`; `act coordinate_space="image"` with that id takes pixels as seen in the image, even when downscaled.
+- **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native). Each screenshot returns an `image_id`; `act` and batch mouse steps with `coordinate_space="image"` and that id take pixels as seen in the image, even when downscaled.
 
 ## Roadmap
 

@@ -17,12 +17,8 @@ Prefer element actions (refs or locators) when the accessibility tree exposes th
 - Observe only when you need UI information; reuse refs while
   their snapshot is valid. Re-observe when the UI changes or a
   ref goes stale.
-- Plan the full sequence before acting: if the steps are
-  predictable, submit them as one batch instead of one call per
-  step.
-- Batch independent actions whenever possible; batch every
-  sequence you already know; use `act` when a step's outcome
-  decides the next one.
+- Plan the sequence before acting. Batch every sequence you can
+  plan; use `act` when a step's outcome decides the next one.
 - `ok: true` means the action ran and its built-in check (if any) passed, not that the task succeeded. Check outcomes that matter.
 - On failure, read the error and the current state before retrying.
 
@@ -47,9 +43,8 @@ Combine them when both matter.
   `snapshot_id` and element refs. `truncated: true` means part of the
   UI was not walked: use `find`. Pass `format="outline"` for one text
   line per element (about 4x smaller) and `interactive_only=true` to keep
-  only actionable controls.
-- Snapshot records are the UI at observation time; `info` reads
-  stored data, not current state.
+  only actionable controls. Snapshot records are the UI at
+  observation time.
 - `find`: `{snapshot_id, count, truncated, elements}` matching `role` /
   `name` / `automation_id` (exact match) across the whole window, up to
   `max_elements` (3000). `truncated: true` means matches may be missing.
@@ -118,7 +113,7 @@ JSON array:
 - **Steps.** Every `act` action, `wait_for_element` / `_hidden` /
   `_enabled` / `_state` / `_state_change` / `_value` / `_stable` /
   `_active`, `verify_value` / `_state` / `_visible`, `screenshot`,
-  `observe`.
+  `observe`. Unknown step keys fail validation, so nothing runs.
 - **Targeting.** `ref`, or a `locator` (`role` / `name` /
   `automation_id`, exact and unique) resolved when the step runs.
   Locators need no prior `observe` and keep working after re-renders.
@@ -131,24 +126,30 @@ JSON array:
   `click_element` + a wait for its effect. `type_text` steps read back
   like `act`. A failed check stops the batch before later steps run on
   the wrong state. `auto_verify: true` gives every element action the
-  `act` check. Unknown step keys fail validation, so nothing runs.
-- **Options.** Per step: `verify` on element actions and
-  `wait_for_element` (`value` / `state` / `visible`, value or state name
-  in `expected`), `timeout` / `interval` on waits,
-  `settle` on `wait_for_stable`, `id` (echoed), `optional: true` (a
-  failure becomes `optional_failed` and the batch goes on: use it with
-  `timeout: 0` for dialogs that only sometimes appear), `format:
-  "outline"` / `interactive_only` on `observe`. Per batch:
-  `step_timeout` (10s), `batch_timeout` (60s; raise for long batches),
-  `on_error` (`stop` default; `abort` ends with status `aborted`; either
-  way steps not run come back `skipped` with a `reason`;
-  `continue` only for independent steps).
+  `act` check.
+- **Step options.**
+  - `verify` on element actions and `wait_for_element`: `value` /
+    `state` / `visible`, with the value or state name in `expected`.
+  - `timeout` / `interval` on waits; `settle` on `wait_for_stable`.
+  - `id`: echoed in the result.
+  - `optional: true`: a failure becomes `optional_failed` and the batch
+    goes on. Use it with `timeout: 0` for dialogs that only sometimes
+    appear.
+  - `format: "outline"` / `interactive_only` on `observe`.
+- **Batch options.**
+  - `step_timeout` (10s), `batch_timeout` (60s; raise for long batches).
+  - `on_error`: `stop` (default), `abort` (status `aborted`), or
+    `continue` (only for independent steps). Steps not run come back
+    `skipped` with a `reason`.
 - **Focus.** With `focus_policy="activate"` (default), input steps go to the
   batch window or a dialog it owns (Save As, a message box); otherwise
   the window is activated once, and the step fails if focus still isn't
   there. `focus_policy="require"` fails without activating (don't steal
   focus); `"ignore"` skips the check. `delivered_to` names the receiving
   window and control.
+- **Image coordinates.** Mouse steps take `coordinate_space: "image"` +
+  `image_id` like `act`. The image must come from an earlier call, not a
+  `screenshot` step in the same batch.
 - **Finish with what you need next**: a `verify_*` step or `screenshot`
   (image block after the JSON, step has `image_index` and the same `image`
   metadata as `observe`). Avoid `observe`
@@ -178,8 +179,8 @@ of re-walking the tree. They go stale when the element is removed
 or the UI changes: re-observe and use fresh refs. Use `locator`
 steps for elements that come and go.
 
-**Owner-drawn UI** (no useful tree): screenshot, `click` with
-`coordinate_space="image"` + `image_id` / `type_text`, screenshot again to confirm.
+**Owner-drawn UI** (no useful tree): screenshot → `click` at image
+pixels (`coordinate_space="image"`) → `type_text` → screenshot to confirm.
 
 **Offscreen elements** (`offscreen: true`): `scroll_into_view` first;
 if the element has no scroll support, `scroll` its container.

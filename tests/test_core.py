@@ -1715,6 +1715,12 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(result["validation_errors"])
         self.assertEqual(result["completed_steps"], 0)
 
+    def test_batch_rejects_non_string_action(self):
+        excel = self.desktop.connect("Excel")
+        errors = excel._validate_batch_steps([{"action": ["click"], "x": 1, "y": 1}])
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("step 0: unknown action ['click']", errors[0])
+
     def test_batch_validates_wait_for_element_locator(self):
         excel = self.desktop.connect("Excel")
         cases = {

@@ -20,7 +20,8 @@
 - **A batch step that succeeds but exceeds `step_timeout`** now gets a
   `warning` instead of being marked failed.
 - **`coordinate_space="image"` requires `image_id`**, returned with every
-  screenshot (observe and batch).
+  screenshot (observe and batch). An `image_id` without
+  `coordinate_space="image"` is now an error instead of being ignored.
 - **Batch validates value types up front** (coordinates, `keys`, text,
   timeouts, budgets, enums, duplicate `as` names); a bad step fails the
   whole batch before anything runs.
@@ -46,6 +47,8 @@
 - `observe(format="outline", interactive_only=...)`: compact text tree.
 - `scroll_into_view` element action (UIA ScrollItemPattern, verified).
 - `act coordinate_space="image"` for clicks in screenshot pixels.
+- MCP batch mouse steps accept `coordinate_space="image"` + `image_id`;
+  step results report `desktop_coordinates`.
 - Stable error codes (`core/errors.py`) on MCP errors and batch steps.
 - `verify` (tool and batch checks) reports `actual` on failure.
 - Batch `observe` steps accept `format`, `interactive_only` and the tree budget.
@@ -55,6 +58,8 @@
 
 ### Fixed
 
+- Batch steps with a non-string `action` fail validation instead of
+  raising `TypeError`.
 - Minimized/maximized windows keep their normal size when moved off the
   terminal's monitor.
 - MCP tool calls run on one worker thread with COM initialized, so parallel

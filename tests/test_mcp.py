@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 
 from python_computer_use.core.desktop import Desktop
-from python_computer_use.core.types import Monitor, Rect, WindowInfo
+from python_computer_use.core.types import Monitor, Point, Rect, WindowInfo
 from python_computer_use.mcp import server as mcp_server
 from tests.test_core import FakeProvider
 
@@ -128,6 +128,172 @@ class McpServerTests(unittest.TestCase):
             "act", action="type_text", text="a", coordinate_space="image", image_id=first
         )
         self.assertTrue(typed.is_error)
+        stray = self._call("act", action="click", x=1, y=1, image_id=first)
+        self.assertTrue(stray.is_error)
+        self.assertIn("image_id requires coordinate_space='image'", stray.content[0].text)
+
+    def test_batch_image_coordinates_use_the_named_screenshot(self):
+        shot_id = self._shot_id(left=100, top=50, width=1000, height=500, max_width=500)
+        provider = self.desktop.provider
+        provider.w2_active = True
+        provider.calls.clear()
+        result = self._call(
+            "batch",
+            window_id="w2",
+            steps=[
+                {
+                    "action": "click",
+                    "x": 250,
+                    "y": 100,
+                    "coordinate_space": "image",
+                    "image_id": shot_id,
+                },
+                {
+                    "action": "drag",
+                    "start_x": 0,
+                    "start_y": 0,
+                    "end_x": 10,
+                    "end_y": 10,
+                    "coordinate_space": "image",
+                    "image_id": shot_id,
+                },
+            ],
+        )
+        self.assertFalse(result.is_error, result.content[0].text)
+        payload = json.loads(result.content[0].text)
+        self.assertEqual(payload["status"], "success", payload)
+        click = payload["results"][0]
+        self.assertEqual(click["desktop_coordinates"], {"x": 601, "y": 251})
+        drag = payload["results"][1]
+        self.assertEqual(
+            drag["desktop_coordinates"],
+            {"start_x": 101, "start_y": 51, "end_x": 121, "end_y": 71},
+        )
+        self.assertEqual(provider.calls[-2], ("click", 601, 251, "left"))
+        self.assertEqual(
+            provider.calls[-1],
+            ("drag", Point(101, 51), Point(121, 71), "left"),
+        )
+
+    def test_batch_image_coordinates_check_types_before_running(self):
+        shot_id = self._shot_id(left=0, top=0, width=100, height=100)
+        provider = self.desktop.provider
+        provider.w2_active = True
+        provider.calls.clear()
+        img = {"coordinate_space": "image", "image_id": shot_id}
+        cases = [
+            (
+                {"action": "click", "x": 1, "y": 2, "coordinate_space": "image"},
+                "requires image_id",
+            ),
+            (
+                {
+                    "action": "click",
+                    "x": 1,
+                    "y": 2,
+                    "coordinate_space": "image",
+                    "image_id": "img_0",
+                },
+                "unknown or expired image_id",
+            ),
+            ({"action": "type_text", "text": "a", **img}, "applies to mouse actions"),
+            ({"action": "click", "x": "5", "y": 5, **img}, "x must be an integer"),
+            ({"action": "click", "x": 5.7, "y": 5, **img}, "x must be an integer"),
+            ({"action": "click", "x": True, "y": 5, **img}, "x must be an integer"),
+            (
+                {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 1, **img},
+                "drag requires end_y",
+            ),
+            (
+                {"action": "click", "x": 1, "y": 1, "coordinate_space": "image", "image_id": ["a"]},
+                "requires image_id (a string)",
+            ),
+            (
+                {"action": "click", "x": 1, "y": 1, "coordinate_space": "Image"},
+                "coordinate_space must be 'desktop' or 'image'",
+            ),
+            ({"action": "click", "x": 1, "y": 1, "image_id": shot_id}, "requires coordinate_space"),
+            (
+                {"action": "type_text", "text": "a", "desktop_coordinates": {"x": 1, "y": 1}},
+                "desktop_coordinates is reported in the result",
+            ),
+            ({"id": "go", "action": "click", "x": "1", "y": 1, **img}, "step 0 (id 'go')"),
+            ({"action": "click", "x": 500, "y": 1, **img}, "step 0: (500, 1) is outside"),
+            ({"action": ["click"], "x": 1, "y": 1, **img}, "applies to mouse actions"),
+        ]
+        for step, message in cases:
+            with self.subTest(step=step):
+                result = self._call("batch", window_id="w2", steps=[step])
+                payload = json.loads(result.content[0].text)
+                self.assertEqual(payload["status"], "failed", payload)
+                self.assertEqual(len(payload["validation_errors"]), 1, payload)
+                self.assertIn(message, payload["validation_errors"][0])
+        self.assertEqual(provider.calls, [])
+
+    def test_batch_image_errors_are_listed_with_the_other_validation_errors(self):
+        provider = self.desktop.provider
+        provider.w2_active = True
+        provider.calls.clear()
+        result = self._call(
+            "batch",
+            window_id="w2",
+            steps=[
+                {"action": "click", "x": 1, "y": 1, "coordinate_space": "image"},
+                {"action": "click", "x": 1, "y": 1, "bogus": 1},
+            ],
+        )
+        errors = json.loads(result.content[0].text)["validation_errors"]
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("step 0: coordinate_space='image' requires image_id", errors[0])
+        self.assertIn("step 1: unknown key 'bogus'", errors[1])
+        self.assertEqual(provider.calls, [])
+
+    def test_batch_checks_options_before_image_steps(self):
+        self.desktop.provider.w2_active = True
+        result = self._call(
+            "batch",
+            window_id="w2",
+            steps=[{"action": "click", "x": 1, "y": 1, "coordinate_space": "image"}],
+            step_timeout=0,
+        )
+        self.assertTrue(result.is_error)
+        self.assertIn("step_timeout must be > 0", result.content[0].text)
+
+    def test_batch_accepts_explicit_desktop_coordinate_space(self):
+        provider = self.desktop.provider
+        provider.w2_active = True
+        provider.calls.clear()
+        result = self._call(
+            "batch",
+            window_id="w2",
+            steps=[{"action": "click", "x": 3, "y": 4, "coordinate_space": "desktop"}],
+        )
+        payload = json.loads(result.content[0].text)
+        self.assertEqual(payload["status"], "success", payload)
+        self.assertNotIn("desktop_coordinates", payload["results"][0])
+        self.assertEqual(provider.calls[-1], ("click", 3, 4, "left"))
+
+    def test_batch_skipped_image_steps_report_no_desktop_coordinates(self):
+        shot_id = self._shot_id(left=0, top=0, width=100, height=100)
+        provider = self.desktop.provider
+        provider.w2_active = True
+        result = self._call(
+            "batch",
+            window_id="w2",
+            steps=[
+                {"action": "verify_visible", "ref": "e999"},
+                {
+                    "action": "click",
+                    "x": 1,
+                    "y": 1,
+                    "coordinate_space": "image",
+                    "image_id": shot_id,
+                },
+            ],
+        )
+        payload = json.loads(result.content[0].text)
+        self.assertEqual(payload["results"][1]["status"], "skipped", payload)
+        self.assertNotIn("desktop_coordinates", payload["results"][1])
 
     def test_screenshot_ids_are_bounded_and_batch_shots_get_one(self):
         for _ in range(mcp_server._MAX_IMAGES + 3):

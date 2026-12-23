@@ -228,7 +228,7 @@ def validate_steps(steps: list[dict]) -> list[str]:
         if not action:
             errors.append(f"step {i}: missing 'action'")
             continue
-        if action not in _BATCH_ALL_ACTIONS:
+        if not isinstance(action, str) or action not in _BATCH_ALL_ACTIONS:
             errors.append(
                 f"step {i}: unknown action {action!r}. Supported: {sorted(_BATCH_ALL_ACTIONS)}"
             )
@@ -322,6 +322,28 @@ def validate_steps(steps: list[dict]) -> list[str]:
             ):
                 errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
     return errors
+
+
+def validate_options(
+    on_error: str,
+    step_timeout: float,
+    batch_timeout: float,
+    auto_wait: float,
+    focus_policy: str | None,
+) -> None:
+    """Raise ValueError for an invalid batch-level option (checked before the steps)."""
+    if on_error not in _VALID_ON_ERROR:
+        raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
+    if step_timeout <= 0:
+        raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
+    if batch_timeout <= 0:
+        raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
+    if auto_wait < 0:
+        raise ValueError(f"auto_wait must be >= 0, got {auto_wait}")
+    if focus_policy is not None and focus_policy not in FOCUS_POLICIES:
+        raise ValueError(
+            f"focus_policy must be one of {list(FOCUS_POLICIES)}, got {focus_policy!r}"
+        )
 
 
 def run_batch(
@@ -453,20 +475,9 @@ def run_batch(
     that detected nothing.
     """
     run = _BatchRun(window)
-    if on_error not in _VALID_ON_ERROR:
-        raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
-    if step_timeout <= 0:
-        raise ValueError(f"step_timeout must be > 0, got {step_timeout}")
-    if batch_timeout <= 0:
-        raise ValueError(f"batch_timeout must be > 0, got {batch_timeout}")
-    if auto_wait < 0:
-        raise ValueError(f"auto_wait must be >= 0, got {auto_wait}")
+    validate_options(on_error, step_timeout, batch_timeout, auto_wait, focus_policy)
     if focus_policy is None:
         focus_policy = "activate" if verify_focus else "ignore"
-    elif focus_policy not in FOCUS_POLICIES:
-        raise ValueError(
-            f"focus_policy must be one of {list(FOCUS_POLICIES)}, got {focus_policy!r}"
-        )
     errors = validate_steps(steps)
     if errors:
         return {
