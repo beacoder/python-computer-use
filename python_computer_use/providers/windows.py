@@ -1277,8 +1277,12 @@ class WindowsProvider(DesktopProvider):
             for _ in range(64):
                 try:
                     if uia.parent_probe is not None:
-                        node = uia.walker.GetParentElementBuildCache(node, uia.parent_probe)
-                        node_pre = "Cached"
+                        try:
+                            node = uia.walker.GetParentElementBuildCache(node, uia.parent_probe)
+                            node_pre = "Cached"
+                        except Exception:
+                            node = uia.walker.GetParentElement(node)
+                            node_pre = "Current"
                     else:
                         node = uia.walker.GetParentElement(node)
                         node_pre = "Current"

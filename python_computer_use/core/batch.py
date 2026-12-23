@@ -968,7 +968,7 @@ class _BatchRun:
                 live = None  # the scroll moved it: the action reads its new position
             if action == "get_value":
                 result["value"] = handle.get_value(resolved=live)
-            elif ctx["auto_verify"] and "verify" not in step:
+            elif ctx["auto_verify"] and step.get("verify") is None:
                 payload = self.w.verified_element_action(
                     action, handle, value=step.get("value"), resolved=live
                 )

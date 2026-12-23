@@ -3198,8 +3198,18 @@ class CoreTests(unittest.TestCase):
                 return self._focused
 
         class FWalker:
+            def __init__(self, cache_raises=False):
+                self._cache_raises = cache_raises
+                self.cache_calls = 0
+
             def GetParentElement(self, node):
                 return node._parent if node._parent is not None else None
+
+            def GetParentElementBuildCache(self, node, request):
+                self.cache_calls += 1
+                if self._cache_raises:
+                    raise OSError("cache refused")
+                return self.GetParentElement(node)
 
         prov = WindowsProvider()
         prov._uia = type(
@@ -3266,6 +3276,17 @@ class CoreTests(unittest.TestCase):
         deep = FNode("a", "", (3, 3, 1), 50020, parent=FNode("b", "", (3, 3), 50033))
         prov._uia.auto = FAuto(deep)
         self.assertIsNone(prov.focus_contains(edit))
+        # Cached parent read fails -> falls back to the plain parent read.
+        walker = FWalker(cache_raises=True)
+        prov._uia.walker = walker
+        prov._uia.parent_probe = object()
+        inner = FNode(
+            "doc", "", (1, 2, 6), 50030, parent=FNode("Title", "edtTitle", (1, 2, 5), 50004)
+        )
+        prov._uia.auto = FAuto(inner)
+        self.assertTrue(prov.focus_contains(edit))
+        self.assertEqual(walker.cache_calls, 1)
+        prov._uia.parent_probe = None
 
     def test_create_provider(self):
         import platform

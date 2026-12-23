@@ -524,6 +524,24 @@ class FastPathTests(unittest.TestCase):
                 self.assertEqual(self.provider.reads, reads)
         self.assertEqual(self._get_values(), [])
 
+    def test_verify_none_keeps_auto_verify(self):
+        self.provider.reads = 0
+        result = self.excel.batch(
+            [
+                {
+                    "action": "set_value",
+                    "locator": {"automation_id": "edtTitle"},
+                    "value": "a",
+                    "verify": None,
+                }
+            ],
+            auto_verify=True,
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(self.provider.reads, 2)  # before + after: auto_verify still ran
+        self.assertTrue(result["results"][0]["verification"]["performed"], result)
+        self.assertEqual(self._get_values(), [])
+
     def test_scrolled_target_is_read_again_before_acting(self):
         self.provider.show_offscreen = True
         for e in self.provider.tree["w2"]:
