@@ -2832,7 +2832,17 @@ class CoreTests(unittest.TestCase):
         prov = WindowsProvider()
         mod = type("M", (), {})()
         uia = type(
-            "U", (), {"mod": mod, "walker": None, "cache": None, "probe": None, "rid_probe": None}
+            "U",
+            (),
+            {
+                "mod": mod,
+                "walker": None,
+                "cache": None,
+                "probe": None,
+                "rid_probe": None,
+                "focus": None,
+                "parent_probe": None,
+            },
         )()
         prov._uia = uia
 
@@ -2944,6 +2954,8 @@ class CoreTests(unittest.TestCase):
                 "cache": None,
                 "probe": None,
                 "rid_probe": None,
+                "focus": None,
+                "parent_probe": None,
             },
         )()
         el = Element(
@@ -3199,6 +3211,8 @@ class CoreTests(unittest.TestCase):
                 "cache": None,
                 "probe": None,
                 "rid_probe": None,
+                "focus": None,
+                "parent_probe": None,
             },
         )()
         prov._uia.auto = FAuto(None)
