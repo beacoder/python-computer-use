@@ -7,6 +7,7 @@ from python_computer_use.providers.base import (
     ElementDisabledError,
     ElementNotFoundError,
     OperationCancelled,
+    OutcomeUnknownError,
     ProviderError,
     ProviderUnavailableError,
     SearchCapError,
@@ -27,6 +28,7 @@ HINTS = {
     "invalid_argument": "fix the parameters named in the message",
     "unsupported": "use another action (e.g. keyboard or coordinates)",
     "cancelled": "the call was cancelled",
+    "outcome_unknown": "the action may have happened: observe first, do not repeat it blindly",
     "provider_error": "retry once; if it fails again, observe and change the plan",
     "unavailable": "desktop automation is not available here; retrying will not help",
 }
@@ -36,6 +38,8 @@ def error_code(exc: BaseException) -> str:
     """Classify *exc*; order matters (subclasses first)."""
     if isinstance(exc, OperationCancelled):
         return "cancelled"
+    if isinstance(exc, OutcomeUnknownError):
+        return "outcome_unknown"
     if isinstance(exc, StaleRefError):
         return "stale_ref"
     if isinstance(exc, AmbiguousElementError):

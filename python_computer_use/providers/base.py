@@ -40,6 +40,10 @@ class WindowNotFoundError(ElementNotFoundError):
     """The window_id is unknown, or its window is closed or hidden."""
 
 
+class OutcomeUnknownError(ProviderError):
+    """An action was issued but errored on return; it may have taken effect. Never retry blindly."""
+
+
 class OperationCancelled(Exception):
     """The caller cancelled a running call. Not a ProviderError, so waits don't swallow it."""
 

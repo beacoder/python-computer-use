@@ -30,6 +30,7 @@ from python_computer_use.providers.base import (
     AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
+    OutcomeUnknownError,
     ProviderError,
     ProviderUnavailableError,
     SearchCapError,
@@ -1010,22 +1011,30 @@ def _walk(
     ``root`` carries a UIA cache and children are fetched with it.
     """
     pre = "Cached" if cached else "Current"
-    stack: list[tuple[Any, Any, int]] = [(root, None, 0)]
+
+    def visible(n: Any) -> bool:
+        if include_offscreen:
+            return True
+        try:
+            if bool(getattr(n, pre + "IsOffscreen")):
+                return False
+            r = getattr(n, pre + "BoundingRectangle")
+            if r.right - r.left <= 0 or r.bottom - r.top <= 0:
+                return False
+        except Exception:
+            pass
+        return True
+
+    # The last field marks entries already visibility-checked at collection.
+    stack: list[tuple[Any, Any, int, bool]] = [(root, None, 0, False)]
     count = 0
     while stack:
-        node, parent, depth = stack.pop()
+        node, parent, depth, checked = stack.pop()
         if count >= max_elements or (deadline is not None and time.monotonic() > deadline):
             truncated[0] = True
             return
-        if not include_offscreen:
-            try:
-                if bool(getattr(node, pre + "IsOffscreen")):
-                    continue
-                r = getattr(node, pre + "BoundingRectangle")
-                if r.right - r.left <= 0 or r.bottom - r.top <= 0:
-                    continue
-            except Exception:
-                pass
+        if not checked and not visible(node):
+            continue
         count += 1
         yield node, parent
         if depth >= max_depth:
@@ -1043,10 +1052,16 @@ def _walk(
             continue
         if child is None:
             continue
-        # push children in reverse so leftmost is processed first
-        children = [child]
+        # Cap siblings at the remaining budget. Children are visited before
+        # the stack, so counting the stack would starve deeper levels.
+        children: list[Any] = []
         sib = child
         while True:
+            if visible(sib):
+                if len(children) >= max_elements - count:
+                    truncated[0] = True
+                    break
+                children.append(sib)
             if deadline is not None and time.monotonic() > deadline:
                 truncated[0] = True
                 break
@@ -1056,9 +1071,9 @@ def _walk(
                 break
             if sib is None:
                 break
-            children.append(sib)
+        # push children in reverse so leftmost is processed first
         for c in reversed(children):
-            stack.append((c, node, depth + 1))
+            stack.append((c, node, depth + 1, True))
 
 
 # --- Provider ------------------------------------------------------------------
@@ -1737,28 +1752,32 @@ class WindowsProvider(DesktopProvider):
         uia = self._get_uia()
         root = self._root_element(element.window_id)
         node = self._locate(root, element, for_action=True)
-        # Try the most specific pattern first: Invoke (buttons), then Toggle
-        # (checkboxes/radios), then SelectionItem (list/tree items). Each
-        # QueryInterface can raise on a NULL pattern pointer, so guard all.
-        for pid, iface in (
-            (UIA_INVOKE, "IUIAutomationInvokePattern"),
-            (UIA_TOGGLE, "IUIAutomationTogglePattern"),
-            (UIA_SELECTION_ITEM, "IUIAutomationSelectionItemPattern"),
+        # Probe (side-effect free): Invoke, then Toggle, then SelectionItem.
+        chosen: tuple[Any, str] | None = None
+        for pid, iface, method in (
+            (UIA_INVOKE, "IUIAutomationInvokePattern", "Invoke"),
+            (UIA_TOGGLE, "IUIAutomationTogglePattern", "Toggle"),
+            (UIA_SELECTION_ITEM, "IUIAutomationSelectionItemPattern", "Select"),
         ):
             try:
                 pat = node.GetCurrentPattern(pid)
                 if pat is None or not pat:
                     continue
-                p = pat.QueryInterface(getattr(uia.mod, iface))
-                if pid == UIA_INVOKE:
-                    p.Invoke()
-                elif pid == UIA_TOGGLE:
-                    p.Toggle()
-                else:
-                    p.Select()
-                return
+                chosen = (pat.QueryInterface(getattr(uia.mod, iface)), method)
             except Exception:
                 continue
+            break
+        # Act: once issued, never fall back; it may have taken effect.
+        if chosen is not None:
+            pattern, method = chosen
+            try:
+                getattr(pattern, method)()
+            except Exception as exc:
+                raise OutcomeUnknownError(
+                    f"{method} on {element.role}/{element.name!r} raised "
+                    f"{type(exc).__name__}: {exc}; it may have taken effect"
+                ) from exc
+            return
         # No actionable pattern: click the LIVE rect's center, scrolled into view.
         with contextlib.suppress(Exception):
             if bool(node.CurrentIsOffscreen):

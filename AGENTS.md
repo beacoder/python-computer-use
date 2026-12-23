@@ -119,6 +119,8 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   MCP errors read `[code] Type: message Next: hint`; batch steps carry
   `error_code`. CLI exit codes: 1 check failed/timeout, 2 bad arguments,
   3 not found, 4 other, 130 interrupted.
+  `OutcomeUnknownError` (`outcome_unknown`): a pattern action raised after
+  being issued; never retried or degraded, the caller must observe first.
 - **Tool descriptions** are short contracts; usage guidance lives in
   `_TOOL_INSTRUCTIONS` and SKILL.md.
 - **Window listings** serialize the `WindowInfo` already returned; re-reading

@@ -683,6 +683,32 @@ class Window:
         )
         return ElementHandle(self, el)
 
+    def _children_of(self, elements: list[Element], parent_ref: str) -> list[Element]:
+        """Elements whose parent is the one behind *parent_ref*.
+
+        Refs change per capture, so the parent is matched by RuntimeId, else
+        by a unique role/name/aid. Raises StaleRefError for an unknown ref.
+        """
+        orig = self._state.get_element(parent_ref)
+        if orig.runtime_id:
+            parents = [e for e in elements if e.runtime_id == orig.runtime_id]
+        else:
+            parents = []
+        if not parents:
+            parents = [
+                e
+                for e in elements
+                if (e.role, e.name, e.automation_id) == (orig.role, orig.name, orig.automation_id)
+            ]
+        if len(parents) != 1:
+            return []
+        parent = parents[0]
+        return [
+            e
+            for e in elements
+            if e._parent is parent or (parent.ref and e.parent_ref == parent.ref)
+        ]
+
     def _search(
         self,
         role: str | None,
@@ -1099,11 +1125,15 @@ class Window:
                     role=role,
                     name=name,
                     automation_id=automation_id,
-                    parent_ref=parent_ref,
                     enabled=enabled,
                 )
+                if parent_ref is not None:
+                    kids = {id(e) for e in self._children_of(raw, parent_ref)}
+                    els = [e for e in els if id(e) in kids]
             except WindowNotFoundError:
                 raise  # the window is gone: no element will appear in it
+            except StaleRefError:
+                raise  # parent_ref will not come back: waiting cannot help
             except ProviderError as exc:
                 last_error = exc
                 els = []
@@ -1456,9 +1486,10 @@ class Window:
         - ``abort``: stop and mark remaining steps as ``skipped``
 
         ``step_timeout`` (default 10s) and ``batch_timeout`` (default 60s)
-        bound worst-case execution time. A step that exceeds ``step_timeout``
-        is marked failed; the batch stops scheduling new steps once
-        ``batch_timeout`` elapses (remaining steps are skipped).
+        bound worst-case execution time. Both are soft: waits are cut to the
+        time left, but a running action is never interrupted. An action that
+        succeeds past ``step_timeout`` stays ``success`` with a ``warning``;
+        once ``batch_timeout`` elapses, remaining steps are skipped.
 
         Returns a dict with:
         - ``status``: overall status (success, failed, aborted)
@@ -1806,15 +1837,27 @@ class Window:
             loc = locator or step
             capture = ctx["capture_fn"] if ctx else None
 
+            parent_ref = step.get("parent_ref")
+
             def find_one(snap) -> Element:
-                return Locator(snap.elements).find_one(
+                pool = snap.elements
+                if parent_ref:
+                    pool = self._children_of(pool, parent_ref)
+                return Locator(pool).find_one(
                     role=loc.get("role"),
                     name=loc.get("name"),
                     automation_id=loc.get("automation_id"),
                 )
 
-            found = self._fast_find(
-                role=loc.get("role"), name=loc.get("name"), automation_id=loc.get("automation_id")
+            # The in-app search can't scope by parent: use the capture instead.
+            found = (
+                None
+                if parent_ref
+                else self._fast_find(
+                    role=loc.get("role"),
+                    name=loc.get("name"),
+                    automation_id=loc.get("automation_id"),
+                )
             )
             if found is not None:
                 el = Locator(found).find_one(

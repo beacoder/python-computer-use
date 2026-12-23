@@ -209,6 +209,8 @@ and end with `Next:`, the suggested recovery.
 - `search_cap` → the element is too deep to act on by ref: use the
   keyboard, or `click` at the center of its `rect`.
 - `not_foreground` → read `foreground`, re-activate the target.
+- `outcome_unknown` → the action was issued but errored on return, so it may
+  have happened: observe first; never repeat it blindly.
 - `unavailable` → no desktop automation on this host: stop and report it.
 - Non-idempotent actions (send, submit, delete, purchase): confirm
   whether it already happened before trying again.
