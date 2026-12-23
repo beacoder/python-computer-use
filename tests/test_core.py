@@ -403,7 +403,7 @@ class FakeProvider(DesktopProvider):
             if e.identity == element.identity:
                 e.offscreen = False
 
-    def get_children(self, element):
+    def get_children(self, element, limit=None):
         self.calls.append(("get_children", element.identity))
         # Direct children of the window root in the fixture tree.
         return [
@@ -425,7 +425,7 @@ class FakeProvider(DesktopProvider):
             )
             for e in self.tree[element.window_id]
             if e.role != "window"
-        ]
+        ][:limit]
 
     def screenshot(self, region=None, *, max_width=0, image_format="png", quality=85):
         self.calls.append(("screenshot", region))

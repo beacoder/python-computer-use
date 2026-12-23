@@ -10,7 +10,12 @@ from unittest import mock
 from python_computer_use.core.desktop import Desktop
 from python_computer_use.core.errors import describe, error_code
 from python_computer_use.core.types import Element, Rect, TreeCapture
-from python_computer_use.providers.base import OutcomeUnknownError, ProviderError, StaleRefError
+from python_computer_use.providers.base import (
+    ElementNotFoundError,
+    OutcomeUnknownError,
+    ProviderError,
+    StaleRefError,
+)
 from tests.test_core import FakeProvider
 
 
@@ -95,6 +100,16 @@ class ParentRefTests(unittest.TestCase):
         self.assertEqual(result["status"], "success", result)
         self.assertEqual(self.provider.clicked, [5])
 
+    def test_batch_wait_for_element_uses_parent_ref(self):
+        result = self.window.batch(
+            [
+                {"action": "wait_for_element", "role": "group", "name": "B", "as": "tb"},
+                {"action": "wait_for_element", "role": "button", "name": "OK", "parent_ref": "$tb"},
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["results"][1]["element"]["rect"]["left"], 110)
+
     def test_batch_wait_for_hidden_uses_parent_ref(self):
         result = self.window.batch(
             [
@@ -110,6 +125,15 @@ class ParentRefTests(unittest.TestCase):
         # visible, so the wait times out instead of reporting ambiguity.
         self.assertEqual(result["results"][0]["error_code"], "timeout")
 
+    def test_find_and_find_all_use_parent_ref(self):
+        handle = self.window.find(role="button", name="OK", parent_ref=self.group_b)
+        self.assertEqual(handle.element.runtime_id, (5,))
+        handles = self.window.find_all(role="button", parent_ref=self.group_b)
+        self.assertEqual([h.element.runtime_id for h in handles], [(5,)])
+        # The returned ref is registered and actionable.
+        handle.click()
+        self.assertEqual(self.provider.clicked, [5])
+
     def test_wait_for_element_uses_parent_ref(self):
         handle = self.window.wait_for_element(
             role="button", name="OK", parent_ref=self.group_b, timeout=1
@@ -119,6 +143,150 @@ class ParentRefTests(unittest.TestCase):
     def test_wait_for_element_unknown_parent_fails_fast(self):
         with self.assertRaises(StaleRefError):
             self.window.wait_for_element(role="button", parent_ref="e9999", timeout=5)
+
+
+class SameNameGroupsProvider(TwoToolbarsProvider):
+    """Two groups share a name; ``drop_first`` closes the first one."""
+
+    drop_first = False
+
+    def capture_tree(self, window_id, **kw):
+        if window_id != "w2":
+            return super().capture_tree(window_id, **kw)
+        win = _el("window", "Excel", 1, 0)
+        g1 = _el("group", "G", 2, 0, win)
+        g2 = _el("group", "G", 3, 100, win)
+        els = [win, g1, g2, _el("button", "OK", 4, 10, g1), _el("button", "OK", 5, 110, g2)]
+        if self.drop_first:
+            els = [e for e in els if e.runtime_id[0] not in (2, 4)]
+        return TreeCapture(els, False)
+
+
+class ParentRefStaleTests(unittest.TestCase):
+    def test_closed_parent_is_not_replaced_by_a_lookalike(self):
+        provider = SameNameGroupsProvider()
+        window = Desktop(provider).connect("Excel")
+        first = next(e["ref"] for e in window.observe()["elements"] if e["name"] == "G")
+        provider.drop_first = True
+        with self.assertRaises(ProviderError):
+            window.wait_for_element(role="button", name="OK", parent_ref=first, timeout=0.3)
+
+    def test_parent_ref_from_another_window_is_stale(self):
+        desktop = Desktop(TwoToolbarsProvider())
+        window, other = desktop.connect("Excel"), desktop.connect("Notepad")
+        ref = next(e["ref"] for e in other.observe()["elements"] if e["role"] == "edit")
+        with self.assertRaisesRegex(StaleRefError, "belongs to window"):
+            window.wait_for_element(role="button", parent_ref=ref, timeout=1)
+
+
+class ScopedReads:
+    """read_element/get_children over capture_tree, like the Windows provider."""
+
+    reads = 0
+
+    def _live(self, window_id):
+        self.walks -= 1  # internal read, not a core-requested walk
+        return self.capture_tree(window_id).elements
+
+    def read_element(self, element):
+        self.reads += 1
+        live = self._live(element.window_id)
+        same = [e for e in live if e.runtime_id == element.runtime_id]
+        if same:
+            return same[0]
+        alike = [e for e in live if e.identity == element.identity]
+        if len(alike) != 1:
+            raise ElementNotFoundError("gone")
+        return alike[0]  # a lookalike, as UIA FindAll may return
+
+    def get_children(self, element, limit=None):
+        self.calls.append(("get_children", element.identity))
+        kids = [
+            e
+            for e in self._live(element.window_id)
+            if e._parent is not None and e._parent.runtime_id == element.runtime_id
+        ]
+        for k in kids:
+            k._parent, k.parent_ref = None, element.ref
+        return kids[:limit]
+
+
+class ScopedProvider(ScopedReads, TwoToolbarsProvider):
+    walks = 0
+    offscreen_ok = False
+
+    def capture_tree(self, window_id, **kw):
+        self.walks += 1
+        cap = super().capture_tree(window_id, **kw)
+        if self.offscreen_ok:
+            for e in cap.elements:
+                if e.runtime_id == (5,):
+                    e.offscreen = True
+        return cap
+
+
+class ScopedLookalikeProvider(ScopedReads, SameNameGroupsProvider):
+    walks = 0
+
+    def capture_tree(self, window_id, **kw):
+        self.walks += 1
+        return super().capture_tree(window_id, **kw)
+
+
+class ScopedChildrenTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = ScopedProvider()
+        self.window = Desktop(self.provider).connect("Excel")
+        snap = self.window.observe()
+        self.group_b = next(e["ref"] for e in snap["elements"] if e["name"] == "B")
+        self.root = next(e["ref"] for e in snap["elements"] if e["role"] == "window")
+        self.provider.walks = 0
+
+    def test_find_reads_children_without_a_walk(self):
+        handle = self.window.find(role="button", name="OK", parent_ref=self.group_b)
+        self.assertEqual(handle.element.runtime_id, (5,))
+        self.assertEqual(handle.element.parent_ref, self.group_b)
+        self.assertEqual(self.provider.walks, 0)
+        handle.click()
+        self.assertEqual(self.provider.clicked, [5])
+
+    def test_wait_and_batch_read_children_without_a_walk(self):
+        handle = self.window.wait_for_element(
+            role="button", name="OK", parent_ref=self.group_b, timeout=1
+        )
+        self.assertEqual(handle.element.runtime_id, (5,))
+        result = self.window.batch(
+            [
+                {
+                    "action": "click_element",
+                    "locator": {"role": "button", "name": "OK"},
+                    "parent_ref": self.group_b,
+                }
+            ],
+            verify_focus=False,
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(self.provider.clicked, [5])
+        self.assertEqual(self.provider.walks, 0)
+
+    def test_more_children_than_the_budget_falls_back_to_a_walk(self):
+        self.window.find_all(role="group", parent_ref=self.root, max_elements=1)
+        self.assertEqual(self.provider.walks, 1)
+
+    def test_offscreen_children_follow_include_offscreen(self):
+        self.provider.offscreen_ok = True
+        self.assertEqual(self.window.find_all(role="button", parent_ref=self.group_b), [])
+        found = self.window.find_all(role="button", parent_ref=self.group_b, include_offscreen=True)
+        self.assertEqual([h.element.runtime_id for h in found], [(5,)])
+
+    def test_lookalike_parent_is_not_used(self):
+        provider = ScopedLookalikeProvider()
+        window = Desktop(provider).connect("Excel")
+        first = next(e["ref"] for e in window.observe()["elements"] if e["name"] == "G")
+        provider.drop_first = True
+        with self.assertRaises(StaleRefError):
+            window.find(role="button", name="OK", parent_ref=first)
+        self.assertEqual(provider.calls.count(("get_children", ("group", "G", ""))), 0)
 
 
 class OutcomeUnknownCodeTests(unittest.TestCase):

@@ -79,6 +79,8 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
     `AmbiguousElementError`. A truncated 8/500 walk retries at 20/3000
     (`DEEP_MAX_*`).
   - Tree-walk fallbacks include offscreen elements only for offscreen refs.
+  - `parent_ref` searches read `get_children(limit=)` when the live parent
+    keeps its RuntimeId; otherwise they walk and match the parent like a ref.
   - Register a batch of elements in ONE snapshot; history is bounded
     (count + age) and per-element snapshots evict it.
 - **RuntimeId** comes from `GetRuntimeId()`; `CurrentRuntimeId` doesn't exist.

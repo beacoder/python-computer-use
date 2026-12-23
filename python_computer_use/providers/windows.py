@@ -1854,7 +1854,7 @@ class WindowsProvider(DesktopProvider):
             raise ProviderError(f"{exc}; scroll its container with action='scroll'") from None
         pat.QueryInterface(uia.mod.IUIAutomationScrollItemPattern).ScrollIntoView()
 
-    def get_children(self, element: Element) -> list[Element]:
+    def get_children(self, element: Element, limit: int | None = None) -> list[Element]:
         """Direct children, read cached like ``capture_tree`` so identities match on re-locate."""
         uia = self._get_uia()
         root = self._root_element(element.window_id)
@@ -1865,7 +1865,7 @@ class WindowsProvider(DesktopProvider):
             child = _first_child(uia, node) if cached else uia.walker.GetFirstChildElement(node)
         except Exception:
             return children
-        while child is not None:
+        while child is not None and (limit is None or len(children) < limit):
             props = _element_props(child, uia.mod, cached)
             if props is not None:
                 children.append(_to_element(props, element.window_id, element.ref))

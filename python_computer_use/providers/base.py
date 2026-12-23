@@ -160,8 +160,8 @@ class DesktopProvider(abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def get_children(self, element: Element) -> list[Element]:
-        """Return the direct children of *element* as a flat list.
+    def get_children(self, element: Element, limit: int | None = None) -> list[Element]:
+        """Return the direct children of *element* (at most *limit*) as a flat list.
 
         Unlike ``capture_tree`` this is a targeted query: it re-resolves the
         element by identity and walks only one level down, so it stays cheap

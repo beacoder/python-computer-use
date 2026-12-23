@@ -138,19 +138,7 @@ class StateManager:
         from python_computer_use.providers.base import AmbiguousElementError, StaleRefError
 
         original = self.get_element(ref)
-        if original.window_id and original.window_id != window_id:
-            raise StaleRefError(
-                f"Ref {ref} belongs to window {original.window_id!r}, not {window_id!r}"
-            )
-        matches = [el for el in capture() if el.identity and el.identity == original.identity]
-        if original.runtime_id:
-            same = [el for el in matches if el.runtime_id == original.runtime_id]
-            if same:
-                matches = same[:1]
-            elif self._had_duplicates(ref, original):
-                # The ref was one of several identical controls; without its
-                # RuntimeId, a survivor may be a different one of them.
-                matches = []
+        matches = self.match(ref, window_id, capture())
         if len(matches) > 1:
             raise AmbiguousElementError(
                 f"Ref {ref} ({original.role}/{original.name!r}): {len(matches)} live elements "
@@ -164,6 +152,28 @@ class StateManager:
             f"Ref {ref} ({original.role}/{original.name!r}) is stale: "
             "element no longer found in the window"
         )
+
+    def match(self, ref: str, window_id: str, elements: list[Element]) -> list[Element]:
+        """Candidates for *ref* in *elements*: one = match, none = gone, several = ambiguous.
+
+        Raises StaleRefError for an unknown ref or another window's ref.
+        """
+        from python_computer_use.providers.base import StaleRefError
+
+        original = self.get_element(ref)
+        if original.window_id and original.window_id != window_id:
+            raise StaleRefError(
+                f"Ref {ref} belongs to window {original.window_id!r}, not {window_id!r}"
+            )
+        matches = [el for el in elements if el.identity and el.identity == original.identity]
+        if original.runtime_id:
+            same = [el for el in matches if el.runtime_id == original.runtime_id]
+            if same:
+                return same[:1]
+            if self._had_duplicates(ref, original):
+                # A survivor may be a different one of the identical controls.
+                return []
+        return matches
 
     def _had_duplicates(self, ref: str, original: Element) -> bool:
         snap = self._snapshots[self._ref_index[ref][0]]

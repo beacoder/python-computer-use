@@ -280,7 +280,7 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "scroll": _XY_KEYS | {"dx", "dy", "method"},
     "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "button", "method"}),
     "wait_for_element": _WAIT_KEYS
-    | {"role", "name", "automation_id", "locator"}
+    | {"role", "name", "automation_id", "locator", "parent_ref"}
     | {"max_depth", "max_elements", "include_offscreen"},
     "wait_for_hidden": _EL_KEYS | _WAIT_KEYS,
     "wait_for_enabled": _EL_KEYS | _WAIT_KEYS,
@@ -670,36 +670,21 @@ class Window:
         than 500 nodes, so a field deep in a page is only reachable by
         raising it rather than by assuming the element does not exist.
         """
-        raw = self._search(
+        raw, pool = self._search(
             role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
         )
-        snap = self._state.new_snapshot(self.window_id, raw)
-        el = Locator(snap.elements).find_one(
-            role=role,
-            name=name,
-            automation_id=automation_id,
-            parent_ref=parent_ref,
-            enabled=enabled,
+        self._state.new_snapshot(self.window_id, raw)
+        el = Locator(pool).find_one(
+            role=role, name=name, automation_id=automation_id, enabled=enabled
         )
         return ElementHandle(self, el)
 
     def _children_of(self, elements: list[Element], parent_ref: str) -> list[Element]:
         """Elements whose parent is the one behind *parent_ref*.
 
-        Refs change per capture, so the parent is matched by RuntimeId, else
-        by a unique role/name/aid. Raises StaleRefError for an unknown ref.
+        The parent is matched via ``StateManager.match``; no reliable match, no children.
         """
-        orig = self._state.get_element(parent_ref)
-        if orig.runtime_id:
-            parents = [e for e in elements if e.runtime_id == orig.runtime_id]
-        else:
-            parents = []
-        if not parents:
-            parents = [
-                e
-                for e in elements
-                if (e.role, e.name, e.automation_id) == (orig.role, orig.name, orig.automation_id)
-            ]
+        parents = self._state.match(parent_ref, self.window_id, elements)
         if len(parents) != 1:
             return []
         parent = parents[0]
@@ -718,10 +703,10 @@ class Window:
         max_depth: int,
         max_elements: int,
         include_offscreen: bool = False,
-    ) -> list[Element]:
+    ) -> tuple[list[Element], list[Element]]:
         return self._search_capped(
             role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
-        )[0]
+        )[:2]
 
     def _search_capped(
         self,
@@ -732,10 +717,10 @@ class Window:
         max_depth: int,
         max_elements: int,
         include_offscreen: bool = False,
-    ) -> tuple[list[Element], bool]:
-        """Candidates for a locator plus whether the search hit its cap.
+    ) -> tuple[list[Element], list[Element], bool]:
+        """(elements to register, candidates, whether the search hit its cap).
 
-        In-app search when possible, else a tree walk (parent_ref needs one).
+        In-app search, or the parent's children for parent_ref, else a walk.
         """
         if parent_ref is None:
             els = self._fast_find(
@@ -746,14 +731,49 @@ class Window:
                 max_results=max_elements,
             )
             if els is not None:
-                return els, len(els) >= max_elements
+                return els, els, len(els) >= max_elements
+        else:
+            kids = self._scoped_children(parent_ref, max_elements, include_offscreen)
+            if kids is not None:
+                return kids, kids, False
         cap = self._provider.capture_tree(
             self.window_id,
             max_depth=max_depth,
             max_elements=max_elements,
             include_offscreen=include_offscreen,
         )
-        return cap.elements, cap.truncated
+        # Scope before registering: new_snapshot may evict the parent ref's snapshot.
+        pool = cap.elements if parent_ref is None else self._children_of(cap.elements, parent_ref)
+        return cap.elements, pool, cap.truncated
+
+    def _scoped_children(
+        self, parent_ref: str, limit: int, include_offscreen: bool
+    ) -> list[Element] | None:
+        """Children of *parent_ref* read via the provider; None means walk instead.
+
+        Only when the live parent has the original RuntimeId, so no lookalike stands in.
+        """
+        original = self._state.get_element(parent_ref)
+        fast = self._desktop._fast
+        if not original.runtime_id or fast.get("children") is False:
+            return None
+        try:
+            live = self._read(parent_ref)
+            if live is None or live.runtime_id != original.runtime_id:
+                return None
+            kids = self._provider.get_children(original, limit=limit + 1)
+        except NotImplementedError:
+            fast["children"] = False
+            return None
+        except WindowNotFoundError:
+            raise
+        except (SearchCapError, AmbiguousElementError, ElementNotFoundError):
+            return None
+        if len(kids) > limit:
+            return None  # more than the budget: the capped walk decides
+        if not include_offscreen:
+            kids = [k for k in kids if not k.offscreen and k.rect.width > 0 and k.rect.height > 0]
+        return kids
 
     def find_all(
         self,
@@ -791,17 +811,11 @@ class Window:
         include_offscreen: bool = False,
     ) -> dict[str, Any]:
         """``find_all`` plus ``snapshot_id`` and ``truncated`` (the search hit its cap)."""
-        raw, truncated = self._search_capped(
+        raw, pool, truncated = self._search_capped(
             role, name, automation_id, parent_ref, max_depth, max_elements, include_offscreen
         )
         snap = self._state.new_snapshot(self.window_id, raw)
-        els = Locator(snap.elements).find(
-            role=role,
-            name=name,
-            automation_id=automation_id,
-            parent_ref=parent_ref,
-            enabled=enabled,
-        )
+        els = Locator(pool).find(role=role, name=name, automation_id=automation_id, enabled=enabled)
         return {
             "snapshot_id": snap.snapshot_id,
             "truncated": truncated,
@@ -1112,7 +1126,7 @@ class Window:
         while True:
             raw: list[Element] = []
             try:
-                raw = self._search(
+                raw, pool = self._search(
                     role,
                     name,
                     automation_id,
@@ -1121,15 +1135,12 @@ class Window:
                     max_elements,
                     include_offscreen,
                 )
-                els = Locator(raw).find(
+                els = Locator(pool).find(
                     role=role,
                     name=name,
                     automation_id=automation_id,
                     enabled=enabled,
                 )
-                if parent_ref is not None:
-                    kids = {id(e) for e in self._children_of(raw, parent_ref)}
-                    els = [e for e in els if id(e) in kids]
             except WindowNotFoundError:
                 raise  # the window is gone: no element will appear in it
             except StaleRefError:
@@ -1849,16 +1860,14 @@ class Window:
                     automation_id=loc.get("automation_id"),
                 )
 
-            # The in-app search can't scope by parent: use the capture instead.
-            found = (
-                None
-                if parent_ref
-                else self._fast_find(
+            if parent_ref:
+                found = self._scoped_children(parent_ref, DEEP_MAX_ELEMENTS, False)
+            else:
+                found = self._fast_find(
                     role=loc.get("role"),
                     name=loc.get("name"),
                     automation_id=loc.get("automation_id"),
                 )
-            )
             if found is not None:
                 el = Locator(found).find_one(
                     role=loc.get("role"),
@@ -2155,6 +2164,7 @@ class Window:
                     name=step.get("name") or step.get("locator", {}).get("name"),
                     automation_id=step.get("automation_id")
                     or step.get("locator", {}).get("automation_id"),
+                    parent_ref=step.get("parent_ref"),
                     timeout=timeout,
                     interval=interval,
                     max_depth=step.get("max_depth", DEEP_MAX_DEPTH),
