@@ -55,9 +55,17 @@
 - MCP cancellation: a cancelled call stops at its next poll or batch step.
 - `restored_rect` provider capability for monitor placement.
 - Windows provider: bounded cache of live UIA nodes for faster re-location.
+- **macOS provider** (`providers/macos.py`): Accessibility API (AX) tree
+  capture, element actions (AXPress/AXValue/AXExpanded), CGEvent input,
+  screenshots, monitors and window placement. Requires `pyobjc` and
+  Accessibility permission. Coordinates are in points, not physical pixels.
 
 ### Fixed
 
+- `wait_for_window_closed` (and MCP `wait` for a closed window) no longer
+  reports a window closed after one failed read. Only "not found" counts;
+  other provider errors keep polling, and the wait returns False if they last
+  until the timeout.
 - Batch steps with a non-string `action` fail validation instead of
   raising `TypeError`.
 - Minimized/maximized windows keep their normal size when moved off the

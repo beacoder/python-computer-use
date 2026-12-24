@@ -319,7 +319,7 @@ def _timed(fn):
 # descriptions stay short contracts and the guidance is always in context.
 # Mirrors the per-tool ``instructions`` attribute of python_agent_harness.
 _SAFETY_INSTRUCTIONS = """\
-python-computer-use exposes control of the local Windows desktop to the \
+python-computer-use exposes control of the local desktop to the \
 MCP client: it can list and focus windows, read UI accessibility trees, \
 and click, type, or act in any application, including apps containing \
 sensitive or personal data, and including destructive actions (deleting \
@@ -1091,7 +1091,7 @@ def build_server() -> MCPServer:
 def main() -> None:
     print(
         "\n"
-        "[python-computer-use] This server exposes control of the local Windows "
+        "[python-computer-use] This server exposes control of the local "
         "desktop (window focus, UI-tree reads, click/type) to the MCP client. "
         "Avoid sharing sensitive or personal information you do not want the "
         "client to see or act on."

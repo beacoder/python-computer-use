@@ -20,7 +20,7 @@ One core, three faces:
 | **MCP server** — 8 tools on stdio | Let agents (python-agent-harness, Claude Code, ...) drive the desktop |
 | **CLI** — `python-computer-use ...` | Manual debugging: windows, UI tree, screenshots, input |
 
-Generic by design: it drives *any* app through the same API (it doesn't know what Excel "means"). Windows today (UIA); macOS/Linux planned.
+Generic by design: it drives *any* app through the same API (it doesn't know what Excel "means"). Windows (UIA) and macOS (AX).
 
 ## Install
 
@@ -28,8 +28,13 @@ Generic by design: it drives *any* app through the same API (it doesn't know wha
 pip install python-computer-use
 ```
 
-Requires Python 3.11+ and a Windows desktop; the Windows UIA backend (comtypes)
-is installed automatically. The core API and tests import anywhere.
+Requires Python 3.11+ and a Windows or macOS desktop. The platform backend
+installs automatically: `comtypes` (UIA) on Windows, `pyobjc` (Accessibility
+API) on macOS. The core API and tests import anywhere.
+
+On macOS, grant Accessibility permission in System Settings → Privacy &
+Security → Accessibility to the app hosting Python (Terminal, iTerm, VS Code,
+...). Without it the provider refuses to start.
 
 ## Quick start
 
@@ -98,13 +103,13 @@ If the launcher isn't on PATH, point `command` at the venv script explicitly:
 }
 ```
 
-> Windows only: the client host (Claude, the harness) must run on the same Windows machine as the target apps.
+> The client host (Claude, the harness) must run on the same machine as the target apps: Windows or macOS.
 
 Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · **`observe`** (tree / find / children / info / screenshots) · **`act`** (element actions and raw input) · **`batch`** (known multi-step sequences) · **`wait`** · **`verify`**. `mode` / `action` / `condition` / `check` are schema enums; a call missing a parameter its mode needs fails with an error naming the missing parameters.
 
 ## How it works
 
-- **Accessibility-first**: UI Automation for discovery and actions; raw coordinates + typing as fallback for self-drawn UIs.
+- **Accessibility-first**: UI Automation (Windows) or the Accessibility API (macOS) for discovery and actions; raw coordinates + typing as fallback for self-drawn UIs.
 - **Snapshot + ref lifecycle**: `observe()` returns elements with refs; every action re-checks its ref and raises `StaleRefError` if the UI changed — never retry a stale ref, re-observe. The Windows provider keeps a cache of live UIA nodes, so re-checking a ref is usually one cross-process call, and actions also confirm the node is still in the window.
 - **Compact trees**: `observe(format="outline")` returns one text line per element (`button "Save" [e12] aid=FileSave`), about 4x smaller than JSON; `interactive_only=true` hides non-actionable elements.
 - **Errors you can act on**: MCP errors read `[code] Type: message Next: hint` (`stale_ref`, `ambiguous`, `not_foreground`, `timeout`, `unavailable`, ...); batch steps carry `error_code`; the CLI prints one line and exits 1 (check failed/timeout), 2 (bad arguments), 3 (not found) or 4 (other).
@@ -115,12 +120,6 @@ Tools: **windows** (`list_windows`, `get_active_window`, `activate_window`) · *
 - **Multi-line typing**: `type_text("a\nb")` presses Enter between lines (`\t` presses Tab) instead of dropping the newline; for text areas that expose a value pattern prefer `set_value`, which is one call and read back verbatim.
 - **Provider-independent core**: `Desktop`/`Window`/`ElementHandle` never touch OS APIs; new platforms implement `DesktopProvider`.
 - **Screenshots over MCP as images**, not base64 text; `max_width` / `image_format` / `quality` control the encoded size (the MCP `observe` tool caps desktop/window captures at 1600px wide, regions stay native). Each screenshot returns an `image_id`; `act` and batch mouse steps with `coordinate_space="image"` and that id take pixels as seen in the image, even when downscaled.
-
-## Roadmap
-
-- [x] Windows provider: windows, input, screenshots, full UIA element actions, wait/verify, batch, MCP + CLI
-- [ ] OCR & template matching
-- [ ] macOS (AX) and Linux (AT-SPI) providers
 
 ## License
 

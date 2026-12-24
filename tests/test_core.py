@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import sys
 import unittest
 from unittest.mock import patch
@@ -2709,6 +2710,34 @@ class CoreTests(unittest.TestCase):
         self.desktop.provider.window_gone = True
         self.assertTrue(self.desktop.wait_for_window_closed("w2", timeout=1.0, interval=0.05))
 
+    def test_wait_for_window_closed_ignores_transient_read_errors(self):
+        from python_computer_use.providers.base import ProviderError
+
+        provider = self.desktop.provider
+        real = provider.get_window_info
+        calls = {"n": 0}
+
+        def flaky(window_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProviderError("window w2 is not responding")
+            return real(window_id)
+
+        # A failed read is not proof of closing: the open window times out.
+        with patch.object(provider, "get_window_info", flaky):
+            self.assertFalse(self.desktop.wait_for_window_closed("w2", timeout=0.2, interval=0.05))
+        self.assertGreater(calls["n"], 1, "polling must continue after the error")
+
+        # A read that keeps failing never reports the window closed either.
+        with patch.object(provider, "get_window_info", side_effect=ProviderError("not responding")):
+            self.assertFalse(self.desktop.wait_for_window_closed("w2", timeout=0.1, interval=0.05))
+
+        # A failed read followed by a real close is still detected.
+        calls["n"] = 0
+        provider.window_gone = True
+        with patch.object(provider, "get_window_info", flaky):
+            self.assertTrue(self.desktop.wait_for_window_closed("w2", timeout=1.0, interval=0.05))
+
     def test_state_bounded_history(self):
         sm = StateManager(max_snapshots=3)
         for i in range(10):
@@ -3294,8 +3323,13 @@ class CoreTests(unittest.TestCase):
         from python_computer_use.providers import create_provider
         from python_computer_use.providers.base import ProviderError
 
-        if platform.system() == "Windows":
+        system = platform.system()
+        if system == "Windows":
             self.assertIsInstance(create_provider().platform_name, str)
+        elif system == "Darwin":
+            # A real Mac without Accessibility permission legitimately refuses.
+            with contextlib.suppress(ProviderError):
+                self.assertEqual(create_provider().platform_name, "macos")
         else:
             with self.assertRaises(ProviderError):
                 create_provider()
@@ -3306,15 +3340,11 @@ class CoreTests(unittest.TestCase):
         from python_computer_use.providers import create_provider
         from python_computer_use.providers.base import ProviderError
 
-        for system, expected in (
-            ("Darwin", "macOS"),
-            ("Linux", "Linux"),
-            ("FreeBSD", "FreeBSD"),
-        ):
+        for system in ("Linux", "FreeBSD"):
             with patch("platform.system", return_value=system):
                 with self.assertRaises(ProviderError) as ctx:
                     create_provider()
-                self.assertIn(expected, str(ctx.exception))
+                self.assertIn(system, str(ctx.exception))
 
     def test_main_module_help(self):
         import subprocess

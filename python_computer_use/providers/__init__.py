@@ -40,7 +40,7 @@ def create_provider() -> DesktopProvider:
 
         return WindowsProvider()
     if system == "Darwin":
-        raise ProviderUnavailableError("macOS provider not implemented yet (Phase 5)")
-    if system == "Linux":
-        raise ProviderUnavailableError("Linux provider not implemented yet (Phase 5)")
+        from python_computer_use.providers.macos import MacOSProvider
+
+        return MacOSProvider()
     raise ProviderUnavailableError(f"Unsupported platform: {system}")

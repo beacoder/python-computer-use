@@ -1303,6 +1303,8 @@ class Desktop:
         """Poll until the window with *window_id* is gone (closed or hidden).
 
         Returns True when the window no longer exists, False on timeout.
+        Only "not found" proves the window is gone; any other provider error
+        (a busy app missing a read timeout) is unknown, so polling continues.
         """
         _validate_wait_args(timeout, interval)
 
@@ -1310,8 +1312,10 @@ class Desktop:
             try:
                 self._provider.get_window_info(window_id)
                 return False
-            except (ElementNotFoundError, ProviderError):
+            except ElementNotFoundError:  # includes WindowNotFoundError
                 return True
+            except ProviderError:
+                return False
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

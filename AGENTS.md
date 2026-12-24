@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Desktop automation engine ("Playwright for Desktop"): Python library, MCP
-server and CLI. Windows is the only provider; the core is platform-independent.
+server and CLI. Windows (UIA) and macOS (Accessibility API) providers are
+implemented; the core is platform-independent.
 
 ## Commands
 
@@ -33,6 +34,8 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 - `providers/base.py`: `DesktopProvider` ABC, exceptions, `retry()`.
 - `providers/windows.py`: UIA (comtypes) + SendInput. Fails on import off
   Windows; always go through `create_provider()`.
+- `providers/macos.py`: Accessibility API (PyObjC) + CGEvent. Fails on
+  import off macOS; always go through `create_provider()`.
 - `mcp/server.py`: stdio server, 8 tools (3 window + observe/act/batch/wait/
   verify), one lazy global `Desktop`.
 - `cli.py`: argparse CLI, entry point `python-computer-use`.
@@ -41,8 +44,8 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 
 - **Tests use `unittest`**, not pytest. `tests/test_windows_provider.py`
   drives real Notepad and is skipped off Windows (37 skips on Linux).
-- **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `cli.py`,
-  `__main__.py` omitted). Don't lower it.
+- **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `macos.py`,
+  `cli.py`, `__main__.py` omitted). Don't lower it.
 - **mcp v2**: `from mcp.server.mcpserver import MCPServer`; pinned `>=2.0,<3`.
 - **mss>=10.2** for `mss.MSS` (`mss.mss()` is deprecated).
 - **Coordinates** are virtual-desktop physical pixels (0,0 = primary
@@ -159,5 +162,5 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   `.pip-audit-known-vulnerabilities` (one ID per line).
 - **Release**: publishing a GitHub release runs `release.yml` → PyPI.
 - Python >= 3.11; ruff line-length 100, formatter owns line length.
-- macOS/Linux providers are Phase 5: `create_provider()` raises
-  `ProviderError`; don't list them in classifiers.
+- macOS provider uses the Accessibility API (AX) via PyObjC
+  (`ApplicationServices`, `AppKit`, `Quartz`).

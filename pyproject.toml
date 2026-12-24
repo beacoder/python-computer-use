@@ -16,9 +16,9 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    # Windows is the only implemented provider today; macOS (AX) and Linux
-    # (AT-SPI) are Phase 5.  Do not advertise them until they exist.
+    # Windows (UIA) and macOS (AX) are the supported platforms.
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -31,9 +31,10 @@ dependencies = [
     "Pillow>=10",
     "mcp>=2.0,<3",
     "psutil>=5",
-    # Windows is the only supported platform today, so the UIA backend is
-    # a hard requirement (the marker keeps the install clean on other OSes).
+    # Windows and macOS are the supported platforms; their backends are
+    # hard requirements (the marker keeps the install clean on other OSes).
     "comtypes>=1.2; sys_platform == 'win32'",
+    "pyobjc>=10; sys_platform == 'darwin'",
 ]
 
 [project.urls]
@@ -85,6 +86,7 @@ branch = true
 # the gate measures code the platform can actually run.
 omit = [
     "python_computer_use/providers/windows.py",
+    "python_computer_use/providers/macos.py",
     "python_computer_use/cli.py",
     "python_computer_use/__main__.py",
 ]
