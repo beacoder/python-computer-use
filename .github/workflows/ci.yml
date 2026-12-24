@@ -52,11 +52,16 @@ jobs:
         run: pyright
 
   test:
-    name: Tests (py${{ matrix.python-version }})
-    runs-on: windows-latest
+    name: Tests (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # macos-latest installs the real PyObjC backend (pyproject marker), so
+        # tests/test_macos_real.py checks every framework symbol, constant and
+        # CGEvent/AXValue call shape the provider relies on. No Accessibility
+        # permission is needed and no input event is posted.
+        os: [windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -73,9 +78,9 @@ jobs:
       - name: Run tests with coverage
         run: coverage run -m unittest discover -t . -s tests -v
 
-      # The Windows provider needs a real desktop session and is omitted
-      # from coverage on every platform in Phase 1; the gate measures the
-      # platform-independent core + MCP layer.
+      # The Windows and macOS providers need a real desktop session (and, on
+      # macOS, Accessibility permission), so they are omitted from coverage on
+      # every platform; the gate measures the platform-independent core + MCP.
       - name: Coverage report (enforces fail_under)
         run: coverage report
 
@@ -87,13 +92,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-${{ matrix.python-version }}
+          name: coverage-${{ matrix.os }}-${{ matrix.python-version }}
           path: coverage.xml
           if-no-files-found: ignore
 
   package:
-    name: Build wheel, install & CLI smoke test
-    runs-on: windows-latest
+    name: Build wheel, install & CLI smoke test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -110,7 +119,7 @@ jobs:
         shell: bash
         run: |
           python -m venv wheeltest
-          VENV_PY=wheeltest/Scripts/python
+          if [ "$RUNNER_OS" = "Windows" ]; then VENV_PY=wheeltest/Scripts/python; else VENV_PY=wheeltest/bin/python; fi
           "$VENV_PY" -m pip install --upgrade pip
           "$VENV_PY" -m pip install dist/*.whl
 
@@ -123,8 +132,13 @@ jobs:
           set -euxo pipefail
           NEUTRAL_DIR=$(mktemp -d)
           cd "$NEUTRAL_DIR"
-          BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/python-computer-use.exe"
-          PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="$GITHUB_WORKSPACE/wheeltest/Scripts/python-computer-use.exe"
+            PY="$GITHUB_WORKSPACE/wheeltest/Scripts/python"
+          else
+            BIN="$GITHUB_WORKSPACE/wheeltest/bin/python-computer-use"
+            PY="$GITHUB_WORKSPACE/wheeltest/bin/python"
+          fi
           # Console script is installed and importable
           "$BIN" --help
           # Module entry point works too
@@ -137,15 +151,48 @@ jobs:
           print("wheel import OK:", loc)
           PY
 
+      - name: macOS backend smoke test
+        # The wheel's darwin-only dependency (pyobjc) installed and the
+        # provider module imports against it; without Accessibility
+        # permission create_provider() must refuse with ProviderUnavailableError.
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$(mktemp -d)"
+          "$GITHUB_WORKSPACE/wheeltest/bin/python" - <<'PY'
+          import ApplicationServices
+          from python_computer_use.providers import create_provider, macos
+          from python_computer_use.providers.base import ProviderUnavailableError
+          print("macos provider module OK:", macos.__file__)
+          if ApplicationServices.AXIsProcessTrusted():
+              print("Accessibility granted:", create_provider().platform_name)
+          else:
+              try:
+                  create_provider()
+              except ProviderUnavailableError as exc:
+                  print("refused as expected:", exc)
+              else:
+                  raise SystemExit("create_provider() started without permission")
+          PY
+
+      # The wheel is pure Python: one copy is enough (and names must be unique).
       - name: Upload distributions
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/*
 
   audit:
-    name: pip-audit (dependency CVEs)
-    runs-on: windows-latest
+    name: pip-audit (dependency CVEs, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Platform markers differ: comtypes resolves only on Windows, pyobjc
+        # only on macOS, so each closure is audited where it installs.
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -159,7 +206,7 @@ jobs:
           pip install "pip-audit>=2.7"
 
       # Audit the PROJECT's dependency closure resolved from pyproject.toml
-      # (mss, Pillow, mcp, psutil + transitives) — NOT the whole runner
+      # (mss, Pillow, mcp, psutil, comtypes/pyobjc + transitives) — NOT the whole runner
       # environment, which would flag unrelated tooling like pip/setuptools.
       # Record accepted/unfixable advisories in .pip-audit-known-vulnerabilities.
       - name: pip-audit

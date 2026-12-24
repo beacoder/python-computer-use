@@ -43,7 +43,11 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 ## Conventions & gotchas
 
 - **Tests use `unittest`**, not pytest. `tests/test_windows_provider.py`
-  drives real Notepad and is skipped off Windows (37 skips on Linux).
+  drives real Notepad and is skipped off Windows.
+  `tests/test_macos_provider.py` tests the macOS provider against fake PyObjC
+  modules on every platform; `tests/test_macos_real.py` checks the real
+  frameworks (symbols, constants, CGEvent shapes; no permission needed, no
+  events posted) and is skipped off macOS. 49 skips on Linux.
 - **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `macos.py`,
   `cli.py`, `__main__.py` omitted). Don't lower it.
 - **mcp v2**: `from mcp.server.mcpserver import MCPServer`; pinned `>=2.0,<3`.
@@ -156,8 +160,10 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   with a `reason`. `focus_policy`: activate (default) / require / ignore.
 - **MCP payloads**: compact JSON, empty element fields dropped (`_slim`);
   dict payloads and batch steps carry `elapsed_ms` (`@_timed`).
-- **CI** runs every job on `windows-latest`; the wheel smoke test runs from
-  a neutral directory so the source tree doesn't shadow the wheel.
+- **CI** runs lint and pyright on `windows-latest`; tests, the wheel smoke
+  test and pip-audit run on `windows-latest` and `macos-latest`. The wheel
+  smoke test runs from a neutral directory so the source tree doesn't shadow
+  the wheel.
 - **pip-audit** is strict; accept unfixable CVEs in
   `.pip-audit-known-vulnerabilities` (one ID per line).
 - **Release**: publishing a GitHub release runs `release.yml` → PyPI.
