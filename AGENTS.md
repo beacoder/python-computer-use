@@ -32,10 +32,18 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   types, monitor geometry (monitors.py), keys (keys.py). desktop.py
   re-exports the moved public names. Never touches OS APIs.
 - `providers/base.py`: `DesktopProvider` ABC, exceptions, `retry()`.
-- `providers/windows.py`: UIA (comtypes) + SendInput. Fails on import off
-  Windows; always go through `create_provider()`.
-- `providers/macos.py`: Accessibility API (PyObjC) + CGEvent. Fails on
-  import off macOS; always go through `create_provider()`.
+- `providers/_common.py`: what both providers share, no OS APIs:
+  `SharedProvider` (node cache, `_locate` order, tree assembly, `hotkey`,
+  `right_click`), `locate_result`, `type_lines`, `capture_screenshot`,
+  `drag_points`, ancestry and timeouts. Fix shared behavior here, once.
+- `providers/windows/`: UIA (comtypes) + SendInput. `_win32.py` (ctypes,
+  DPI awareness at import), `_uia.py` (cache requests, props, walk),
+  `provider.py`. Fails on import off Windows; always go through
+  `create_provider()`.
+- `providers/macos/`: Accessibility API (PyObjC) + CGEvent. `_frameworks.py`
+  (the only PyObjC import), `_ax.py`, `_events.py`, `_keys.py` (pure),
+  `provider.py`. Fails on import off macOS; always go through
+  `create_provider()`.
 - `mcp/server.py`: stdio server, 8 tools (3 window + observe/act/batch/wait/
   verify), one lazy global `Desktop`.
 - `cli.py`: argparse CLI, entry point `python-computer-use`.
@@ -48,8 +56,15 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   modules on every platform; `tests/test_macos_real.py` checks the real
   frameworks (symbols, constants, CGEvent shapes; no permission needed, no
   events posted) and is skipped off macOS. 49 skips on Linux.
-- **Coverage gate 90%**, measuring core + MCP only (`windows.py`, `macos.py`,
-  `cli.py`, `__main__.py` omitted). Don't lower it.
+  `tests/test_providers_common.py` covers `_common.py`.
+- **Patching provider internals in tests**: patch the module where a name is
+  looked up, not the package (`windows.provider._window_pid`,
+  `_common.NODE_CACHE_MAX`); patching the package changes nothing. macOS
+  tests use `tests/_macos_modules.py`, whose `patch()` patches every
+  submodule holding the name.
+- **Coverage gate 90%**, measuring core, MCP, `providers/_common.py` and
+  `macos/_keys.py` (the other provider modules, `cli.py` and `__main__.py`
+  are omitted). Don't lower it.
 - **mcp v2**: `from mcp.server.mcpserver import MCPServer`; pinned `>=2.0,<3`.
 - **mss>=10.2** for `mss.MSS` (`mss.mss()` is deprecated).
 - **Coordinates** are virtual-desktop physical pixels (0,0 = primary

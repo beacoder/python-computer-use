@@ -2815,7 +2815,8 @@ class CoreTests(unittest.TestCase):
         # P0-2: duplicate identities must not silently resolve to the first
         # match. RuntimeId disambiguates; without it, raise.
         from python_computer_use.providers.base import AmbiguousElementError
-        from python_computer_use.providers.windows import WindowsProvider, _element_props
+        from python_computer_use.providers.windows import WindowsProvider
+        from python_computer_use.providers.windows._uia import _element_props
 
         class FakeNode:
             def __init__(self, name, aid, rid, ctype=50000):
@@ -2923,7 +2924,7 @@ class CoreTests(unittest.TestCase):
 
         # 5. Hitting the search cap must say "may exist deeper", not
         # "no longer in tree" — the element's absence is not proven.
-        import python_computer_use.providers.windows as winmod
+        import python_computer_use.providers.windows.provider as winmod
 
         root = make_tree([(1, 2, 9)])
         uia.walker = FakeWalker(root)
@@ -2936,7 +2937,7 @@ class CoreTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only")
     def test_node_cache_hit_and_invalidation(self):
-        import python_computer_use.providers.windows as winmod
+        import python_computer_use.providers._common as common
         from python_computer_use.providers.windows import WindowsProvider
 
         class CNode:
@@ -3110,7 +3111,7 @@ class CoreTests(unittest.TestCase):
         prov._uia.probe = prov._uia.rid_probe = None
 
         # 3. Cache is bounded: oldest entries evict first.
-        with patch.object(winmod, "_NODE_CACHE_MAX", 2):
+        with patch.object(common, "NODE_CACHE_MAX", 2):
             prov._node_cache.clear()
             prov._cache_node(
                 CNode((1, 2, 1)),
@@ -3161,7 +3162,7 @@ class CoreTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only")
     def test_window_ids_do_not_follow_a_reused_hwnd(self):
-        import python_computer_use.providers.windows as winmod
+        import python_computer_use.providers.windows.provider as winmod
         from python_computer_use.providers.windows import WindowsProvider
 
         prov = WindowsProvider()
@@ -3192,7 +3193,7 @@ class CoreTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from python_computer_use.providers.windows import _stale_copy
+        from python_computer_use.providers.windows._uia import _stale_copy
 
         with tempfile.TemporaryDirectory() as d:
             src, dst = os.path.join(d, "src.dll"), os.path.join(d, "dst.dll")
@@ -3360,7 +3361,7 @@ class CoreTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows-only")
     def test_walk_deadline_truncates_and_cached_path_reads_cache(self):
-        from python_computer_use.providers.windows import _element_props, _walk
+        from python_computer_use.providers.windows._uia import _element_props, _walk
 
         rect = type("R", (), {"left": 0, "top": 0, "right": 10, "bottom": 10})()
 

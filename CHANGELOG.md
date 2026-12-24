@@ -55,10 +55,14 @@
 - MCP cancellation: a cancelled call stops at its next poll or batch step.
 - `restored_rect` provider capability for monitor placement.
 - Windows provider: bounded cache of live UIA nodes for faster re-location.
-- **macOS provider** (`providers/macos.py`): Accessibility API (AX) tree
+- **macOS provider** (`providers/macos/`): Accessibility API (AX) tree
   capture, element actions (AXPress/AXValue/AXExpanded), CGEvent input,
   screenshots, monitors and window placement. Requires `pyobjc` and
   Accessibility permission. Coordinates are in points, not physical pixels.
+- Providers are packages (`providers/windows/`, `providers/macos/`); what
+  both do the same way (node cache, re-locate, typing, screenshots, drag
+  path) lives once in `providers/_common.py`. Imports of `WindowsProvider`
+  and `MacOSProvider` are unchanged.
 
 ### Fixed
 

@@ -298,9 +298,14 @@ class OutcomeUnknownCodeTests(unittest.TestCase):
 
 
 def _import_windows_provider():
-    """Import providers.windows anywhere, stubbing the Win32 DLLs off Windows."""
+    """Import the Windows provider module anywhere, stubbing the Win32 DLLs off Windows.
+
+    Returns ``providers.windows.provider``, which holds ``WindowsProvider`` and the
+    UIA names it uses (``UIA_INVOKE``, ``_walk``, ...).
+    """
+    name = "python_computer_use.providers.windows.provider"
     if sys.platform == "win32":
-        return importlib.import_module("python_computer_use.providers.windows")
+        return importlib.import_module(name)
     import ctypes.wintypes  # noqa: F401
 
     dll = mock.MagicMock()
@@ -312,7 +317,7 @@ def _import_windows_provider():
     ctypes.windll = mock.MagicMock()
     ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE
     try:
-        return importlib.import_module("python_computer_use.providers.windows")
+        return importlib.import_module(name)
     finally:
         for n, v in saved.items():
             if v is None:

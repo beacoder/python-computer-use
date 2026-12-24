@@ -22,7 +22,7 @@ HAS_PYOBJC = sys.platform == "darwin" and all(
     importlib.util.find_spec(m) is not None
     for m in ("AppKit", "ApplicationServices", "CoreFoundation", "Quartz")
 )
-_SOURCE = Path(__file__).resolve().parent.parent / "python_computer_use/providers/macos.py"
+_PACKAGE_DIR = Path(__file__).resolve().parent.parent / "python_computer_use/providers/macos"
 
 
 @unittest.skipUnless(HAS_PYOBJC, "requires macOS with PyObjC")
@@ -36,14 +36,16 @@ class MacOSRealFrameworkTests(unittest.TestCase):
         import ApplicationServices  # type: ignore[import-not-found]
         import Quartz  # type: ignore[import-not-found]
 
-        from python_computer_use.providers import macos
+        from tests._macos_modules import load_real
 
-        cls.macos, cls.AX, cls.Quartz = macos, ApplicationServices, Quartz
+        cls.macos, cls.AX, cls.Quartz = load_real(), ApplicationServices, Quartz
 
     def _provider(self) -> Any:
         # No __init__: that checks Accessibility permission, which CI lacks.
+        from python_computer_use.providers._common import SharedProvider
+
         provider = self.macos.MacOSProvider.__new__(self.macos.MacOSProvider)
-        provider._node_cache = self.macos.OrderedDict()
+        SharedProvider.__init__(provider)
         return provider
 
     def _record_events(self) -> list[Any]:
@@ -65,9 +67,8 @@ class MacOSRealFrameworkTests(unittest.TestCase):
             "AppKit": AppKit,
             "CoreFoundation": CoreFoundation,
         }
-        used = set(
-            re.findall(r"\b(AX|Quartz|AppKit|CoreFoundation)\.([A-Za-z_]\w*)", _SOURCE.read_text())
-        )
+        source = "".join(f.read_text() for f in sorted(_PACKAGE_DIR.glob("*.py")))
+        used = set(re.findall(r"\b(AX|Quartz|AppKit|CoreFoundation)\.([A-Za-z_]\w*)", source))
         self.assertGreater(len(used), 40, "symbol scan found too little; regex broken?")
         missing = sorted(f"{mod}.{name}" for mod, name in used if not hasattr(modules[mod], name))
         self.assertEqual(missing, [])

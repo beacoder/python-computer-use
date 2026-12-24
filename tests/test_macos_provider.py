@@ -2,39 +2,16 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 import unittest
+from collections import OrderedDict
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from python_computer_use.core.types import Element, Rect
+from python_computer_use.providers._common import SharedProvider
 from python_computer_use.providers.base import OutcomeUnknownError, ProviderError
-
-_FAKE_NAMES = ("AppKit", "ApplicationServices", "CoreFoundation", "Quartz")
-
-
-def _load_macos() -> tuple[Any, dict[str, MagicMock]]:
-    """Import providers.macos with fresh fake frameworks; returns (module, fakes)."""
-    fakes = {name: MagicMock(name=name) for name in _FAKE_NAMES}
-    # Import real dependencies first: patch.dict drops modules first imported
-    # inside it, which would leave the provider with an orphaned PIL copy.
-    import PIL.Image  # noqa: F401
-    import PIL.PngImagePlugin  # noqa: F401
-
-    import python_computer_use.core.keys  # noqa: F401
-    import python_computer_use.core.types  # noqa: F401
-
-    with patch.dict(sys.modules, fakes):
-        sys.modules.pop("python_computer_use.providers.macos", None)
-        module = importlib.import_module("python_computer_use.providers.macos")
-    sys.modules.pop("python_computer_use.providers.macos", None)
-    # Importing a submodule also sets it as a package attribute; drop it so a
-    # later real import (create_provider on macOS) never sees the fake one.
-    import python_computer_use.providers as providers_pkg
-
-    providers_pkg.__dict__.pop("macos", None)
-    return module, fakes
+from tests._macos_modules import load_fake
 
 
 def _element() -> Element:
@@ -53,7 +30,7 @@ def _element() -> Element:
 
 class MacOSProviderTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.macos, self.fakes = _load_macos()
+        self.macos, self.fakes = load_fake()
         self.quartz = self.fakes["Quartz"]
         self.ax = self.fakes["ApplicationServices"]
         # Record (keycode, down, flags) for each posted keyboard event.
@@ -74,7 +51,7 @@ class MacOSProviderTests(unittest.TestCase):
         self.quartz.CGEventPost.side_effect = post
         # Skip __init__ (permission check); the tests below cover it separately.
         self.provider = self.macos.MacOSProvider.__new__(self.macos.MacOSProvider)
-        self.provider._node_cache = self.macos.OrderedDict()
+        SharedProvider.__init__(self.provider)  # node cache + names, as __init__ sets them
 
     # --- 1: modifier flags -------------------------------------------------
 
@@ -213,7 +190,7 @@ class MacOSProviderTests(unittest.TestCase):
         self.provider._locate = lambda *_a, **_k: object()
         self.ax.AXUIElementPerformAction.return_value = -25204
         with (
-            patch.object(self.macos, "_ax_role", lambda _n: "checkbox"),
+            self.macos.patch("_ax_role", lambda _n: "checkbox"),
             self.assertRaises(OutcomeUnknownError),
         ):
             self.provider.toggle(_element())
@@ -320,9 +297,9 @@ class MacOSProviderTests(unittest.TestCase):
         self.provider._focused_element = lambda: focused
         m = self.macos
         with (
-            patch.object(m, "_ax_runtime_id", lambda n: focused_rid if n is focused else (0,)),
-            patch.object(m, "_ax_identity", lambda _n: ("edit", "", "")),
-            patch.object(m, "_ax_get", lambda _n, _a: (False, None)),
+            m.patch("_ax_runtime_id", lambda n: focused_rid if n is focused else (0,)),
+            m.patch("_ax_identity", lambda _n: ("edit", "", "")),
+            m.patch("_ax_get", lambda _n, _a: (False, None)),
         ):
             return self.provider.focus_contains(el)
 
@@ -342,7 +319,7 @@ class MacOSProviderTests(unittest.TestCase):
         root, node, stranger = object(), object(), object()
         self._attrs({(id(node), "AXParent"): root})
         # Equal hashes everywhere: only CFEqual can tell the stranger apart.
-        with patch.object(self.macos, "_ax_runtime_id", lambda _n: (1,)):
+        with self.macos.patch("_ax_runtime_id", lambda _n: (1,)):
             self.assertTrue(self.provider._under_root(node, root))
             self.assertFalse(self.provider._under_root(stranger, root))
 
@@ -357,8 +334,8 @@ class MacOSProviderTests(unittest.TestCase):
         self._attrs({})
         m = self.macos
         with (
-            patch.object(m, "_ax_runtime_id", lambda _n: (1,)),  # hash collision
-            patch.object(m, "_ax_identity", lambda _n: ("edit", "", "")),
+            m.patch("_ax_runtime_id", lambda _n: (1,)),  # hash collision
+            m.patch("_ax_identity", lambda _n: ("edit", "", "")),
         ):
             self.assertIsNone(self.provider.focus_contains(el))
 
@@ -376,7 +353,7 @@ class MacOSProviderTests(unittest.TestCase):
         self._attrs({})
         self.ax.AXIsProcessTrusted.return_value = False
         with (
-            patch.object(self.macos, "_window_owner_pids", lambda: [1]),
+            self.macos.patch("_window_owner_pids", lambda: [1]),
             self.assertRaises(ProviderUnavailableError),
         ):
             self.provider.list_windows()
@@ -399,12 +376,12 @@ class MacOSProviderTests(unittest.TestCase):
         el.runtime_id = (9,)
         m = self.macos
         with (
-            patch.object(m, "_ax_children_checked", lambda n: (children.get(n, []), True)),
-            patch.object(
-                m, "_ax_identity", lambda n: ("pane", "", "") if n is nodes["root"] else el.identity
+            m.patch("_ax_children_checked", lambda n: (children.get(n, []), True)),
+            m.patch(
+                "_ax_identity", lambda n: ("pane", "", "") if n is nodes["root"] else el.identity
             ),
-            patch.object(m, "_ax_role", lambda n: "pane" if n is nodes["root"] else el.role),
-            patch.object(m, "_ax_runtime_id", lambda n: (9,) if n is nodes["orig"] else (1,)),
+            m.patch("_ax_role", lambda n: "pane" if n is nodes["root"] else el.role),
+            m.patch("_ax_runtime_id", lambda n: (9,) if n is nodes["orig"] else (1,)),
         ):
             self.assertIs(self.provider._locate_walk(nodes["root"], el), nodes["orig"])
 
@@ -417,12 +394,12 @@ class MacOSProviderTests(unittest.TestCase):
         el.runtime_id = (9,)
         m = self.macos
         with (
-            patch.object(m, "_ax_children_checked", lambda n: (children.get(n, []), True)),
-            patch.object(
-                m, "_ax_identity", lambda n: ("pane", "", "") if n is nodes["root"] else el.identity
+            m.patch("_ax_children_checked", lambda n: (children.get(n, []), True)),
+            m.patch(
+                "_ax_identity", lambda n: ("pane", "", "") if n is nodes["root"] else el.identity
             ),
-            patch.object(m, "_ax_role", lambda n: "pane" if n is nodes["root"] else el.role),
-            patch.object(m, "_ax_runtime_id", lambda _n: (1,)),
+            m.patch("_ax_role", lambda n: "pane" if n is nodes["root"] else el.role),
+            m.patch("_ax_runtime_id", lambda _n: (1,)),
             self.assertRaises(AmbiguousElementError),
         ):
             self.provider._locate_walk(nodes["root"], el)
@@ -473,7 +450,7 @@ class MacOSProviderTests(unittest.TestCase):
         def get(_el: Any, attr: str) -> tuple[bool, Any]:
             return (attr in attrs, attrs.get(attr))
 
-        with patch.object(self.macos, "_ax_get", get):
+        with self.macos.patch("_ax_get", get):
             return self.macos._ax_states(object(), role, value)
 
     def test_checkbox_states_match_windows_vocabulary(self) -> None:
@@ -508,21 +485,21 @@ class MacOSProviderTests(unittest.TestCase):
         kids = [object() for _ in range(n_children)]
         m = self.macos
         self.provider._windows = {"w1": (root, 1)}
-        self.provider._node_cache = m.OrderedDict()
+        self.provider._node_cache = OrderedDict()
         self.provider._window_element = lambda _wid: root
         self._patches = [
-            patch.object(m, "_ax_children_checked", lambda n: (kids if n is root else [], True)),
-            patch.object(m, "_ax_children", lambda n: kids if n is root else []),
-            patch.object(m, "_ax_rect", lambda _n: m.Rect(0, 0, 10, 10)),
-            patch.object(m, "_ax_role", lambda n: "window" if n is root else "button"),
-            patch.object(m, "_ax_name", lambda n, _r=None: "" if n is root else "OK"),
-            patch.object(m, "_ax_identifier", lambda _n: ""),
-            patch.object(m, "_ax_value", lambda _n: None),
-            patch.object(m, "_ax_enabled", lambda _n: True),
-            patch.object(m, "_ax_help", lambda _n: ""),
-            patch.object(m, "_ax_actions", lambda _n: set()),
-            patch.object(m, "_ax_states", lambda *_a: ()),
-            patch.object(m, "_ax_runtime_id", lambda n: (id(n),)),
+            m.patch("_ax_children_checked", lambda n: (kids if n is root else [], True)),
+            m.patch("_ax_children", lambda n: kids if n is root else []),
+            m.patch("_ax_rect", lambda _n: m.Rect(0, 0, 10, 10)),
+            m.patch("_ax_role", lambda n: "window" if n is root else "button"),
+            m.patch("_ax_name", lambda n, _r=None: "" if n is root else "OK"),
+            m.patch("_ax_identifier", lambda _n: ""),
+            m.patch("_ax_value", lambda _n: None),
+            m.patch("_ax_enabled", lambda _n: True),
+            m.patch("_ax_help", lambda _n: ""),
+            m.patch("_ax_actions", lambda _n: set()),
+            m.patch("_ax_states", lambda *_a: ()),
+            m.patch("_ax_runtime_id", lambda n: (id(n),)),
         ]
         for p in self._patches:
             p.start()
@@ -550,7 +527,7 @@ class MacOSProviderTests(unittest.TestCase):
 
         self._tree(5)
         with (
-            patch.object(self.macos, "_LOCATE_MAX_ELEMENTS", 2),
+            self.macos.patch("_LOCATE_MAX_ELEMENTS", 2),
             self.assertRaises(SearchCapError),
         ):
             self.provider.find_elements("w1", role="button", name="Missing")
@@ -609,7 +586,7 @@ class MacOSProviderTests(unittest.TestCase):
             key = (id(node), attr)
             return (key in table, table.get(key))
 
-        p = patch.object(self.macos, "_ax_get", get)
+        p = self.macos.patch("_ax_get", get)
         p.start()
         self.addCleanup(p.stop)
 
@@ -618,7 +595,7 @@ class MacOSProviderTests(unittest.TestCase):
         self.provider._ids = {}
         self.provider._names = {}
         self.provider._next_id = 1
-        self.provider._node_cache = self.macos.OrderedDict()
+        self.provider._node_cache = OrderedDict()
         self.provider._system_wide = object()
         self.fakes["CoreFoundation"].CFEqual.side_effect = lambda a, b: a is b
         self.ax.AXUIElementGetPid.return_value = (0, 42)
@@ -655,7 +632,7 @@ class MacOSProviderTests(unittest.TestCase):
             ("_process_name", lambda _pid: "App"),
             ("_window_owner_pids", lambda: [42]),
         ):
-            p = patch.object(m, name, fn)
+            p = m.patch(name, fn)
             p.start()
             self.addCleanup(p.stop)
         self.ax.AXUIElementCreateApplication.return_value = app
@@ -812,7 +789,7 @@ class MacOSProviderTests(unittest.TestCase):
             }
         )
         m = self.macos
-        p = patch.object(m, "_ax_rect", lambda _n: m.Rect(0, 0, 100, 100))
+        p = m.patch("_ax_rect", lambda _n: m.Rect(0, 0, 100, 100))
         p.start()
         self.addCleanup(p.stop)
         clicks: list[tuple[int, int]] = []
@@ -864,8 +841,8 @@ class MacOSProviderTests(unittest.TestCase):
         )
         m = self.macos
         with (
-            patch.object(m, "_ax_runtime_id", lambda n: rids[id(n)]),
-            patch.object(m, "_ax_identity", lambda _n: ("edit", "", "")),
+            m.patch("_ax_runtime_id", lambda n: rids[id(n)]),
+            m.patch("_ax_identity", lambda _n: ("edit", "", "")),
         ):
             self.assertTrue(self.provider.focus_contains(el))
 
@@ -885,7 +862,7 @@ class MacOSProviderTests(unittest.TestCase):
     def test_find_excludes_zero_size_unless_offscreen_requested(self) -> None:
         self._tree(1)
         m = self.macos
-        with patch.object(m, "_ax_rect", lambda _n: m.Rect(0, 0, 0, 0)):
+        with m.patch("_ax_rect", lambda _n: m.Rect(0, 0, 0, 0)):
             self.assertEqual(self.provider.find_elements("w1", role="button"), [])
             self.assertEqual(
                 len(self.provider.find_elements("w1", role="button", include_offscreen=True)), 1
@@ -930,8 +907,8 @@ class MacOSProviderTests(unittest.TestCase):
         root = object()
         truncated = [False]
         with (
-            patch.object(m, "_ax_rect", lambda _n: m.Rect(0, 0, 10, 10)),
-            patch.object(m, "_ax_children_checked", lambda _n: ([], False)),
+            m.patch("_ax_rect", lambda _n: m.Rect(0, 0, 10, 10)),
+            m.patch("_ax_children_checked", lambda _n: ([], False)),
         ):
             list(m._walk_ax(root, None, 8, 500, True, truncated, float("inf")))
         self.assertTrue(truncated[0])
@@ -941,8 +918,8 @@ class MacOSProviderTests(unittest.TestCase):
 
         m = self.macos
         with (
-            patch.object(m, "_ax_children_checked", lambda _n: ([], False)),
-            patch.object(m, "_ax_role", lambda _n: "window"),
+            m.patch("_ax_children_checked", lambda _n: ([], False)),
+            m.patch("_ax_role", lambda _n: "window"),
             self.assertRaises(SearchCapError),
         ):
             self.provider._locate_walk(object(), _element())
@@ -952,7 +929,7 @@ class MacOSProviderTests(unittest.TestCase):
 
         self._tree(5)
         with (
-            patch.object(self.macos, "_LOCATE_MAX_ELEMENTS", 2),
+            self.macos.patch("_LOCATE_MAX_ELEMENTS", 2),
             self.assertRaises(SearchCapError) as ctx,
         ):
             self.provider.find_elements("w1", role="button", name="OK")
@@ -962,27 +939,27 @@ class MacOSProviderTests(unittest.TestCase):
         self.provider._window_element = lambda _wid: object()
         self.provider._locate = lambda *_a, **_k: object()
         with (
-            patch.object(self.macos, "_ax_value", lambda _n: None),
+            self.macos.patch("_ax_value", lambda _n: None),
             self.assertRaises(ProviderError),
         ):
             self.provider.get_value(_element())
-        with patch.object(self.macos, "_ax_value", lambda _n: ""):
+        with self.macos.patch("_ax_value", lambda _n: ""):
             self.assertEqual(self.provider.get_value(_element()), "")
 
     def test_toggle_refuses_non_toggle_controls(self) -> None:
         self.provider._window_element = lambda _wid: object()
         self.provider._locate = lambda *_a, **_k: object()
         with (
-            patch.object(self.macos, "_ax_role", lambda _n: "button"),
+            self.macos.patch("_ax_role", lambda _n: "button"),
             self.assertRaises(ProviderError),
         ):
             self.provider.toggle(_element())
         self.ax.AXUIElementPerformAction.assert_not_called()
 
     def test_integral_float_value_maps_to_checkbox_state(self) -> None:
-        with patch.object(self.macos, "_ax_get", lambda _n, _a: (True, 1.0)):
+        with self.macos.patch("_ax_get", lambda _n, _a: (True, 1.0)):
             self.assertEqual(self.macos._ax_value(object()), "1")
-        with patch.object(self.macos, "_ax_get", lambda _n, _a: (True, 0.5)):
+        with self.macos.patch("_ax_get", lambda _n, _a: (True, 0.5)):
             self.assertEqual(self.macos._ax_value(object()), "0.5")
 
     def test_focused_sheet_resolves_to_its_window(self) -> None:
@@ -1017,17 +994,17 @@ class MacOSProviderTests(unittest.TestCase):
         m = self.macos
         self.provider._focused_element = lambda: object()
         with (
-            patch.object(m, "_ax_role", lambda _n: "checkbox"),
-            patch.object(m, "_ax_name", lambda _n, _r=None: "Bold"),
-            patch.object(m, "_ax_identifier", lambda _n: ""),
-            patch.object(m, "_ax_value", lambda _n: "1"),
+            m.patch("_ax_role", lambda _n: "checkbox"),
+            m.patch("_ax_name", lambda _n, _r=None: "Bold"),
+            m.patch("_ax_identifier", lambda _n: ""),
+            m.patch("_ax_value", lambda _n: "1"),
         ):
             self.assertNotIn("value", self.provider.focused_control())
         with (
-            patch.object(m, "_ax_role", lambda _n: "edit"),
-            patch.object(m, "_ax_name", lambda _n, _r=None: ""),
-            patch.object(m, "_ax_identifier", lambda _n: ""),
-            patch.object(m, "_ax_value", lambda _n: "hello"),
+            m.patch("_ax_role", lambda _n: "edit"),
+            m.patch("_ax_name", lambda _n, _r=None: ""),
+            m.patch("_ax_identifier", lambda _n: ""),
+            m.patch("_ax_value", lambda _n: "hello"),
         ):
             self.assertEqual(self.provider.focused_control()["value"], "hello")
 
@@ -1045,7 +1022,7 @@ class MacOSProviderTests(unittest.TestCase):
             return self.macos.WindowInfo("w9", "", "", self.macos.Rect(0, 0, 1, 1), False, True)
 
         self.provider._window_info = info
-        with patch.object(self.macos, "_ancestor_pids", lambda: [10]):
+        with self.macos.patch("ancestor_pids", lambda: [10]):
             self.assertEqual(self.provider.terminal_window_id(), "w9")
         self.assertIs(seen[0], focused)
 
