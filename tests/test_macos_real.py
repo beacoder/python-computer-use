@@ -117,7 +117,7 @@ class MacOSRealFrameworkTests(unittest.TestCase):
         self._provider().press_key("cmd+shift+left")
         self.assertEqual(len(posted), 6)  # cmd, shift down; left down/up; shift, cmd up
         left_down = posted[2]
-        self.assertEqual(q.CGEventGetIntegerField(left_down, q.kCGKeyboardEventKeycode), 123)
+        self.assertEqual(q.CGEventGetIntegerValueField(left_down, q.kCGKeyboardEventKeycode), 123)
         flags = q.CGEventGetFlags(left_down)
         for mask in (
             q.kCGEventFlagMaskCommand,
@@ -142,9 +142,13 @@ class MacOSRealFrameworkTests(unittest.TestCase):
         posted = self._record_events()
         self._provider().scroll(10, 10, dx=3, dy=-2)
         vertical, horizontal = posted[1], posted[2]  # posted[0] is the move
-        self.assertEqual(q.CGEventGetIntegerField(vertical, q.kCGScrollWheelEventDeltaAxis1), -2)
+        self.assertEqual(
+            q.CGEventGetIntegerValueField(vertical, q.kCGScrollWheelEventDeltaAxis1), -2
+        )
         # Positive dx means "right"; CGEvent's horizontal axis is positive = left.
-        self.assertEqual(q.CGEventGetIntegerField(horizontal, q.kCGScrollWheelEventDeltaAxis2), -3)
+        self.assertEqual(
+            q.CGEventGetIntegerValueField(horizontal, q.kCGScrollWheelEventDeltaAxis2), -3
+        )
 
     def test_middle_click_events(self) -> None:
         q = self.Quartz
@@ -154,7 +158,7 @@ class MacOSRealFrameworkTests(unittest.TestCase):
         self.assertEqual(
             kinds, [q.kCGEventMouseMoved, q.kCGEventOtherMouseDown, q.kCGEventOtherMouseUp]
         )
-        self.assertEqual(q.CGEventGetIntegerField(posted[1], q.kCGMouseEventButtonNumber), 2)
+        self.assertEqual(q.CGEventGetIntegerValueField(posted[1], q.kCGMouseEventButtonNumber), 2)
         location = q.CGEventGetLocation(posted[1])
         self.assertEqual((location.x, location.y), (5.0, 6.0))
 
@@ -162,7 +166,7 @@ class MacOSRealFrameworkTests(unittest.TestCase):
         q = self.Quartz
         posted = self._record_events()
         self._provider().double_click(1, 1)
-        states = [q.CGEventGetIntegerField(e, q.kCGMouseEventClickState) for e in posted[1:]]
+        states = [q.CGEventGetIntegerValueField(e, q.kCGMouseEventClickState) for e in posted[1:]]
         self.assertEqual(states, [1, 1, 2, 2])
 
     # --- system queries that need no permission ------------------------------------

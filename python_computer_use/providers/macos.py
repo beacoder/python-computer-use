@@ -748,7 +748,7 @@ def _post_mouse(p: Point, event_type: int, button: int, click_state: int = 0) ->
     if event is None:
         raise ProviderError("CGEventCreateMouseEvent returned None")
     if click_state:
-        Quartz.CGEventSetIntegerField(event, Quartz.kCGMouseEventClickState, click_state)
+        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, click_state)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
