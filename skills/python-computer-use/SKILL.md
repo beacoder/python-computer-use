@@ -17,8 +17,8 @@ Prefer element actions (refs or locators) when the accessibility tree exposes th
 - Observe only when you need UI information; reuse refs while
   their snapshot is valid. Re-observe when the UI changes or a
   ref goes stale.
-- Plan the sequence before acting. Batch every sequence you can
-  plan; use `act` when a step's outcome decides the next one.
+- Plan the sequence before acting. Batch known sequences and
+  independent steps; use `act` when a step's outcome decides the next one.
 - `ok: true` means the action ran and its built-in check (if any) passed, not that the task succeeded. Check outcomes that matter.
 - On failure, read the error and the current state before retrying.
 
