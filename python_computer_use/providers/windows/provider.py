@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import functools
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -28,8 +29,10 @@ from python_computer_use.providers._common import (
     ancestor_pids,
     capture_screenshot,
     drag_points,
+    input_already_sent,
     locate_result,
     process_name,
+    send_in_order,
     type_lines,
     uses_messages,
 )
@@ -111,6 +114,22 @@ from python_computer_use.providers.windows._win32 import (
 # (Notepad ~100 nodes, Excel a few thousand) while capping worst-case cost.
 _LOCATE_MAX_ELEMENTS = 5000
 _LOCATE_MAX_DEPTH = 40
+
+
+def _issue(call: Any, element: Element, method: str, *args: Any) -> None:
+    """Issue a UIA pattern call; raise OutcomeUnknownError if it raises.
+
+    Once issued, the app may have acted on it before the call failed (a
+    COMError from a busy or modal-blocked app, a timeout): it is never
+    retried or degraded, and the caller must observe first.
+    """
+    try:
+        call(*args)
+    except Exception as exc:
+        raise OutcomeUnknownError(
+            f"{method} on {element.role}/{element.name!r} raised "
+            f"{type(exc).__name__}: {exc}; it may have taken effect"
+        ) from exc
 
 
 class WindowsProvider(SharedProvider):
@@ -767,13 +786,7 @@ class WindowsProvider(SharedProvider):
         # Act: once issued, never fall back; it may have taken effect.
         if chosen is not None:
             pattern, method = chosen
-            try:
-                getattr(pattern, method)()
-            except Exception as exc:
-                raise OutcomeUnknownError(
-                    f"{method} on {element.role}/{element.name!r} raised "
-                    f"{type(exc).__name__}: {exc}; it may have taken effect"
-                ) from exc
+            _issue(getattr(pattern, method), element, method)
             return
         # No actionable pattern: click the LIVE rect's center, scrolled into view.
         with contextlib.suppress(Exception):
@@ -808,7 +821,8 @@ class WindowsProvider(SharedProvider):
         # support the pattern, so check the pointer itself, not just None.
         if val is None or not val:
             raise ProviderError(f"Element {element.name!r} does not support ValuePattern")
-        val.QueryInterface(uia.mod.IUIAutomationValuePattern).SetValue(value)
+        pattern = val.QueryInterface(uia.mod.IUIAutomationValuePattern)
+        _issue(pattern.SetValue, element, "SetValue", value)
 
     def get_value(self, element: Element) -> str:
         uia = self._get_uia()
@@ -836,11 +850,13 @@ class WindowsProvider(SharedProvider):
 
     def toggle(self, element: Element) -> None:
         uia, pat = self._pattern_node(element, UIA_TOGGLE, "TogglePattern")
-        pat.QueryInterface(uia.mod.IUIAutomationTogglePattern).Toggle()
+        _issue(pat.QueryInterface(uia.mod.IUIAutomationTogglePattern).Toggle, element, "Toggle")
 
     def select(self, element: Element) -> None:
         uia, pat = self._pattern_node(element, UIA_SELECTION_ITEM, "SelectionItemPattern")
-        pat.QueryInterface(uia.mod.IUIAutomationSelectionItemPattern).Select()
+        _issue(
+            pat.QueryInterface(uia.mod.IUIAutomationSelectionItemPattern).Select, element, "Select"
+        )
 
     def scroll_into_view(self, element: Element) -> None:
         try:
@@ -876,11 +892,17 @@ class WindowsProvider(SharedProvider):
 
     def expand(self, element: Element) -> None:
         uia, pat = self._pattern_node(element, UIA_EXPAND_COLLAPSE, "ExpandCollapsePattern")
-        pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Expand()
+        _issue(
+            pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Expand, element, "Expand"
+        )
 
     def collapse(self, element: Element) -> None:
         uia, pat = self._pattern_node(element, UIA_EXPAND_COLLAPSE, "ExpandCollapsePattern")
-        pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Collapse()
+        _issue(
+            pat.QueryInterface(uia.mod.IUIAutomationExpandCollapsePattern).Collapse,
+            element,
+            "Collapse",
+        )
 
     # --- Vision ------------------------------------------------------------
 
@@ -934,10 +956,15 @@ class WindowsProvider(SharedProvider):
             ox, oy = _client_origin(hwnd)
             lparam = pack_point(x - ox, y - oy)
             _post(hwnd, WM_MOUSEMOVE, 0, lparam)
-            _post(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
-            _post(hwnd, WM_LBUTTONUP, 0, lparam)
-            _post(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, lparam)
-            _post(hwnd, WM_LBUTTONUP, 0, lparam)
+            send_in_order(
+                functools.partial(_post, hwnd, msg, wparam, lparam)
+                for msg, wparam in (
+                    (WM_LBUTTONDOWN, MK_LBUTTON),
+                    (WM_LBUTTONUP, 0),
+                    (WM_LBUTTONDBLCLK, MK_LBUTTON),
+                    (WM_LBUTTONUP, 0),
+                )
+            )
             return
         _input_click(Point(x, y), "left", count=2)
 
@@ -949,16 +976,17 @@ class WindowsProvider(SharedProvider):
             return
         down, up = MOUSE_BUTTONS[button]
         _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(start)), _mouse_input(down)])
-        try:
-            time.sleep(0.05)
-            for p in drag_points(start, end):
-                _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(p))])
-                time.sleep(0.01)
-        except Exception:
-            with contextlib.suppress(Exception):
-                _send([_mouse_input(up)])
-            raise
-        _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(end)), _mouse_input(up)])
+        with input_already_sent():
+            try:
+                time.sleep(0.05)
+                for p in drag_points(start, end):
+                    _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(p))])
+                    time.sleep(0.01)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    _send([_mouse_input(up)])
+                raise
+            _send([_mouse_input(MOUSEEVENTF_ABSMOVE, *_to_absolute(end)), _mouse_input(up)])
 
     def _post_drag(self, hwnd: int, start: Point, end: Point, button: str) -> None:
         pdown, pup, mk = POSTED_BUTTONS[button]
@@ -968,16 +996,17 @@ class WindowsProvider(SharedProvider):
         try:
             _post(hwnd, WM_MOUSEMOVE, 0, pack_point(sx, sy))
             _post(hwnd, pdown, mk, pack_point(sx, sy))
-            time.sleep(0.05)
-            # Capped: one move per pixel made long drags take seconds.
-            steps = min(max(abs(ex - sx), abs(ey - sy)), DRAG_MAX_STEPS)
-            for i in range(1, steps + 1):
-                ix = sx + (ex - sx) * i // steps
-                iy = sy + (ey - sy) * i // steps
-                _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ix, iy))
-                time.sleep(0.01)
-            _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ex, ey))
-            _post(hwnd, pup, 0, pack_point(ex, ey))
+            with input_already_sent():
+                time.sleep(0.05)
+                # Capped: one move per pixel made long drags take seconds.
+                steps = min(max(abs(ex - sx), abs(ey - sy)), DRAG_MAX_STEPS)
+                for i in range(1, steps + 1):
+                    ix = sx + (ex - sx) * i // steps
+                    iy = sy + (ey - sy) * i // steps
+                    _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ix, iy))
+                    time.sleep(0.01)
+                _post(hwnd, WM_MOUSEMOVE, mk, pack_point(ex, ey))
+                _post(hwnd, pup, 0, pack_point(ex, ey))
         except ProviderError:
             # A partial drag leaves the button "pressed" in the app: release it.
             with contextlib.suppress(Exception):
@@ -999,8 +1028,9 @@ class WindowsProvider(SharedProvider):
                     for unit in utf16_units(ch):
                         inputs.append(_unicode_input(unit, up=False))
                         inputs.append(_unicode_input(unit, up=True))
-            for i in range(0, len(inputs), 50):
-                _send(inputs[i : i + 50])
+            send_in_order(
+                functools.partial(_send, inputs[i : i + 50]) for i in range(0, len(inputs), 50)
+            )
 
         return type_lines(
             text, press_enter=press_enter, type_line=type_line, focused_control=self.focused_control

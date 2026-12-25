@@ -31,6 +31,7 @@ from python_computer_use.core.types import (
 from python_computer_use.providers.base import (
     DesktopProvider,
     ElementNotFoundError,
+    OutcomeUnknownError,
     ProviderError,
     ProviderUnavailableError,
     StaleRefError,
@@ -151,6 +152,8 @@ class FakeProvider(DesktopProvider):
         self.drop_chk_on_toggle = False
         # when True, get_value raises ProviderError (readback failure)
         self.fail_get_value = False
+        # when True, click_element raises OutcomeUnknownError (action may have run)
+        self.fail_click_outcome_unknown = False
         # when True, type_text moves focus from w1 to w2
         self.switch_focus_on_type = False
         # number of capture_tree calls (for capture-reuse assertions)
@@ -328,6 +331,8 @@ class FakeProvider(DesktopProvider):
 
     def click_element(self, element):
         self.calls.append(("click_element", element.identity))
+        if self.fail_click_outcome_unknown:
+            raise OutcomeUnknownError("click_element raised; it may have taken effect")
         if self.click_clears_focus:
             self.focused = None
         elif self.click_focus_override is not None:
@@ -1703,6 +1708,187 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(result["results"]), 3)
         self.assertEqual(result["results"][2]["status"], "skipped")
         self.assertEqual(result["results"][2]["reason"], "previous_step_failed")
+
+    def test_batch_has_side_effects_and_recovery_hint(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "set_value", "ref": ref, "value": "ok"},
+                {"action": "click_element", "ref": "bad_ref"},
+                {"action": "get_value", "ref": ref},
+            ],
+            on_error="stop",
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("recovery_hint", result)
+        self.assertIn("side effects", result["recovery_hint"])
+        self.assertIn("do NOT blindly replay", result["recovery_hint"])
+        self.assertTrue(result["results"][0]["has_side_effects"])
+        self.assertFalse(result["results"][1]["has_side_effects"])
+        self.assertFalse(result["results"][2]["has_side_effects"])
+
+    def test_batch_no_recovery_hint_on_success(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch([{"action": "set_value", "ref": ref, "value": "ok"}])
+        self.assertEqual(result["status"], "success")
+        self.assertNotIn("recovery_hint", result)
+
+    def test_batch_recovery_hint_verification_failed(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [{"action": "set_value", "ref": ref, "value": "x", "verify": "value", "expected": "y"}],
+        )
+        self.assertEqual(result["status"], "failed")
+        hint = result["recovery_hint"]
+        self.assertIn("failed verification", hint)
+        self.assertIn("do not re-run it", hint)
+        self.assertNotIn("safe to retry", hint)
+
+    def test_batch_has_side_effects_on_read_only_actions(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "get_value", "ref": ref},
+                {"action": "screenshot"},
+            ]
+        )
+        self.assertEqual(result["status"], "success")
+        self.assertFalse(result["results"][0]["has_side_effects"])
+        self.assertFalse(result["results"][1]["has_side_effects"])
+
+    def test_batch_outcome_unknown_counts_as_side_effect(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        self.desktop.provider.fail_click_outcome_unknown = True
+        result = notepad.batch(
+            [
+                {"action": "click_element", "ref": ref},
+                {"action": "get_value", "ref": ref},
+            ]
+        )
+        self.assertEqual(result["status"], "failed")
+        step = result["results"][0]
+        self.assertEqual(step["error_code"], "outcome_unknown")
+        self.assertFalse(step["action_ok"])
+        # The action may have taken effect, so it must count as a side effect.
+        self.assertTrue(step["has_side_effects"])
+        hint = result["recovery_hint"]
+        self.assertIn("step 0 failed (outcome_unknown): it may have taken effect", hint)
+        self.assertIn("do NOT blindly replay", hint)
+        # The failed step is uncertain, not completed.
+        self.assertNotIn("completed and cannot be undone", hint)
+
+    def test_batch_optional_outcome_unknown_still_warns(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        self.desktop.provider.fail_click_outcome_unknown = True
+        result = notepad.batch([{"action": "click_element", "ref": ref, "optional": True}])
+        # optional_failed does not fail the batch, but the unknown outcome must
+        # still be reported: the click may have been delivered.
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["results"][0]["status"], "optional_failed")
+        self.assertIn("recovery_hint", result)
+        hint = result["recovery_hint"]
+        self.assertIn("outcome is unknown", hint)
+        self.assertIn("step(s) 0 may have taken effect", hint)
+        self.assertNotIn("failure", hint)
+
+    def test_batch_outcome_unknown_after_another_failure(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        self.desktop.provider.fail_click_outcome_unknown = True
+        result = notepad.batch(
+            [
+                {"action": "get_value", "ref": "bad_ref"},
+                {"action": "click_element", "ref": ref},
+            ],
+            on_error="continue",
+        )
+        self.assertEqual(result["status"], "failed")
+        # The first failure is the stale ref, but the later click may have been
+        # delivered: resuming from step 0 would replay it.
+        self.assertIn("step 0 failed (stale_ref)", result["recovery_hint"])
+        self.assertIn("step(s) 1 may have taken effect", result["recovery_hint"])
+
+    def test_batch_timeout_hint_distinct_from_abort(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        result = notepad.batch(
+            [
+                {"action": "wait_for_stable", "timeout": 0.3, "settle": 0.25},
+                {"action": "set_value", "ref": ref, "value": "x"},
+            ],
+            batch_timeout=0.1,
+        )
+        self.assertEqual(result["status"], "aborted")
+        # A timeout is not a failure: nothing dangerous ran, so the hint must
+        # not read like an on_error='abort' stop.
+        self.assertIn("batch_timeout exceeded", result["recovery_hint"])
+        self.assertNotIn("do NOT blindly replay", result["recovery_hint"])
+
+    def test_batch_unknown_outcome_named_once_per_step(self):
+        notepad = self.desktop.connect("Notepad")
+        handle = notepad.find(role="edit", automation_id="15")
+        ref = handle.element.ref
+        self.desktop.provider.fail_click_outcome_unknown = True
+        result = notepad.batch(
+            [
+                {"action": "get_value", "ref": "bad_ref"},
+                {"action": "click_element", "ref": ref},
+            ],
+            on_error="continue",
+        )
+        hint = result["recovery_hint"]
+        # The first failure is named once; the later unknown-outcome step is
+        # named separately so it is not replayed.
+        self.assertEqual(hint.count("step 0"), 1, hint)
+        self.assertIn("step(s) 1 may have taken effect", hint)
+
+    def test_batch_partial_input_counts_as_side_effect(self):
+        notepad = self.desktop.connect("Notepad")
+        provider = self.desktop.provider
+        sent = provider.type_text
+
+        def fail_after_first_line(text):
+            sent(text.split("\n")[0])
+            raise ProviderError("SendInput sent 3/6")
+
+        provider.type_text = fail_after_first_line
+        result = notepad.batch([{"action": "type_text", "text": "hi\nsend"}], focus_policy="ignore")
+        step = result["results"][0]
+        self.assertEqual(step["error_code"], "provider_error")
+        self.assertTrue(step["has_side_effects"])
+        self.assertNotIn("_input_sent", step)
+        self.assertIn("may already have taken effect", result["recovery_hint"])
+        self.assertIn("do NOT blindly replay", result["recovery_hint"])
+
+    def test_batch_input_refused_before_sending_has_no_side_effect(self):
+        notepad = self.desktop.connect("Notepad")
+        self.desktop.provider.w2_active = True
+        result = notepad.batch([{"action": "keypress", "key": "enter"}], focus_policy="require")
+        step = result["results"][0]
+        self.assertEqual(step["error_code"], "not_foreground")
+        self.assertFalse(step["has_side_effects"])
+        self.assertIn("failed (not_foreground) before its action was sent", result["recovery_hint"])
+        self.assertNotIn("do NOT blindly replay", result["recovery_hint"])
+
+    def test_batch_validation_failure_has_recovery_hint(self):
+        notepad = self.desktop.connect("Notepad")
+        result = notepad.batch([{"action": "unknown_action"}])
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("no steps ran", result["recovery_hint"])
 
     def test_batch_abort_on_error(self):
         notepad = self.desktop.connect("Notepad")

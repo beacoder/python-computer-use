@@ -64,6 +64,24 @@ _BATCH_WAIT_ACTIONS = frozenset(
 )
 _BATCH_OBSERVE_ACTIONS = frozenset({"screenshot", "observe"})
 _BATCH_VERIFY_ACTIONS = frozenset({"verify_value", "verify_state", "verify_visible"})
+# Actions that mutate UI state; their effect cannot be undone.
+_BATCH_SIDE_EFFECT_ACTIONS = frozenset(
+    {
+        "click_element",
+        "set_value",
+        "toggle",
+        "select",
+        "expand",
+        "collapse",
+        "type_text",
+        "keypress",
+        "hotkey",
+        "click",
+        "double_click",
+        "right_click",
+        "drag",
+    }
+)
 _BATCH_ALL_ACTIONS = (
     _BATCH_ELEMENT_ACTIONS
     | _BATCH_INPUT_ACTIONS
@@ -349,6 +367,113 @@ def validate_steps(steps: list[dict]) -> list[str]:
     return errors
 
 
+# Returned with validation errors: nothing ran, so a corrected batch is safe to send.
+VALIDATION_RECOVERY_HINT = "no steps ran: fix validation_errors and resend the batch."
+
+
+# Error codes raised before an action reaches the app (lookup, focus and
+# argument checks, waits); other errors may come from the action itself.
+_NOT_DISPATCHED_CODES = frozenset(
+    {
+        "stale_ref",
+        "ambiguous",
+        "search_cap",
+        "not_found",
+        "unknown_window",
+        "disabled",
+        "not_foreground",
+        "invalid_argument",
+        "timeout",
+    }
+)
+
+
+def _uncertain(result: dict) -> bool:
+    """A step that did not succeed but may still have changed the UI."""
+    return bool(result.get("has_side_effects")) and result["status"] != "success"
+
+
+def needs_recovery_hint(results: list[dict], status: str) -> bool:
+    """A hint is due when the batch did not succeed or a step's effect is uncertain."""
+    return status != "success" or any(_uncertain(r) for r in results)
+
+
+def _step_desc(result: dict) -> str:
+    if result.get("id") is not None:
+        return f"step {result['step']} (id={result['id']!r})"
+    return f"step {result['step']}"
+
+
+def _recovery_hint(results: list[dict], status: str) -> str:
+    """What ran, what did not, and what must not be replayed."""
+    failed_steps = [r for r in results if r["status"] in ("failed", "verification_failed")]
+    first = failed_steps[0] if failed_steps else None
+    uncertain = [r for r in results if _uncertain(r)]
+    completed_effects = [
+        r for r in results if r.get("has_side_effects") and r["status"] == "success"
+    ]
+    skipped_steps = [r for r in results if r["status"] == "skipped"]
+
+    if status == "aborted":
+        timed_out = any(r.get("reason") == "batch_timeout" for r in results)
+        parts: list[str] = [
+            "batch_timeout exceeded, so the remaining steps were not run"
+            if timed_out
+            else "batch was aborted"
+        ]
+    elif status == "failed":
+        parts = ["batch failed"]
+    else:
+        # A successful batch whose optional step may still have changed the UI
+        # (needs_recovery_hint asks for no other success hint).
+        parts = ["batch succeeded, but a step's outcome is unknown"]
+
+    if first is not None:
+        desc = _step_desc(first)
+        code = first.get("error_code") or "error"
+        if first["status"] == "verification_failed":
+            parts.append(
+                f"{desc} failed verification: the action ran but the expected state"
+                " was not reached, so do not re-run it before observing"
+            )
+        elif code == "outcome_unknown":
+            parts.append(
+                f"{desc} failed (outcome_unknown): it may have taken effect,"
+                " so observe before retrying it"
+            )
+        elif first.get("has_side_effects"):
+            parts.append(
+                f"{desc} failed ({code}), but its action may already have taken effect,"
+                " so observe before retrying it"
+            )
+        elif code in _NOT_DISPATCHED_CODES:
+            parts.append(f"{desc} failed ({code}) before its action was sent")
+        else:
+            parts.append(f"{desc} failed ({code})")
+
+    # Reported separately from the first failure: such a step may be later in
+    # the batch, and resuming from the first failure would replay it.
+    others = [r for r in uncertain if r is not first]
+    if others:
+        steps = ", ".join(str(r["step"]) for r in others)
+        parts.append(f"step(s) {steps} may have taken effect: observe before retrying")
+
+    if completed_effects:
+        parts.append(
+            f"{len(completed_effects)} step(s) with side effects completed and cannot be undone"
+        )
+    if completed_effects or uncertain:
+        parts.append(
+            "re-observe the current state before resuming, and do NOT blindly replay"
+            " steps with has_side_effects (send/submit/delete/purchase)"
+        )
+
+    if skipped_steps:
+        parts.append(f"{len(skipped_steps)} step(s) were not run (skipped)")
+
+    return "; ".join(parts) + "."
+
+
 def validate_options(
     on_error: str,
     step_timeout: float,
@@ -491,11 +616,20 @@ def run_batch(
     - ``completed_steps``: steps that were executed (including failures)
     - ``failed_steps``: count of failed steps
     - ``results``: per-step result dicts
+    - ``recovery_hint``: present when status is not ``success`` (including
+      validation failures), or when a step that did not succeed may still
+      have changed the UI; names the first failure, the steps whose effect
+      is uncertain, how many side-effecting steps completed, and warns not
+      to blindly replay non-idempotent actions
 
     Each result dict has:
     - ``step``: index, ``id``: step id if provided, ``action``: action name
     - ``status``: success, failed, verification_failed, skipped
     - ``action_ok``: whether the action itself succeeded
+    - ``has_side_effects``: True when a mutating action (click, type,
+      set_value, ...) was dispatched, raised ``outcome_unknown``, or was raw
+      input that failed after sending began; the step may have changed UI
+      state even if it or the batch failed
     - ``verification``: ``{"performed": bool, "passed": bool}`` if verify
       was requested or auto_verify produced a check
     - ``delivered_to``: for input actions, the window that has focus
@@ -533,6 +667,7 @@ def run_batch(
             "failed_steps": 0,
             "results": [],
             "validation_errors": errors,
+            "recovery_hint": VALIDATION_RECOVERY_HINT,
         }
 
     ctx: dict = {
@@ -608,6 +743,7 @@ def run_batch(
                         "action": step.get("action", ""),
                         "status": "skipped",
                         "reason": skip_reason,
+                        "has_side_effects": False,
                     }
                 )
                 continue
@@ -621,6 +757,7 @@ def run_batch(
                         "status": "skipped",
                         "reason": "batch_timeout",
                         "error": f"batch_timeout ({batch_timeout}s) exceeded",
+                        "has_side_effects": False,
                     }
                 )
                 aborted = True
@@ -635,6 +772,7 @@ def run_batch(
                     "action": step.get("action", "") if isinstance(step, dict) else "",
                     "status": "failed",
                     "action_ok": False,
+                    "has_side_effects": False,
                     "error": sub_error,
                     "error_code": "invalid_argument",
                 }
@@ -672,13 +810,16 @@ def run_batch(
             status = "failed"
         else:
             status = "success"
-        return {
+        batch_result = {
             "status": status,
             "total_steps": len(steps),
             "completed_steps": completed - skipped,
             "failed_steps": failed,
             "results": results,
         }
+        if needs_recovery_hint(results, status):
+            batch_result["recovery_hint"] = _recovery_hint(results, status)
+        return batch_result
     finally:
         for sid in ctx["pinned"]:
             window._state.unpin(sid)
@@ -894,10 +1035,12 @@ class _BatchRun:
             "action": action,
             "status": "failed",
             "action_ok": False,
+            "has_side_effects": False,
         }
         try:
             self._run_batch_action(action, step, result, ctx)
             result["action_ok"] = True
+            result["has_side_effects"] = action in _BATCH_SIDE_EFFECT_ACTIONS
             # A wait step whose condition timed out is a failure, not a
             # success: the booleans below are False exactly when the
             # condition was not met, and treating that as "success" hides
@@ -955,7 +1098,18 @@ class _BatchRun:
         except Exception as exc:
             result["error"] = str(exc)
             result["error_code"] = error_code(exc)
+            # outcome_unknown means the action was issued and may have taken
+            # effect. Raw input is not classified that finely (a type_text can
+            # fail on line 2 after line 1 and its Enter landed), so any failure
+            # after sending began counts, except argument errors. This errs
+            # toward caution: an unknown key name also fails here, unsent.
+            maybe_delivered = result["error_code"] == "outcome_unknown" or (
+                result.get("_input_sent") and result["error_code"] != "invalid_argument"
+            )
+            if maybe_delivered:
+                result["has_side_effects"] = action in _BATCH_SIDE_EFFECT_ACTIONS
         result.pop("_handle", None)
+        result.pop("_input_sent", None)
         result["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
         return result
 
@@ -1021,6 +1175,9 @@ class _BatchRun:
                     result["auto_activated"] = True
             result["delivered_to"] = desktop.focus_snapshot()
             method = step.get("method", "input")
+            # From here on input may reach the app: a later failure can leave
+            # it partly delivered (a typed line and its Enter, a pressed key).
+            result["_input_sent"] = True
             if action == "type_text":
                 verification = desktop.type_text_with_readback(step["text"])
                 result["verification"] = verification

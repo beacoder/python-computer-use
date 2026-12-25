@@ -155,7 +155,10 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   `error_code`. CLI exit codes: 1 check failed/timeout, 2 bad arguments,
   3 not found, 4 other, 130 interrupted.
   `OutcomeUnknownError` (`outcome_unknown`): a pattern action raised after
-  being issued; never retried or degraded, the caller must observe first.
+  being issued (Windows: `_issue` wraps every pattern call), or raw input
+  failed after part of it was sent (partial SendInput; `_common`'s
+  `send_in_order` / `input_already_sent` for multi-send sequences); never
+  retried or degraded, the caller must observe first.
 - **Tool descriptions** are short contracts; usage guidance lives in
   `_TOOL_INSTRUCTIONS` and SKILL.md.
 - **Window listings** serialize the `WindowInfo` already returned; re-reading
@@ -173,6 +176,14 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   over `step_timeout` that succeeded only gets a `warning`. Value types are
   checked up front (`_STEP_VALUE_CHECKS`); steps not run come back `skipped`
   with a `reason`. `focus_policy`: activate (default) / require / ignore.
+- **Batch side effects**: every step result carries `has_side_effects`,
+  true when a mutating action (`_BATCH_SIDE_EFFECT_ACTIONS`) was dispatched,
+  raised `outcome_unknown`, or was raw input that failed after sending
+  began (`_input_sent`; argument errors excluded), so it may have changed
+  the UI. A failed, aborted or invalid batch, or one where a non-successful
+  step has side effects (`needs_recovery_hint`), also carries
+  `recovery_hint`: the first failure, the uncertain steps, and how many
+  side-effecting steps completed. Never replay those blindly.
 - **MCP payloads**: compact JSON, empty element fields dropped (`_slim`);
   dict payloads and batch steps carry `elapsed_ms` (`@_timed`).
 - **CI** runs lint and pyright on `windows-latest`; tests, the wheel smoke

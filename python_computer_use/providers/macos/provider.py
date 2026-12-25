@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import time
+from collections.abc import Callable
 from typing import Any
 
 from python_computer_use.core.keys import parse_chord
@@ -24,7 +26,9 @@ from python_computer_use.providers._common import (
     ancestor_pids,
     capture_screenshot,
     drag_points,
+    input_already_sent,
     locate_result,
+    send_in_order,
     type_lines,
 )
 from python_computer_use.providers.base import (
@@ -751,16 +755,19 @@ class MacOSProvider(SharedProvider):
         cg_button, down, up, _dragged = _mouse_events(button)
         _post_mouse(p, Quartz.kCGEventMouseMoved, cg_button)
         _post_mouse(p, down, cg_button, click_state=1)
-        _post_mouse(p, up, cg_button, click_state=1)
+        with input_already_sent():
+            _post_mouse(p, up, cg_button, click_state=1)
 
     def double_click(self, x: int, y: int, *, method: str = "input") -> None:
         _check_method(method)
         p = Point(x, y)
         _post_mouse(p, Quartz.kCGEventMouseMoved, Quartz.kCGMouseButtonLeft)
         # clickState=2 is what makes AppKit report a double-click.
-        for state in (1, 2):
-            _post_mouse(p, Quartz.kCGEventLeftMouseDown, Quartz.kCGMouseButtonLeft, state)
-            _post_mouse(p, Quartz.kCGEventLeftMouseUp, Quartz.kCGMouseButtonLeft, state)
+        send_in_order(
+            functools.partial(_post_mouse, p, event, Quartz.kCGMouseButtonLeft, state)
+            for state in (1, 2)
+            for event in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp)
+        )
 
     def drag(
         self, start: Point, end: Point, *, button: str = "left", method: str = "input"
@@ -769,29 +776,36 @@ class MacOSProvider(SharedProvider):
         cg_button, down, up, dragged = _mouse_events(button)
         _post_mouse(start, Quartz.kCGEventMouseMoved, cg_button)
         _post_mouse(start, down, cg_button, click_state=1)
-        time.sleep(0.05)
-        try:
-            for p in drag_points(start, end):
-                _post_mouse(p, dragged, cg_button)
-                time.sleep(0.01)
-        except Exception:
+        with input_already_sent():
+            time.sleep(0.05)
+            try:
+                for p in drag_points(start, end):
+                    _post_mouse(p, dragged, cg_button)
+                    time.sleep(0.01)
+            except Exception:
+                _post_mouse(end, up, cg_button)
+                raise
+            _post_mouse(end, dragged, cg_button)
             _post_mouse(end, up, cg_button)
-            raise
-        _post_mouse(end, dragged, cg_button)
-        _post_mouse(end, up, cg_button)
 
     def type_text(self, text: str) -> str:
+        def key(code: int) -> list[Callable[[], None]]:
+            return [
+                functools.partial(_post_key, code, True),
+                functools.partial(_post_key, code, False),
+            ]
+
         def press_enter() -> None:
-            _post_key(_MAC_KEY_CODES["enter"], True)
-            _post_key(_MAC_KEY_CODES["enter"], False)
+            send_in_order(key(_MAC_KEY_CODES["enter"]))
 
         def type_line(line: str) -> None:
+            sends: list[Callable[[], None]] = []
             for ch in line:
                 if ch == "\t":
-                    _post_key(_MAC_KEY_CODES["tab"], True)
-                    _post_key(_MAC_KEY_CODES["tab"], False)
+                    sends += key(_MAC_KEY_CODES["tab"])
                 elif ch != "\r":
-                    _post_text(ch)
+                    sends.append(functools.partial(_post_text, ch))
+            send_in_order(sends)
 
         return type_lines(
             text, press_enter=press_enter, type_line=type_line, focused_control=self.focused_control
@@ -807,20 +821,33 @@ class MacOSProvider(SharedProvider):
         # event carries the flags of the modifiers held at that moment.
         held = 0
         pressed: list[tuple[int, int]] = []
+        posted = False  # a failure after this leaves the chord partly sent
+
+        def post(code: int, down: bool, flags: int) -> None:
+            nonlocal posted
+            _post_key(code, down, flags)
+            posted = True
+
         try:
-            for name in mods:
-                code, flag = _MODIFIERS[name]
-                held |= flag
-                _post_key(code, True, held)
-                pressed.append((code, flag))
-            for code in codes:
-                extra = _KEY_EXTRA_FLAGS.get(code, 0)
-                _post_key(code, True, held | extra)
-                _post_key(code, False, held | extra)
-        finally:
-            for code, flag in reversed(pressed):
-                held &= ~flag
-                _post_key(code, False, held)
+            try:
+                for name in mods:
+                    code, flag = _MODIFIERS[name]
+                    held |= flag
+                    post(code, True, held)
+                    pressed.append((code, flag))
+                for code in codes:
+                    extra = _KEY_EXTRA_FLAGS.get(code, 0)
+                    post(code, True, held | extra)
+                    post(code, False, held | extra)
+            finally:
+                for code, flag in reversed(pressed):
+                    held &= ~flag
+                    post(code, False, held)
+        except ProviderError:
+            if not posted:
+                raise
+            with input_already_sent():
+                raise
 
     def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0, method: str = "input") -> None:
         _check_method(method)

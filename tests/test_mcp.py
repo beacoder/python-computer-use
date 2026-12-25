@@ -228,6 +228,7 @@ class McpServerTests(unittest.TestCase):
                 self.assertEqual(payload["status"], "failed", payload)
                 self.assertEqual(len(payload["validation_errors"]), 1, payload)
                 self.assertIn(message, payload["validation_errors"][0])
+                self.assertIn("no steps ran", payload["recovery_hint"])
         self.assertEqual(provider.calls, [])
 
     def test_batch_image_errors_are_listed_with_the_other_validation_errors(self):
@@ -365,6 +366,27 @@ class McpServerTests(unittest.TestCase):
             .text
         )
         self.assertEqual(result["results"][0]["error_code"], "stale_ref")
+
+    def test_batch_reports_side_effects_and_recovery_hint(self):
+        notepad = self.desktop.connect("Notepad")
+        ref = notepad.find(role="edit", automation_id="15").element.ref
+        result = json.loads(
+            self._call(
+                "batch",
+                window_id="w1",
+                steps=[
+                    {"action": "set_value", "ref": ref, "value": "x"},
+                    {"action": "click_element", "ref": "e999"},
+                ],
+                verify_focus=False,
+            )
+            .content[0]
+            .text
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["results"][0]["has_side_effects"])
+        self.assertFalse(result["results"][1]["has_side_effects"])
+        self.assertIn("do NOT blindly replay", result["recovery_hint"])
 
     def test_cancelled_call_frees_the_worker(self):
         import time

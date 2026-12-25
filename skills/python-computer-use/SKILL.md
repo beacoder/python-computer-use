@@ -154,10 +154,10 @@ JSON array:
   (image block after the JSON, step has `image_index` and the same `image`
   metadata as `observe`). Avoid `observe`
   steps on large trees.
-- **On failure** (`status` `failed` / `aborted`): the first step whose
-  `status` isn't `success` has the `error`. Earlier steps already ran:
-  re-observe and resume from the failed step; never re-run a send,
-  submit or delete.
+- **On failure** (`status` `failed` / `aborted`): read `recovery_hint`,
+  then re-observe and resume. A step with `has_side_effects: true` may
+  have changed the UI, even if it failed: confirm its effect before
+  running it again, and never re-run a send, submit or delete.
 
 ### wait / verify
 

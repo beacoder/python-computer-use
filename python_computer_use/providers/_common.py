@@ -8,12 +8,13 @@ locating, typing or screenshot encoding lands on both platforms at once.
 from __future__ import annotations
 
 import abc
+import contextlib
 import io
 import os
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from PIL import Image
@@ -23,6 +24,7 @@ from python_computer_use.providers.base import (
     AmbiguousElementError,
     DesktopProvider,
     ElementNotFoundError,
+    OutcomeUnknownError,
     ProviderError,
     SearchCapError,
 )
@@ -103,6 +105,43 @@ def drag_points(start: Point, end: Point) -> list[Point]:
     ]
 
 
+def _partly_sent(exc: ProviderError) -> OutcomeUnknownError:
+    return OutcomeUnknownError(f"input stopped after part of it was sent: {exc}")
+
+
+@contextlib.contextmanager
+def input_already_sent() -> Iterator[None]:
+    """Wrap input that follows events already sent (a button or key down).
+
+    A ``ProviderError`` inside means part of the input reached the app, so it
+    is re-raised as ``outcome_unknown``.
+    """
+    try:
+        yield
+    except OutcomeUnknownError:
+        raise
+    except ProviderError as exc:
+        raise _partly_sent(exc) from exc
+
+
+def send_in_order(sends: Iterable[Callable[[], None]]) -> None:
+    """Run input sends in order; a failure after one went out is ``outcome_unknown``.
+
+    The earlier events already reached the app (typed text, an Enter, a key
+    still down), so the caller must observe instead of sending it all again.
+    """
+    done = False
+    for send in sends:
+        try:
+            send()
+        except ProviderError:
+            if not done:
+                raise
+            with input_already_sent():
+                raise
+        done = True
+
+
 def type_lines(
     text: str,
     *,
@@ -125,21 +164,30 @@ def type_lines(
     lines = normalize_newlines(text).split("\n")
     typed: list[str] = []
     lagging = False  # the value never caught up once: stop waiting for it
-    for index, line in enumerate(lines):
-        if index:
-            press_enter()
-            time.sleep(TYPE_LINE_DELAY_S)
-            if line.lstrip().startswith(("-", "*", "+")) or re.match(
-                r"\d{1,3}[.)]\s", line.lstrip()
-            ):
-                current_line = settled_last_line(
-                    focused_control, typed[-1], retries=0 if lagging else 4
-                )
-                lagging = lagging or (current_line or "").rstrip() == typed[-1].rstrip()
-                if current_line is not None:
-                    line = strip_auto_list_marker(line, current_line)
-        typed.append(line)
-        type_line(line)
+    sent = False  # a failure after this is partial input, not a clean refusal
+    try:
+        for index, line in enumerate(lines):
+            if index:
+                press_enter()
+                sent = True
+                time.sleep(TYPE_LINE_DELAY_S)
+                if line.lstrip().startswith(("-", "*", "+")) or re.match(
+                    r"\d{1,3}[.)]\s", line.lstrip()
+                ):
+                    current_line = settled_last_line(
+                        focused_control, typed[-1], retries=0 if lagging else 4
+                    )
+                    lagging = lagging or (current_line or "").rstrip() == typed[-1].rstrip()
+                    if current_line is not None:
+                        line = strip_auto_list_marker(line, current_line)
+            typed.append(line)
+            type_line(line)
+            sent = sent or bool(line)
+    except ProviderError:
+        if not sent:
+            raise
+        with input_already_sent():
+            raise
     return "\n".join(typed)
 
 

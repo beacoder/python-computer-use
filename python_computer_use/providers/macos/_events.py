@@ -68,10 +68,15 @@ def _post_text(ch: str, flags: int = 0) -> None:
     # The length is in UTF-16 units: an emoji above U+FFFF is a surrogate pair,
     # and len(ch) == 1 would send only its first half.
     length = len(utf16_units(ch))
+    # Both events are built before either is posted, so a failure cannot
+    # leave the key down.
+    events = []
     for down in (True, False):
         event = Quartz.CGEventCreateKeyboardEvent(None, 0, down)
         if event is None:
             raise ProviderError("CGEventCreateKeyboardEvent returned None")
         Quartz.CGEventKeyboardSetUnicodeString(event, length, ch)
         Quartz.CGEventSetFlags(event, flags)
+        events.append(event)
+    for event in events:
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)

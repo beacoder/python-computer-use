@@ -9,12 +9,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import functools
 from typing import Any
 
 from python_computer_use.core.keys import EXTENDED_VKS
 from python_computer_use.core.monitors import input_axis, pack_point
 from python_computer_use.core.types import Monitor, Point, Rect
-from python_computer_use.providers.base import ProviderError
+from python_computer_use.providers._common import send_in_order
+from python_computer_use.providers.base import OutcomeUnknownError, ProviderError
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
@@ -194,7 +196,9 @@ def _send(inputs: list[_INPUT]) -> None:
     arr = (_INPUT * n)(*inputs)
     sent = user32.SendInput(n, ctypes.byref(arr), ctypes.sizeof(_INPUT))
     if sent != n:
-        raise ProviderError(f"SendInput sent {sent}/{n} (error {ctypes.get_last_error()})")  # type: ignore[attr-defined]
+        msg = f"SendInput sent {sent}/{n} (error {ctypes.get_last_error()})"  # type: ignore[attr-defined]
+        # Some events already reached the app (a key or button may be down).
+        raise OutcomeUnknownError(msg) if sent else ProviderError(msg)
 
 
 def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
@@ -492,8 +496,8 @@ def _post_click(hwnd: int, x: int, y: int, button: str) -> None:
     lparam = pack_point(lx, ly)
     pdown, pup, mk = POSTED_BUTTONS[button]
     _post(hwnd, WM_MOUSEMOVE, 0, lparam)
-    _post(hwnd, pdown, mk, lparam)
-    _post(hwnd, pup, 0, lparam)
+    # Once the button-down is queued, a rejected button-up is a partial click.
+    send_in_order(functools.partial(_post, hwnd, m, w, lparam) for m, w in ((pdown, mk), (pup, 0)))
 
 
 GA_ROOT = 2

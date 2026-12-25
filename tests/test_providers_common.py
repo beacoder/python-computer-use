@@ -16,6 +16,7 @@ from python_computer_use.core.types import Element, Point, Rect, TreeCapture, Wi
 from python_computer_use.providers.base import (
     AmbiguousElementError,
     ElementNotFoundError,
+    OutcomeUnknownError,
     ProviderError,
     SearchCapError,
 )
@@ -188,6 +189,54 @@ class TypeLinesTests(unittest.TestCase):
     def test_marker_kept_without_a_readable_value(self) -> None:
         typed, _events = self._type("1. one\n2. two")
         self.assertEqual(typed, "1. one\n2. two")
+
+    def _failing(self, fail_on: str):
+        events: list[str] = []
+
+        def type_line(line: str) -> None:
+            if line == fail_on:
+                raise ProviderError("SendInput sent 0/4")
+            events.append(line)
+
+        with patch("time.sleep"):
+            common.type_lines(
+                "a\nb",
+                press_enter=lambda: events.append("<enter>"),
+                type_line=type_line,
+                focused_control=lambda: None,
+            )
+
+    def test_failure_before_anything_was_sent_stays_a_provider_error(self) -> None:
+        with self.assertRaises(ProviderError) as ctx:
+            self._failing("a")
+        self.assertNotIsInstance(ctx.exception, OutcomeUnknownError)
+
+    def test_failure_after_a_line_was_sent_is_outcome_unknown(self) -> None:
+        with self.assertRaises(OutcomeUnknownError):
+            self._failing("b")
+
+
+class SendInOrderTests(unittest.TestCase):
+    def _fail(self) -> None:
+        raise ProviderError("boom")
+
+    def test_first_send_failing_is_a_provider_error(self) -> None:
+        with self.assertRaises(ProviderError) as ctx:
+            common.send_in_order([self._fail, lambda: None])
+        self.assertNotIsInstance(ctx.exception, OutcomeUnknownError)
+
+    def test_later_send_failing_is_outcome_unknown(self) -> None:
+        sent: list[int] = []
+        with self.assertRaises(OutcomeUnknownError):
+            common.send_in_order([lambda: sent.append(1), self._fail])
+        self.assertEqual(sent, [1])
+
+    def test_outcome_unknown_passes_through(self) -> None:
+        def unknown() -> None:
+            raise OutcomeUnknownError("partial")
+
+        with self.assertRaises(OutcomeUnknownError):
+            common.send_in_order([unknown])
 
 
 class ScreenshotTests(unittest.TestCase):

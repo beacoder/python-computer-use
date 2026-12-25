@@ -859,6 +859,53 @@ class MacOSProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             self.provider.type_text("a")
 
+    def test_failure_after_the_first_event_is_outcome_unknown(self) -> None:
+        from python_computer_use.providers.base import OutcomeUnknownError
+
+        real = self.quartz.CGEventCreateKeyboardEvent.side_effect
+        # Fail on the first event built after one was posted: "a" (down+up)
+        # went out before "b"; ctrl went down before "s".
+        for name, run, ok_events in (
+            ("type_text", lambda: self.provider.type_text("ab"), 2),
+            ("press_key", lambda: self.provider.press_key("ctrl+s"), 1),
+        ):
+            calls = {"n": 0}
+
+            def fail_late(*args: Any, calls=calls, ok_events=ok_events) -> Any:
+                calls["n"] += 1
+                return None if calls["n"] > ok_events else real(*args)
+
+            with self.subTest(name):
+                self.quartz.CGEventCreateKeyboardEvent.side_effect = fail_late
+                with self.assertRaises(OutcomeUnknownError):
+                    run()
+        self.quartz.CGEventCreateKeyboardEvent.side_effect = real
+
+    def test_text_event_that_cannot_be_built_posts_nothing(self) -> None:
+        from python_computer_use.providers.base import OutcomeUnknownError
+
+        real = self.quartz.CGEventCreateKeyboardEvent.side_effect
+        calls = {"n": 0}
+
+        def up_fails(*args: Any) -> Any:
+            calls["n"] += 1
+            return None if calls["n"] == 2 else real(*args)
+
+        self.quartz.CGEventCreateKeyboardEvent.side_effect = up_fails
+        with self.assertRaises(ProviderError) as ctx:
+            self.provider.type_text("a")
+        self.assertNotIsInstance(ctx.exception, OutcomeUnknownError)
+        self.quartz.CGEventPost.assert_not_called()
+
+    def test_failure_on_the_first_event_stays_a_provider_error(self) -> None:
+        from python_computer_use.providers.base import OutcomeUnknownError
+
+        self.quartz.CGEventCreateKeyboardEvent.side_effect = None
+        self.quartz.CGEventCreateKeyboardEvent.return_value = None
+        with self.assertRaises(ProviderError) as ctx:
+            self.provider.press_key("ctrl+s")
+        self.assertNotIsInstance(ctx.exception, OutcomeUnknownError)
+
     def test_find_excludes_zero_size_unless_offscreen_requested(self) -> None:
         self._tree(1)
         m = self.macos

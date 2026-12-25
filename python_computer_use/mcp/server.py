@@ -16,7 +16,11 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
-from python_computer_use.core.batch import validate_options, validate_steps
+from python_computer_use.core.batch import (
+    VALIDATION_RECOVERY_HINT,
+    validate_options,
+    validate_steps,
+)
 from python_computer_use.core.desktop import (
     DEEP_MAX_DEPTH,
     DEEP_MAX_ELEMENTS,
@@ -375,6 +379,12 @@ _TOOL_INSTRUCTIONS = {
 **When NOT to use `batch`:**
 - To explore an unfamiliar UI → observe first, then batch only when you
   know the full sequence.
+
+**Recovery on failure:**
+- Read `recovery_hint`, then re-observe and resume. A step with
+  `has_side_effects: true` may have changed the UI, even if it failed:
+  confirm its effect before running it again, and never re-run a send,
+  submit or delete.
 """,
     "wait": """\
 **When to use `wait`:**
@@ -886,7 +896,7 @@ def build_server() -> MCPServer:
             "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason.\n"
             "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. verify_focus=false is the same as ignore.\n"
             "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
-            "Returns per-step status, action_ok, verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe."
+            "Returns per-step status, action_ok, has_side_effects (true when a mutating action was dispatched or may have taken effect), verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe. On failure, recovery_hint names the first failure and warns which side-effecting steps already ran."
         ),
         annotations=_WR,
     )
@@ -927,6 +937,7 @@ def build_server() -> MCPServer:
                     "failed_steps": 0,
                     "results": [],
                     "validation_errors": [*image_errors.values(), *others],
+                    "recovery_hint": VALIDATION_RECOVERY_HINT,
                 }
             )
         result = window.batch(
