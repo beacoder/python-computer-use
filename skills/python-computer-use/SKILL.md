@@ -157,7 +157,7 @@ JSON array:
 - **On failure** (`status` `failed` / `aborted`): read `recovery_hint`,
   then re-observe and resume. A step with `has_side_effects: true` may
   have changed the UI, even if it failed: confirm its effect before
-  running it again, and never re-run a send, submit or delete.
+  running it again, and never blindly re-run a send, submit or delete.
 
 ### wait / verify
 
