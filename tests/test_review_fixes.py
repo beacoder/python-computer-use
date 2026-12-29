@@ -72,7 +72,7 @@ class ParentRefTests(unittest.TestCase):
                     "parent_ref": self.group_b,
                 }
             ],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertEqual(result["status"], "success", result)
         self.assertEqual(self.provider.clicked, [5])
@@ -80,7 +80,7 @@ class ParentRefTests(unittest.TestCase):
     def test_batch_without_parent_ref_is_ambiguous(self):
         result = self.window.batch(
             [{"action": "click_element", "locator": {"role": "button", "name": "OK"}}],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertNotEqual(result["status"], "success")
         self.assertEqual(self.provider.clicked, [])
@@ -95,7 +95,7 @@ class ParentRefTests(unittest.TestCase):
                     "parent_ref": "$tb",
                 },
             ],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertEqual(result["status"], "success", result)
         self.assertEqual(self.provider.clicked, [5])
@@ -263,7 +263,7 @@ class ScopedChildrenTests(unittest.TestCase):
                     "parent_ref": self.group_b,
                 }
             ],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertEqual(result["status"], "success", result)
         self.assertEqual(self.provider.clicked, [5])

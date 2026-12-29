@@ -1456,7 +1456,7 @@ class CoreTests(unittest.TestCase):
         excel = self.desktop.connect("Excel")
         result = excel.batch(
             [{"action": "type_text", "text": "hi"}],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertEqual(result["status"], "success")
         # Not enforced, but still reported: the input went to Notepad.
@@ -1954,7 +1954,7 @@ class CoreTests(unittest.TestCase):
                 {"action": "click_element", "locator": {}},
                 {"action": "click_element", "locator": {"label": "Save"}},
             ],
-            verify_focus=False,
+            focus_policy="ignore",
         )
         self.assertEqual(result["completed_steps"], 0)
         errors = result["validation_errors"]
@@ -2161,7 +2161,7 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(OperationCancelled):
             excel.wait_for_active(timeout=5, interval=0.01)
         with self.assertRaises(OperationCancelled):
-            excel.batch([{"action": "wait_for_active", "timeout": 5}], verify_focus=False)
+            excel.batch([{"action": "wait_for_active", "timeout": 5}], focus_policy="ignore")
         self.desktop.cancel_event = None
         self.assertFalse(excel.wait_for_active(timeout=0.02, interval=0.01))
 

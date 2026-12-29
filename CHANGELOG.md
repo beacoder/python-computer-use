@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- **Removed the batch option `verify_focus`** (library and MCP): use
+  `focus_policy` (`verify_focus=False` was `focus_policy="ignore"`,
+  `True` was the default `"activate"`). `Window.batch` now defaults
+  `focus_policy` to `"activate"` and rejects `None`; MCP still accepts
+  null. The batch `verify_focus` step, which checks control focus, is
+  unaffected.
+
+### Added
+
+- **Batch `when` guard**: `{"exists": locator, "timeout"}` or `"$name"`;
+  an unmet guard skips the step (`condition_not_met`). Steps using a
+  `$name` from a skipped or `optional_failed` step are skipped
+  (`capture_unavailable`).
+- **Batch `scroll_until` step** for virtualized lists.
+- **Batch `verify_focus` step**: keyboard focus is on the target control.
+
+### Fixed
+
+- A batch step that captures with `as` but does not succeed (for example
+  a failed `verify`) no longer leaves its capture usable.
+- Failed `verify_*` steps carry `error_code` when the target couldn't be
+  read, and their `recovery_hint` says checks change nothing.
+
 ## 0.0.1.0
 
 ### Breaking changes

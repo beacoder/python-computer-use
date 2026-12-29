@@ -896,7 +896,7 @@ def build_server() -> MCPServer:
             "- Mouse steps take coordinate_space='image' + image_id like act; the step result reports desktop_coordinates. The image must come from an earlier call, not a screenshot step in this batch.\n"
             "- 'verify': value|state (with expected) or visible on element steps, wait_for_element and scroll_until; focus on click_element only. A wait that times out fails the step.\n"
             "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason. Hitting batch_timeout gives status aborted.\n"
-            "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. This checks the window, not the focused control (use a verify_focus step). The verify_focus option is a legacy alias: false = ignore.\n"
+            "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. This checks the window, not the focused control (use a verify_focus step).\n"
             "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s: soft limits; waits are cut to the time left and later steps are skipped, but a running action is not interrupted. step_timeout also caps each step's own timeout (waits, scroll_until): raise it for longer waits.\n"
             "Returns per-step status, action_ok, has_side_effects (true when a mutating action was dispatched or may have taken effect), verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe. On failure, recovery_hint names the first failure and warns which side-effecting steps already ran."
         ),
@@ -910,7 +910,6 @@ def build_server() -> MCPServer:
         steps: list[dict[str, Any]] | str,
         on_error: OnError = "stop",
         auto_verify: bool = False,
-        verify_focus: bool = True,
         focus_policy: FocusPolicy | None = None,
         capture_reuse: bool = True,
         step_timeout: float = 10.0,
@@ -921,6 +920,7 @@ def build_server() -> MCPServer:
             {"max_width": _DEFAULT_MAX_WIDTH, **s} if s.get("action") == "screenshot" else s
             for s in _parse_steps(steps)
         ]
+        focus_policy = focus_policy or "activate"  # null = the default
         window = _window(window_id)
         parsed, converted, image_errors = _convert_image_steps(parsed)
         if image_errors:
@@ -946,7 +946,6 @@ def build_server() -> MCPServer:
             parsed,
             on_error=on_error,
             auto_verify=auto_verify,
-            verify_focus=verify_focus,
             focus_policy=focus_policy,
             capture_reuse=capture_reuse,
             step_timeout=step_timeout,

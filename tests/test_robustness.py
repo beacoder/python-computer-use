@@ -367,7 +367,7 @@ class BatchImprovementTests(unittest.TestCase):
         provider = DeepProvider()
         window = Desktop(provider).connect("Notepad")
         result = window.batch(
-            [{"action": "get_value", "locator": {"automation_id": "deep"}}], verify_focus=False
+            [{"action": "get_value", "locator": {"automation_id": "deep"}}], focus_policy="ignore"
         )
         self.assertEqual(result["status"], "success", result)
         self.assertIn(DEEP_MAX_ELEMENTS, [k.get("max_elements") for k in provider.capture_kwargs])
@@ -701,7 +701,7 @@ class BatchContractTests(unittest.TestCase):
         )
 
     def test_bool_options_must_be_bools(self):
-        for option in ("auto_verify", "verify_focus", "capture_reuse"):
+        for option in ("auto_verify", "capture_reuse"):
             with self.subTest(option=option), self.assertRaises(ValueError) as raised:
                 self.excel.batch([], **{option: "false"})  # type: ignore[arg-type]
             self.assertIn(f"{option} must be true or false", str(raised.exception))

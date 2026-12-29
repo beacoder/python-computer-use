@@ -360,7 +360,7 @@ class McpServerTests(unittest.TestCase):
                 "batch",
                 window_id="w2",
                 steps=[{"action": "click_element", "ref": "e999"}],
-                verify_focus=False,
+                focus_policy="ignore",
             )
             .content[0]
             .text
@@ -378,7 +378,7 @@ class McpServerTests(unittest.TestCase):
                     {"action": "set_value", "ref": ref, "value": "x"},
                     {"action": "click_element", "ref": "e999"},
                 ],
-                verify_focus=False,
+                focus_policy="ignore",
             )
             .content[0]
             .text

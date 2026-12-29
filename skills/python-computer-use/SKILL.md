@@ -172,8 +172,7 @@ JSON array:
   there. `focus_policy="require"` fails without activating (don't steal
   focus); `"ignore"` skips the check. `delivered_to` names the receiving
   window and control. This checks the window, not the focused control
-  (that is the `verify_focus` step). The `verify_focus=false` option is
-  a legacy alias of `focus_policy="ignore"`.
+  (that is the `verify_focus` step).
 - **Image coordinates.** Mouse steps take `coordinate_space: "image"` +
   `image_id` like `act`. The image must come from an earlier call, not a
   `screenshot` step in the same batch.

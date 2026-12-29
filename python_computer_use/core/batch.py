@@ -564,10 +564,9 @@ def validate_options(
     step_timeout: float,
     batch_timeout: float,
     auto_wait: float,
-    focus_policy: str | None,
+    focus_policy: str,
     *,
     auto_verify: bool = False,
-    verify_focus: bool = True,
     capture_reuse: bool = True,
 ) -> None:
     """Raise ValueError for an invalid batch-level option (checked before the steps)."""
@@ -575,7 +574,6 @@ def validate_options(
         raise ValueError(f"on_error must be one of {sorted(_VALID_ON_ERROR)}, got {on_error!r}")
     for name, val in (
         ("auto_verify", auto_verify),
-        ("verify_focus", verify_focus),
         ("capture_reuse", capture_reuse),
     ):
         if not isinstance(val, bool):
@@ -587,7 +585,7 @@ def validate_options(
         raise ValueError(f"batch_timeout must be a finite number > 0, got {batch_timeout}")
     if not _is_num(auto_wait) or auto_wait < 0:
         raise ValueError(f"auto_wait must be a finite number >= 0, got {auto_wait}")
-    if focus_policy is not None and focus_policy not in FOCUS_POLICIES:
+    if focus_policy not in FOCUS_POLICIES:
         raise ValueError(
             f"focus_policy must be one of {list(FOCUS_POLICIES)}, got {focus_policy!r}"
         )
@@ -599,8 +597,7 @@ def run_batch(
     *,
     on_error: str = "stop",
     auto_verify: bool = False,
-    verify_focus: bool = True,
-    focus_policy: str | None = None,
+    focus_policy: str = "activate",
     capture_reuse: bool = True,
     step_timeout: float = 10.0,
     batch_timeout: float = 60.0,
@@ -640,13 +637,11 @@ def run_batch(
         ``verify`` run the same deterministic readback verification as
         the ``act`` tool (set_value readback, toggle state change, ...)
         and the step becomes ``verification_failed`` on mismatch.
-      - ``verify_focus``: legacy alias of ``focus_policy`` (True =
-        ``"activate"``, False = ``"ignore"``); unrelated to the
-        ``verify_focus`` step, which checks control focus.
       - ``focus_policy``: input steps (and scroll_until) need this window
         in front, since raw input goes to whatever has focus.
         ``"activate"`` activates it once if needed, ``"require"`` fails
-        instead, ``"ignore"`` skips the check. Overrides ``verify_focus``.
+        instead, ``"ignore"`` skips the check. It checks the window, not
+        the focused control (that is the ``verify_focus`` step).
       - ``capture_reuse``: when True (default), steps resolve against one
         captured tree instead of walking it per step; a miss retries with
         a fresh capture. Safe: providers re-locate the live control
@@ -750,11 +745,8 @@ def run_batch(
         auto_wait,
         focus_policy,
         auto_verify=auto_verify,
-        verify_focus=verify_focus,
         capture_reuse=capture_reuse,
     )
-    if focus_policy is None:
-        focus_policy = "activate" if verify_focus else "ignore"
     errors = validate_steps(steps)
     if errors:
         return {

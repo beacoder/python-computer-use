@@ -794,6 +794,47 @@ class VerifyFocusTests(unittest.TestCase):
                 )
 
 
+class VerifyFocusOptionRemovedTests(unittest.TestCase):
+    def test_library_rejects_the_option(self):
+        _, excel = _setup(FakeProvider())
+        with self.assertRaises(TypeError):
+            excel.batch([{"action": "keypress", "key": "a"}], verify_focus=False)
+
+    def test_mcp_schema_no_longer_has_it(self):
+        import asyncio
+
+        from python_computer_use.mcp import server as mcp_server
+
+        tools = {t.name: t for t in asyncio.run(mcp_server.build_server().list_tools())}
+        props = tools["batch"].input_schema["properties"]
+        self.assertNotIn("verify_focus", props)
+
+    def test_mcp_null_focus_policy_means_activate(self):
+        import asyncio
+
+        from python_computer_use.mcp import server as mcp_server
+
+        provider, _ = _setup(FakeProvider())
+        provider.w2_active = False
+        provider.activate_succeeds_after = 1
+        saved, mcp_server._desktop = mcp_server._desktop, Desktop(provider)
+        try:
+            result = asyncio.run(
+                mcp_server.build_server().call_tool(
+                    "batch",
+                    {
+                        "window_id": "w2",
+                        "steps": [{"action": "keypress", "key": "a"}],
+                        "focus_policy": None,
+                    },
+                )
+            )
+        finally:
+            mcp_server._desktop = saved
+        self.assertIn(("activate", "w2"), provider.calls)
+        self.assertEqual(json.loads(result.content[0].text)["status"], "success")
+
+
 class McpGuardTests(unittest.TestCase):
     def test_batch_tool_reports_guard_skips(self):
         import asyncio
