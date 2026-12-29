@@ -328,6 +328,37 @@ class WhenGuardTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["status"], "optional_failed")
         self.assertEqual(result["results"][1]["reason"], "capture_unavailable")
 
+    def test_capture_from_a_failed_check_is_dropped(self):
+        step = {
+            "action": "click_element",
+            "locator": {"name": "Save"},
+            "as": "s",
+            "verify": "state",
+            "expected": "checked",
+        }
+        follow = [
+            {"action": "click_element", "ref": "$s"},
+            {"action": "click_element", "locator": {"name": "Undo"}, "when": "$s"},
+        ]
+        result = self.excel.batch([{**step, "optional": True}, *follow])
+        self.assertEqual(
+            [(r["status"], r.get("reason")) for r in result["results"]],
+            [
+                ("optional_failed", None),
+                ("skipped", "capture_unavailable"),
+                ("skipped", "condition_not_met"),
+            ],
+        )
+        self.assertNotIn("captured", result["results"][0])
+        self.assertEqual(len(self.clicks()), 1)  # Save is not clicked twice
+
+        self.provider.calls.clear()
+        result = self.excel.batch([step, *follow], on_error="continue")
+        second = result["results"][1]
+        self.assertEqual(second["status"], "failed")
+        self.assertIn("unknown capture '$s'", second["error"])
+        self.assertEqual(len(self.clicks()), 1)
+
     def test_dollar_name_guard_runs_when_captured(self):
         self.provider.show_late_btn = True
         result = self.excel.batch(
@@ -694,6 +725,73 @@ class ScrollUntilTests(unittest.TestCase):
                     result["validation_errors"],
                 )
         self.assertEqual(self.scrolls(), [])
+
+
+class VerifyFocusTests(unittest.TestCase):
+    TITLE = {"automation_id": "edtTitle"}
+
+    def setUp(self):
+        self.provider, self.excel = _setup(FakeProvider())
+
+    def typed(self):
+        return [c for c in self.provider.calls if c[0] == "type_text"]
+
+    def test_passes_when_focus_is_on_the_field(self):
+        result = self.excel.batch(
+            [
+                {"action": "click_element", "locator": self.TITLE, "as": "t"},
+                {"action": "verify_focus", "ref": "$t"},
+                {"action": "verify_focus", "locator": self.TITLE},
+                {"action": "type_text", "text": "Q3"},
+            ]
+        )
+        self.assertEqual(result["status"], "success", result)
+        self.assertTrue(result["results"][1]["verified"])
+        self.assertFalse(result["results"][1]["has_side_effects"])
+        self.assertEqual(self.typed(), [("type_text", "Q3")])
+
+    def test_wrong_focus_stops_the_batch_before_typing(self):
+        self.provider.focused = {"role": "button", "name": "Send", "automation_id": "send"}
+        result = self.excel.batch(
+            [
+                {"action": "verify_focus", "locator": self.TITLE},
+                {"action": "type_text", "text": "Q3"},
+            ]
+        )
+        step = result["results"][0]
+        self.assertEqual(step["status"], "verification_failed", result)
+        self.assertFalse(step["verified"])
+        self.assertIn("Send", str(step["actual"]))
+        self.assertEqual(result["results"][1]["reason"], "previous_step_failed")
+        self.assertEqual(self.typed(), [])
+        self.assertIn("step 0 check failed; checks change nothing", result["recovery_hint"])
+
+    def test_unreadable_target_reports_its_error_code(self):
+        ref = self.excel.find(automation_id="edtTitle").element.ref
+        self.provider.tree["w2"] = [
+            e for e in self.provider.tree["w2"] if e.automation_id != "edtTitle"
+        ]
+        result = self.excel.batch([{"action": "verify_focus", "ref": ref}])
+        self.assertEqual(result["results"][0]["error_code"], "stale_ref", result)
+        self.assertIn("check failed (stale_ref)", result["recovery_hint"])
+
+    def test_unknown_focus_fails(self):
+        self.provider.focused = None  # the provider cannot tell
+        result = self.excel.batch([{"action": "verify_focus", "locator": self.TITLE}])
+        self.assertEqual(result["results"][0]["status"], "verification_failed", result)
+
+    def test_validation(self):
+        for extra, message in [
+            ({}, "requires 'ref' or 'locator'"),
+            ({"locator": self.TITLE, "expected": "x"}, "unknown key 'expected'"),
+            ({"locator": self.TITLE, "verify": "focus"}, "'verify' is not supported"),
+        ]:
+            with self.subTest(extra=extra):
+                result = self.excel.batch([{"action": "verify_focus", **extra}])
+                self.assertTrue(
+                    any(message in e for e in result["validation_errors"]),
+                    result["validation_errors"],
+                )
 
 
 class McpGuardTests(unittest.TestCase):

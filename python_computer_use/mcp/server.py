@@ -886,7 +886,7 @@ def build_server() -> MCPServer:
     @server.tool(
         description=(
             "Run known steps in one call. steps = JSON array of {action, ...params}; unknown keys fail validation before anything runs.\n"
-            "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible, scroll_until.\n"
+            "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible/focus, scroll_until.\n"
             "- Element steps take ref or locator {role, name, automation_id} and wait up to auto_wait (5s; per step: timeout) for the target to exist and be enabled; offscreen targets are scrolled into view.\n"
             "- optional: true = a failure is reported as optional_failed and does not stop the batch.\n"
             "- when: {exists: locator, timeout: 0.5} or '$name' runs the step only if the element appears / the capture exists; otherwise it is skipped (reason condition_not_met), not failed. Steps using a '$name' whose step was skipped or optional_failed are skipped (capture_unavailable).\n"
@@ -897,7 +897,7 @@ def build_server() -> MCPServer:
             "- 'verify': value|state|visible|focus checks an element step; a wait that times out fails the step.\n"
             "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason.\n"
             "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. verify_focus=false is the same as ignore.\n"
-            "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s.\n"
+            "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s: soft limits; waits are cut to the time left and later steps are skipped, but a running action is not interrupted.\n"
             "Returns per-step status, action_ok, has_side_effects (true when a mutating action was dispatched or may have taken effect), verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe. On failure, recovery_hint names the first failure and warns which side-effecting steps already ran."
         ),
         annotations=_WR,

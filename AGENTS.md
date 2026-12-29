@@ -111,7 +111,8 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
 - **Click focus check**: `click_element` on an editable target verifies
   focus via optional `focus_contains` (ControlViewWalker parent walk, max
   64 levels); failure → `ok=false`, `None` → unverified. Also batch
-  `verify: "focus"` and MCP `verify check="focus"`.
+  `verify: "focus"`, the batch `verify_focus` step (fails when focus is
+  unknown) and MCP `verify check="focus"`.
 - **UIA control-type ids** (`UIA_CONTROL_TYPE_NAMES`) must match the real
   ones (Edit 50004, ListItem 50007, Text 50020, Document 50030); a shift
   renames every role. MCP `find` defaults to 20/3000, deeper than `tree`.

@@ -68,7 +68,9 @@ _BATCH_WAIT_ACTIONS = frozenset(
     }
 )
 _BATCH_OBSERVE_ACTIONS = frozenset({"screenshot", "observe"})
-_BATCH_VERIFY_ACTIONS = frozenset({"verify_value", "verify_state", "verify_visible"})
+_BATCH_VERIFY_ACTIONS = frozenset(
+    {"verify_value", "verify_state", "verify_visible", "verify_focus"}
+)
 # View-only: scrolls until a locator matches.
 _BATCH_SEARCH_ACTIONS = frozenset({"scroll_until"})
 # Steps bounded by their own timeout (no step_timeout warning).
@@ -173,6 +175,7 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "verify_value": _EL_KEYS | {"expected"},
     "verify_state": _EL_KEYS | {"state"},
     "verify_visible": _EL_KEYS,
+    "verify_focus": _EL_KEYS,
     "scroll_until": frozenset(
         {"locator", "container", "dx", "dy", "max_scrolls", "settle", "timeout", "method"}
         | {"max_depth", "max_elements"}
@@ -501,7 +504,10 @@ def _recovery_hint(results: list[dict], status: str) -> str:
     if first is not None:
         desc = _step_desc(first)
         code = first.get("error_code") or "error"
-        if first["status"] == "verification_failed":
+        if first["status"] == "verification_failed" and first["action"] in _BATCH_VERIFY_ACTIONS:
+            why = f" ({first['error_code']})" if first.get("error_code") else ""
+            parts.append(f"{desc} check failed{why}; checks change nothing")
+        elif first["status"] == "verification_failed":
             parts.append(
                 f"{desc} failed verification: the action ran but the expected state"
                 " was not reached, so do not re-run it before observing"
@@ -679,7 +685,8 @@ def run_batch(
     **Verify actions**:
     verify_value (``ref``, ``expected``),
     verify_state (``ref``, ``state``),
-    verify_visible (``ref``)
+    verify_visible (``ref``),
+    verify_focus (``ref``: keyboard focus is on it or a descendant)
 
     **Search actions**:
     scroll_until (``locator``; optional ``container`` ref, ``dx``, ``dy``
@@ -933,8 +940,13 @@ def run_batch(
                 and result["status"] in ("failed", "verification_failed")
             ):
                 result["status"] = "optional_failed"
-                if step.get("as") and step["as"] not in ctx["captured"]:
-                    absent[step["as"]] = i
+            as_name = step.get("as") if isinstance(step, dict) else None
+            if as_name and result["status"] != "success":
+                # Captured before a failed check: later steps must not use it.
+                ctx["captured"].pop(as_name, None)
+                result.pop("captured", None)
+                if result["status"] == "optional_failed":
+                    absent[as_name] = i  # dependents are skipped, not failed
             results.append(result)
             if result["status"] not in ("success", "optional_failed"):
                 failed += 1
@@ -1651,7 +1663,10 @@ class _BatchRun:
             handle = self._resolve_batch_ref(step, action, ctx)
             result["_handle"] = handle
             kind = action.removeprefix("verify_")
-            seen = self.w.check(handle, kind, step.get("expected" if kind == "value" else "state"))
+            expected = {"value": step.get("expected"), "state": step.get("state")}.get(kind)
+            seen = self.w.check(handle, kind, expected)
             result["verified"] = seen["verified"]
             if "actual" in seen:
                 result["actual"] = seen["actual"]
+            if "error_code" in seen:  # the target could not be read (e.g. stale_ref)
+                result["error_code"] = seen["error_code"]

@@ -115,9 +115,9 @@ JSON array:
 
 - **Steps.** Every `act` action, `wait_for_element` / `_hidden` /
   `_enabled` / `_state` / `_state_change` / `_value` / `_stable` /
-  `_active`, `verify_value` / `_state` / `_visible`, `screenshot`,
-  `observe`, `scroll_until`. Unknown step keys fail validation, so
-  nothing runs.
+  `_active`, `verify_value` / `_state` / `_visible` / `_focus`,
+  `screenshot`, `observe`, `scroll_until`. Unknown step keys fail
+  validation, so nothing runs.
 - **Targeting.** `ref`, or a `locator` (`role` / `name` /
   `automation_id`, exact and unique) resolved when the step runs.
   Locators need no prior `observe` and keep working after re-renders.
@@ -130,11 +130,12 @@ JSON array:
   `click_element` + a wait for its effect. `type_text` steps read back
   like `act`. A failed check stops the batch before later steps run on
   the wrong state. `auto_verify: true` gives every element action the
-  `act` check.
+  `act` check. Before `type_text` after focus moved by keyboard (`tab`,
+  a dialog's default field), add `verify_focus` on the field you expect.
 - **Step options.**
   - `verify` on element actions, `wait_for_element` and `scroll_until`:
     `value` / `state` / `visible`, with the value or state name in
-    `expected`.
+    `expected`; `focus` on `click_element`.
   - `timeout` / `interval` on waits; `settle` on `wait_for_stable`.
   - `id`: echoed in the result.
   - `optional: true`: a failure becomes `optional_failed` and the batch
@@ -159,6 +160,9 @@ JSON array:
   screenshot.
 - **Batch options.**
   - `step_timeout` (10s), `batch_timeout` (60s; raise for long batches).
+    Both are soft: waits are cut to the time left and later steps are
+    skipped (`batch_timeout`), but a running action is not interrupted,
+    so a batch can run somewhat past the limit.
   - `on_error`: `stop` (default), `abort` (status `aborted`), or
     `continue` (only for independent steps). Steps not run come back
     `skipped` with a `reason`.
