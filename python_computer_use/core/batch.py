@@ -616,11 +616,14 @@ def run_batch(
       - ``locator``: optional dict with role/name/automation_id to
         resolve an element at execution time instead of using a ref
       - ``id``: optional step identifier echoed in results
-      - ``verify``: optional — verify_value/verify_state/verify_visible/
-        verify_focus after the action and include the result in the
-        output. ``verify: "focus"`` (click_element only) checks that
-        keyboard focus landed on the clicked element or a descendant —
-        the cheap guard against typing into the wrong field.
+      - ``parent_ref``: limit a locator to that element's children
+      - ``timeout``: element steps: how long to wait for the target
+        (default ``auto_wait``); waits: the wait's own timeout
+      - ``verify``: optional check after an element action,
+        wait_for_element or scroll_until: ``value`` / ``state`` (with
+        ``expected``) / ``visible``; ``focus`` on click_element only
+      - ``optional``: a failure becomes ``optional_failed`` and the batch
+        goes on
       - ``as``: optional name (element actions, wait_for_element and
         scroll_until only) — capture the produced element's ref so later
         steps can reference it as ``"$name"``
@@ -629,30 +632,25 @@ def run_batch(
         exists). If unmet, the step is ``skipped`` with ``reason``
         ``condition_not_met``. A step whose ``ref``/``parent_ref``/
         ``container`` names a capture whose step was skipped or
-        ``optional_failed`` is skipped with ``capture_unavailable``.
+        ``optional_failed`` is skipped with ``capture_unavailable``. A
+        guard that can't decide (search errors or cap) fails the step.
 
     Batch-level parameters:
       - ``auto_verify``: when True, element actions without an explicit
         ``verify`` run the same deterministic readback verification as
         the ``act`` tool (set_value readback, toggle state change, ...)
         and the step becomes ``verification_failed`` on mismatch.
-      - ``verify_focus``: when True (default), input actions (type_text,
-        keypress, hotkey, clicks, ...) fail unless this window is the
-        foreground window — SendInput events go to whatever has focus,
-        and a wrong-focus batch silently types into the wrong app.
-      - ``focus_policy``: how input steps treat the foreground check;
-        overrides ``verify_focus`` when given. ``"activate"`` (what
-        ``verify_focus=True`` means) activates the window once if needed,
-        ``"require"`` fails instead of stealing focus, ``"ignore"`` (what
-        ``verify_focus=False`` means) skips the check.
-      - ``capture_reuse``: when True (default), element re-location
-        within the batch reuses one captured tree instead of re-walking
-        the whole UIA tree per step. Safe: provider actions still
-        re-locate the live control by identity+RuntimeId, so a stale
-        cache fails loudly rather than acting on a gone element. When a
-        ref cannot be matched against the cache (element created
-        mid-batch), the resolver automatically retries with a fresh
-        capture. Per-step ``fresh_capture`` is implied by ``$name`` refs.
+      - ``verify_focus``: legacy alias of ``focus_policy`` (True =
+        ``"activate"``, False = ``"ignore"``); unrelated to the
+        ``verify_focus`` step, which checks control focus.
+      - ``focus_policy``: input steps (and scroll_until) need this window
+        in front, since raw input goes to whatever has focus.
+        ``"activate"`` activates it once if needed, ``"require"`` fails
+        instead, ``"ignore"`` skips the check. Overrides ``verify_focus``.
+      - ``capture_reuse``: when True (default), steps resolve against one
+        captured tree instead of walking it per step; a miss retries with
+        a fresh capture. Safe: providers re-locate the live control
+        before acting.
 
     Supported action categories:
 
@@ -690,9 +688,10 @@ def run_batch(
 
     **Search actions**:
     scroll_until (``locator``; optional ``container`` ref, ``dx``, ``dy``
-    (default -3, down; 0 when only ``dx`` is given), ``max_scrolls`` (20), ``settle`` (0.2s),
-    ``timeout`` (10s)) — scrolls until the locator matches; returns
-    ``element`` and ``scrolls``, ``end_reached`` when the list stopped moving
+    (-3 = down; 0 when only ``dx`` is given), ``max_scrolls`` (20),
+    ``settle`` (0.2s), ``timeout`` (10s)): scrolls until the locator
+    matches; returns ``element`` and ``scrolls``; ``end_reached`` when
+    the list stopped moving
 
     ``on_error`` controls what happens when a step fails:
     - ``stop`` (default): stop executing; overall status ``failed``
@@ -723,7 +722,8 @@ def run_batch(
 
     Each result dict has:
     - ``step``: index, ``id``: step id if provided, ``action``: action name
-    - ``status``: success, failed, verification_failed, skipped
+    - ``status``: success, failed, verification_failed, optional_failed,
+      skipped (with ``reason``)
     - ``action_ok``: whether the action itself succeeded
     - ``has_side_effects``: True when a mutating action (click, type,
       set_value, ...) was dispatched, raised ``outcome_unknown``, or was raw
@@ -733,16 +733,14 @@ def run_batch(
       was requested or auto_verify produced a check
     - ``delivered_to``: for input actions, the window that has focus
     - ``captured``: the ``as`` name, when the step captured a ref
-    - ``error``: error message if failed
+    - ``error`` / ``error_code``: when it failed
     - ``elapsed_ms``: wall time spent on the step, in milliseconds
     - ``value``: for get_value
-    - ``image``: base64 PNG for screenshot
+    - ``image``: base64 image for screenshot
     - ``elements``: for observe
 
-    Wait steps (``wait_for_*``) are marked ``failed`` — and counted in
-    ``failed_steps`` — when their condition is not met within the timeout
-    (e.g. ``active: false``), instead of reporting a "successful" wait
-    that detected nothing.
+    A wait step whose condition isn't met in time is ``failed``
+    (``error_code`` ``timeout``), not a successful wait.
     """
     run = _BatchRun(window)
     validate_options(
@@ -1002,7 +1000,8 @@ class _BatchRun:
                 ref = captured.get(val[1:])
                 if ref is None:
                     return step, (
-                        f"unknown capture {val!r}: no earlier step declared 'as': {val[1:]!r}"
+                        f"unknown capture {val!r}: the step with 'as': {val[1:]!r} did not "
+                        "succeed, so it captured nothing"
                     )
                 if out is step:
                     out = dict(step)

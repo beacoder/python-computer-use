@@ -621,10 +621,10 @@ def build_server() -> MCPServer:
         description=(
             "Inspect the UI. Modes:\n"
             "- tree (default): accessibility tree with snapshot_id and refs; truncated=true means part was not walked (use find). format='outline' = one text line per element (~4x smaller); interactive_only=true hides non-actionable elements.\n"
-            "- find: {snapshot_id, count, truncated, elements} matching role/name/automation_id (exact) across the window; max_elements caps the search (3000), truncated=true means matches may be missing. Roles are UIA types ('edit', 'document', 'button', ...).\n"
+            "- find: {snapshot_id, count, truncated, elements} matching role/name/automation_id (exact) across the window; max_elements caps the search (3000), truncated=true means matches may be missing. Roles are normalized names ('edit', 'document', 'button', ...).\n"
             "- children: direct children of ref. info: stored record of ref.\n"
             "- screenshot (all monitors), screenshot_window, screenshot_region (left/top/width/height): image plus {image: {image_id, width, height, scale, source}}. max_width defaults to 1600 (regions: native); image_format png|jpeg; quality for jpeg.\n"
-            "Coordinates are virtual-desktop physical pixels."
+            "Coordinates: virtual-desktop physical pixels on Windows, points on macOS."
         ),
         annotations=_RO,
     )
@@ -724,8 +724,8 @@ def build_server() -> MCPServer:
     @server.tool(
         description=(
             "One action. ok=true means it was dispatched; verification.performed says whether the effect was also checked (ok=false if that check failed). Raw input other than type_text is not checked: verify or screenshot afterwards.\n"
-            "Element actions (window_id + ref): click_element, set_value (value), get_value, toggle, select, expand, collapse, scroll_into_view. verification = {performed, passed, detail, before, after}.\n"
-            "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y, button).\n"
+            "Element actions (window_id + ref): click_element, set_value (value), get_value, toggle, select, expand, collapse, scroll_into_view. verification = {performed, passed, detail, before, after}; click_element on an editable field checks that focus landed in it.\n"
+            "Input actions: type_text (text; \\n = Enter, \\t = Tab; read back when the field has a value), keypress (key, e.g. 'ctrl+s', 'enter'; macOS: 'cmd+s', win = Command), hotkey (keys list), click/double_click/right_click (x, y, button), scroll (x, y, dx, dy; dy>0 = up), drag (start_x, start_y, end_x, end_y, button).\n"
             "- window_id on input actions: refuse unless that window or its dialog is foreground.\n"
             "- Element actions wait up to timeout (5s) for a disabled target to enable and scroll offscreen targets into view (waited_ms, auto_scrolled).\n"
             "- Responses report delivered_to (focused window and control).\n"
@@ -889,15 +889,15 @@ def build_server() -> MCPServer:
             "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible/focus, scroll_until.\n"
             "- Element steps take ref or locator {role, name, automation_id} and wait up to auto_wait (5s; per step: timeout) for the target to exist and be enabled; offscreen targets are scrolled into view.\n"
             "- optional: true = a failure is reported as optional_failed and does not stop the batch.\n"
-            "- when: {exists: locator, timeout: 0.5} or '$name' runs the step only if the element appears / the capture exists; otherwise it is skipped (reason condition_not_met), not failed. Steps using a '$name' whose step was skipped or optional_failed are skipped (capture_unavailable).\n"
-            "- scroll_until: locator, container (ref; default the window), dy (-3; <0 = down; 0 if only dx is given), dx, max_scrolls (20), settle (0.2s), timeout (10s). Scrolls until the locator matches (for virtualized lists); stops at the list end. Returns element, scrolls; supports 'as'.\n"
-            "- observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
+            "- when: {exists: locator, timeout: 0.5} or '$name' runs the step only if the element appears / the capture exists; otherwise it is skipped (reason condition_not_met), not failed. Steps using a '$name' whose step was skipped or optional_failed are skipped (capture_unavailable). A guard that can't decide (search errors or cap) fails the step.\n"
+            "- scroll_until: locator, container (ref; default the window), dy (-3; <0 = down; 0 if only dx is given), dx, max_scrolls (20), settle (0.2s), timeout (10s). Scrolls until the locator matches (for virtualized lists); fails not_found at the list end (end_reached). Also fails not_found at max_scrolls, timeout at its timeout, search_cap if the search was cut off; max_depth/max_elements set the search budget. Returns element, scrolls; supports 'as'. The view moves even on failure.\n"
+            "- screenshot steps capture the batch window (max_width 1600). observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
             "- 'as': 'name' captures a step's element; later steps use ref '$name'.\n"
             "- Mouse steps take coordinate_space='image' + image_id like act; the step result reports desktop_coordinates. The image must come from an earlier call, not a screenshot step in this batch.\n"
-            "- 'verify': value|state|visible|focus checks an element step; a wait that times out fails the step.\n"
-            "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason.\n"
-            "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. verify_focus=false is the same as ignore.\n"
-            "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s: soft limits; waits are cut to the time left and later steps are skipped, but a running action is not interrupted.\n"
+            "- 'verify': value|state (with expected) or visible on element steps, wait_for_element and scroll_until; focus on click_element only. A wait that times out fails the step.\n"
+            "- on_error: stop (default), continue, abort; steps not run are returned as skipped with a reason. Hitting batch_timeout gives status aborted.\n"
+            "- focus_policy: activate (default; one auto-activate if this window isn't in front), require (fail instead of stealing focus), ignore. This checks the window, not the focused control (use a verify_focus step). The verify_focus option is a legacy alias: false = ignore.\n"
+            "- auto_verify (false): act-style checks on element steps. capture_reuse (true). step_timeout 10s, batch_timeout 60s: soft limits; waits are cut to the time left and later steps are skipped, but a running action is not interrupted. step_timeout also caps each step's own timeout (waits, scroll_until): raise it for longer waits.\n"
             "Returns per-step status, action_ok, has_side_effects (true when a mutating action was dispatched or may have taken effect), verification, delivered_to, elapsed_ms; screenshot steps carry image_index (image blocks follow the JSON) and image metadata like observe. On failure, recovery_hint names the first failure and warns which side-effecting steps already ran."
         ),
         annotations=_WR,

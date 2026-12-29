@@ -77,7 +77,7 @@ view:
 | `toggle` | toggle state changed |
 | `select` / `expand` / `collapse` | element reports selected / expanded / collapsed |
 | `scroll_into_view` | element is no longer offscreen |
-| `click_element` | none (`performed: false`): verify the effect yourself |
+| `click_element` | editable field: focus landed in it; otherwise none (`performed: false`): verify the effect yourself |
 | `get_value` | returns `value` |
 
 Input actions go to the focused window: `type_text`, `keypress`
@@ -140,29 +140,29 @@ JSON array:
   - `id`: echoed in the result.
   - `optional: true`: a failure becomes `optional_failed` and the batch
     goes on.
-  - `when`: run the step only if the condition holds; otherwise it is
-    `skipped` (`condition_not_met`), not failed. Use it for UI that only
-    sometimes appears: `"when": {"exists": {"role": "button", "name":
-    "Replace"}, "timeout": 0.5}` (the default) waits up to 0.5s; the
-    step's own `timeout` is separate. `"when": "$name"` needs that
-    capture. Steps using a `$name` whose step was skipped or
-    `optional_failed` are skipped too (`capture_unavailable`). A guard
-    that can't decide (search errors, `search_cap`) fails the step.
+  - `when`: for UI that only sometimes appears. `{"exists": locator,
+    "timeout": 0.5}` (its own timeout, not the step's) or `"$name"`. If
+    unmet, the step is `skipped` (`condition_not_met`), not failed.
+    Steps using a `$name` from a skipped or `optional_failed` step are
+    skipped too (`capture_unavailable`). A guard that can't decide
+    (search errors, `search_cap`) fails the step.
   - `format: "outline"` / `interactive_only` on `observe`.
 - **Long lists.** `scroll_until` scrolls until `locator` matches, for
   virtualized lists whose far rows don't exist yet:
   `{"action": "scroll_until", "container": "e12", "locator": {"role":
   "listitem", "name": "Invoice 0412"}, "as": "row"}`. `container`: the
-  list's ref (default: the window). `dy` (-3 = down; 0 if only `dx` is
-  given), `max_scrolls` (20), `settle` (0.2s), `timeout` (10s). Fails
-  `not_found` at the list end (`end_reached`); returns `scrolls`. No side
-  effects, but the view has moved even if it fails: take x/y from a fresh
-  screenshot.
+  list's ref (default: the window); `dy` (-3 = down; 0 if only `dx`),
+  `max_scrolls` (20), `settle` (0.2s), `timeout` (10s). At the list end
+  it fails `not_found` (`end_reached`); at `max_scrolls` `not_found`;
+  at its timeout `timeout`; `search_cap` if the search was cut off.
+  The view moves even on failure: take x/y from a fresh screenshot.
 - **Batch options.**
   - `step_timeout` (10s), `batch_timeout` (60s; raise for long batches).
     Both are soft: waits are cut to the time left and later steps are
     skipped (`batch_timeout`), but a running action is not interrupted,
-    so a batch can run somewhat past the limit.
+    so a batch can run somewhat past the limit. `step_timeout` also caps
+    each step's own `timeout`: raise it for waits or `scroll_until`
+    longer than 10s. Hitting `batch_timeout` gives status `aborted`.
   - `on_error`: `stop` (default), `abort` (status `aborted`), or
     `continue` (only for independent steps). Steps not run come back
     `skipped` with a `reason`.
@@ -171,14 +171,15 @@ JSON array:
   the window is activated once, and the step fails if focus still isn't
   there. `focus_policy="require"` fails without activating (don't steal
   focus); `"ignore"` skips the check. `delivered_to` names the receiving
-  window and control.
+  window and control. This checks the window, not the focused control
+  (that is the `verify_focus` step). The `verify_focus=false` option is
+  a legacy alias of `focus_policy="ignore"`.
 - **Image coordinates.** Mouse steps take `coordinate_space: "image"` +
   `image_id` like `act`. The image must come from an earlier call, not a
   `screenshot` step in the same batch.
 - **Finish with what you need next**: a `verify_*` step or `screenshot`
-  (image block after the JSON, step has `image_index` and the same `image`
-  metadata as `observe`). Avoid `observe`
-  steps on large trees.
+  of the batch window (image block after the JSON; the step has `image_index` and the same
+  `image` metadata as `observe`). Avoid `observe` steps on large trees.
 - **On failure** (`status` `failed` / `aborted`): read `recovery_hint`,
   then re-observe and resume. A step with `has_side_effects: true` may
   have changed the UI, even if it failed: confirm its effect before
@@ -194,7 +195,7 @@ JSON array:
   `false` means the condition was not met; on timeout `element` fails
   and `window` returns `error`.
 - `verify` checks once: `value` (`expected`), `state` (`state`),
-  `visible` → `verified`. `false` also when the element is gone:
+  `visible`, `focus` (keyboard focus on `ref` or inside it) → `verified`. `false` also when the element is gone:
   re-observe to tell the two apart.
 
 ## Patterns

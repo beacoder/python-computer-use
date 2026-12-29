@@ -176,7 +176,9 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   targets into view. `optional` failures are `optional_failed`; a step
   over `step_timeout` that succeeded only gets a `warning`. Value types are
   checked up front (`_STEP_VALUE_CHECKS`); steps not run come back `skipped`
-  with a `reason`. `focus_policy`: activate (default) / require / ignore.
+  with a `reason`. `focus_policy`: activate (default) / require / ignore
+  (window-level; the `verify_focus=` option is its legacy alias, unrelated
+  to the control-level `verify_focus` step).
 - **Batch `when` / `scroll_until`**: `when` (`{"exists": locator,
   "timeout"}` or `"$name"`) runs before the step; unmet means `skipped`
   with `condition_not_met`. Unmet must mean absent: search errors or a
