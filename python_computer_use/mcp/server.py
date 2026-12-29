@@ -920,7 +920,8 @@ def build_server() -> MCPServer:
             {"max_width": _DEFAULT_MAX_WIDTH, **s} if s.get("action") == "screenshot" else s
             for s in _parse_steps(steps)
         ]
-        focus_policy = focus_policy or "activate"  # null = the default
+        if focus_policy is None:
+            focus_policy = "activate"
         window = _window(window_id)
         parsed, converted, image_errors = _convert_image_steps(parsed)
         if image_errors:
