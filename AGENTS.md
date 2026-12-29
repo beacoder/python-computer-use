@@ -176,6 +176,17 @@ reports `ctypes.windll`/`WINFUNCTYPE` errors that CI never sees.
   over `step_timeout` that succeeded only gets a `warning`. Value types are
   checked up front (`_STEP_VALUE_CHECKS`); steps not run come back `skipped`
   with a `reason`. `focus_policy`: activate (default) / require / ignore.
+- **Batch `when` / `scroll_until`**: `when` (`{"exists": locator,
+  "timeout"}` or `"$name"`) runs before the step; unmet means `skipped`
+  with `condition_not_met`. Unmet must mean absent: search errors or a
+  capped search fail the step. The guard registers no snapshot. A `$name`
+  (`_CAPTURE_KEYS`) whose step was skipped or `optional_failed` skips its
+  dependents (`capture_unavailable`); `_GUARD_SKIPS` don't count as "not
+  run" in `recovery_hint`. No else/loops on purpose. `scroll_until`
+  wheel-scrolls `container` (default the window) until the locator
+  matches, `max_scrolls`, `timeout`, or the list end (two scrolls with
+  pixels and tree unchanged). It drops the batch capture cache, follows
+  the focus policy and is view-only (not in `_BATCH_SIDE_EFFECT_ACTIONS`).
 - **Batch side effects**: every step result carries `has_side_effects`,
   true when a mutating action (`_BATCH_SIDE_EFFECT_ACTIONS`) was dispatched,
   raised `outcome_unknown`, or was raw input that failed after sending

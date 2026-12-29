@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import math
 import re
@@ -15,10 +16,14 @@ from python_computer_use.core.locator import DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS, 
 from python_computer_use.core.types import MOUSE_METHODS, Element, Point
 from python_computer_use.providers.base import (
     ElementDisabledError,
+    ElementNotFoundError,
     NotForegroundError,
     OperationCancelled,
     ProviderError,
+    SearchCapError,
     StaleRefError,
+    WaitTimeout,
+    WindowNotFoundError,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +69,19 @@ _BATCH_WAIT_ACTIONS = frozenset(
 )
 _BATCH_OBSERVE_ACTIONS = frozenset({"screenshot", "observe"})
 _BATCH_VERIFY_ACTIONS = frozenset({"verify_value", "verify_state", "verify_visible"})
+# View-only: scrolls until a locator matches.
+_BATCH_SEARCH_ACTIONS = frozenset({"scroll_until"})
+# Steps bounded by their own timeout (no step_timeout warning).
+_BATCH_BOUNDED_ACTIONS = _BATCH_WAIT_ACTIONS | _BATCH_SEARCH_ACTIONS
+# Keys that may hold a "$name" capture.
+_CAPTURE_KEYS = ("ref", "parent_ref", "container")
+# 'when' guard: {"exists": locator, "timeout": s}, or "$name".
+_WHEN_KEYS = frozenset({"exists", "timeout"})
+WHEN_DEFAULT_TIMEOUT = 0.5
+# Deliberate skips, not left over by a failure.
+_GUARD_SKIPS = frozenset({"condition_not_met", "capture_unavailable"})
+_SCROLL_UNTIL_DEFAULTS = {"dy": -3, "max_scrolls": 20, "settle": 0.2, "timeout": 10.0}
+_CAPTURE_REF = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 # Actions that mutate UI state; their effect cannot be undone.
 _BATCH_SIDE_EFFECT_ACTIONS = frozenset(
     {
@@ -88,6 +106,7 @@ _BATCH_ALL_ACTIONS = (
     | _BATCH_WAIT_ACTIONS
     | _BATCH_OBSERVE_ACTIONS
     | _BATCH_VERIFY_ACTIONS
+    | _BATCH_SEARCH_ACTIONS
 )
 _BATCH_REQUIRED: dict[str, frozenset[str]] = {
     "set_value": frozenset({"value"}),
@@ -104,6 +123,7 @@ _BATCH_REQUIRED: dict[str, frozenset[str]] = {
     "wait_for_value": frozenset({"expected"}),
     "verify_value": frozenset({"expected"}),
     "verify_state": frozenset({"state"}),
+    "scroll_until": frozenset({"locator"}),
 }
 _BATCH_ELEMENT_WAIT_ACTIONS = frozenset(
     {
@@ -153,6 +173,10 @@ _STEP_KEYS: dict[str, frozenset[str]] = {
     "verify_value": _EL_KEYS | {"expected"},
     "verify_state": _EL_KEYS | {"state"},
     "verify_visible": _EL_KEYS,
+    "scroll_until": frozenset(
+        {"locator", "container", "dx", "dy", "max_scrolls", "settle", "timeout", "method"}
+        | {"max_depth", "max_elements"}
+    ),
 }
 _VALID_VERIFY_TYPES = frozenset({"value", "state", "visible", "focus"})
 _LOCATOR_KEYS = frozenset({"role", "name", "automation_id"})
@@ -203,6 +227,8 @@ _STEP_VALUE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
     "interval": (lambda v: _is_num(v) and v > 0, "a finite number > 0"),
     "max_depth": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
     "max_elements": (lambda v: _is_int(v) and v >= 1, "an integer >= 1"),
+    "max_scrolls": (lambda v: _is_int(v) and 1 <= v <= 200, "an integer from 1 to 200"),
+    "container": (_is_word, "a non-empty string"),
     "max_width": (lambda v: _is_int(v) and v >= 0, "an integer >= 0"),
     "quality": (lambda v: _is_int(v) and 1 <= v <= 100, "an integer from 1 to 100"),
     "image_format": (
@@ -222,7 +248,7 @@ _STEP_VALUE_CHECKS: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 # Steps that produce exactly one element, so their ref can be captured via
 # 'as' and referenced by later steps as "$name".
-_AS_CAPABLE_ACTIONS = _BATCH_ELEMENT_ACTIONS | {"wait_for_element"}
+_AS_CAPABLE_ACTIONS = _BATCH_ELEMENT_ACTIONS | {"wait_for_element", "scroll_until"}
 # Batch wait steps report their condition outcome under these keys; a False
 # value means the condition was NOT met within the timeout, which must mark
 # the step failed instead of returning a silently "successful" wait.
@@ -235,6 +261,58 @@ _WAIT_RESULT_KEYS = (
     "stable",
     "active",
 )
+
+
+def _locator_errors(i: int, label: str, locator: Any) -> list[str]:
+    """Errors for a step's 'locator' or a guard's 'exists'."""
+    if not isinstance(locator, dict):
+        return [
+            f"step {i}: {label} must be an object with role/name/automation_id, "
+            f"got {type(locator).__name__}"
+        ]
+    errors = [
+        f"step {i}: unknown locator key {key!r}; allowed: {sorted(_LOCATOR_KEYS)}"
+        for key in sorted(set(locator) - _LOCATOR_KEYS)
+    ]
+    if not any(locator.get(k) for k in _LOCATOR_KEYS):
+        errors.append(f"step {i}: {label} needs at least one of {sorted(_LOCATOR_KEYS)}")
+    return errors
+
+
+def _capture_ref_errors(i: int, key: str, val: str, seen_as: set[str]) -> list[str]:
+    if not _CAPTURE_REF.fullmatch(val):
+        return [f"step {i}: {key}={val!r} is not a valid $name capture reference"]
+    if val[1:] not in seen_as:
+        return [f"step {i}: {key}={val!r} refers to no earlier step's 'as': {val[1:]!r}"]
+    return []
+
+
+def _when_errors(i: int, when: Any, seen_as: set[str]) -> list[str]:
+    """Errors for a 'when' guard."""
+    if isinstance(when, str):
+        if not when.startswith("$"):
+            return [f"step {i}: when must be '$name' or {{'exists': locator}}, got {when!r}"]
+        return _capture_ref_errors(i, "when", when, seen_as)
+    if not isinstance(when, dict):
+        return [f"step {i}: when must be '$name' or {{'exists': locator}}, got {when!r}"]
+    errors = [
+        f"step {i}: unknown 'when' key {key!r}; allowed: {sorted(_WHEN_KEYS)}"
+        for key in sorted(set(when) - _WHEN_KEYS)
+    ]
+    if "exists" not in when:
+        errors.append(f"step {i}: when needs 'exists' (a locator)")
+    else:
+        exists = when["exists"]
+        errors.extend(_locator_errors(i, "when.exists", exists))
+        if isinstance(exists, dict):
+            for key in sorted(_LOCATOR_KEYS & set(exists)):
+                check = _STEP_VALUE_CHECKS[key]
+                if not check[0](exists[key]):
+                    errors.append(f"step {i}: when.exists.{key} must be {check[1]}")
+    timeout = when.get("timeout", WHEN_DEFAULT_TIMEOUT)
+    if not _is_num(timeout) or timeout < 0:
+        errors.append(f"step {i}: when.timeout must be a finite number >= 0, got {timeout!r}")
+    return errors
 
 
 def validate_steps(steps: list[dict]) -> list[str]:
@@ -257,7 +335,7 @@ def validate_steps(steps: list[dict]) -> list[str]:
             )
             continue
         # "as" and "verify" get their own, more specific errors below.
-        allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify", "optional"}
+        allowed = _STEP_KEYS[action] | {"action", "id", "as", "verify", "optional", "when"}
         if "verify" in step:
             allowed = allowed | {"expected"}
         for key in sorted(set(step) - allowed):
@@ -294,20 +372,7 @@ def validate_steps(steps: list[dict]) -> list[str]:
                     )
         locator = step.get("locator")
         if "locator" in step:
-            if not isinstance(locator, dict):
-                errors.append(
-                    f"step {i}: 'locator' must be an object with role/name/automation_id, "
-                    f"got {type(locator).__name__}"
-                )
-            else:
-                for key in sorted(set(locator) - _LOCATOR_KEYS):
-                    errors.append(
-                        f"step {i}: unknown locator key {key!r}; allowed: {sorted(_LOCATOR_KEYS)}"
-                    )
-                if not any(locator.get(k) for k in _LOCATOR_KEYS):
-                    errors.append(
-                        f"step {i}: 'locator' needs at least one of {sorted(_LOCATOR_KEYS)}"
-                    )
+            errors.extend(_locator_errors(i, "'locator'", locator))
         if action == "wait_for_element" and not (
             any(step.get(k) for k in _LOCATOR_KEYS)
             or (isinstance(locator, dict) and any(locator.get(k) for k in _LOCATOR_KEYS))
@@ -316,6 +381,12 @@ def validate_steps(steps: list[dict]) -> list[str]:
                 f"step {i}: action {action!r} requires a 'locator' or role/name/automation_id"
             )
         verify = step.get("verify")
+        if (
+            action == "scroll_until"
+            and step.get("dx", 0) == 0
+            and step.get("dy", 0 if "dx" in step else _SCROLL_UNTIL_DEFAULTS["dy"]) == 0
+        ):
+            errors.append(f"step {i}: scroll_until needs a non-zero 'dx' or 'dy'")
         if verify is not None and action not in _AS_CAPABLE_ACTIONS:
             errors.append(
                 f"step {i}: 'verify' is not supported for action {action!r} "
@@ -341,16 +412,13 @@ def validate_steps(steps: list[dict]) -> list[str]:
             if check is not None and not check[0](val):
                 errors.append(f"step {i}: {key} must be {check[1]}, got {val!r}")
         # Before this step's own 'as' is registered: a step cannot reference itself.
-        for key in ("ref", "parent_ref"):
+        for key in _CAPTURE_KEYS:
             val = step.get(key)
             if not (isinstance(val, str) and val.startswith("$")):
                 continue
-            if not re.fullmatch(r"\$[A-Za-z_][A-Za-z0-9_]*", val):
-                errors.append(f"step {i}: {key}={val!r} is not a valid $name capture reference")
-            elif val[1:] not in seen_as:
-                errors.append(
-                    f"step {i}: {key}={val!r} refers to no earlier step's 'as': {val[1:]!r}"
-                )
+            errors.extend(_capture_ref_errors(i, key, val, seen_as))
+        if "when" in step:
+            errors.extend(_when_errors(i, step["when"], seen_as))
         as_name = step.get("as")
         if as_name is not None:
             if not isinstance(as_name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", as_name):
@@ -412,7 +480,9 @@ def _recovery_hint(results: list[dict], status: str) -> str:
     completed_effects = [
         r for r in results if r.get("has_side_effects") and r["status"] == "success"
     ]
-    skipped_steps = [r for r in results if r["status"] == "skipped"]
+    skipped_steps = [
+        r for r in results if r["status"] == "skipped" and r.get("reason") not in _GUARD_SKIPS
+    ]
 
     if status == "aborted":
         timed_out = any(r.get("reason") == "batch_timeout" for r in results)
@@ -445,6 +515,15 @@ def _recovery_hint(results: list[dict], status: str) -> str:
             parts.append(
                 f"{desc} failed ({code}), but its action may already have taken effect,"
                 " so observe before retrying it"
+            )
+        elif first.get("when", {}).get("met") is None and "when" in first:
+            parts.append(
+                f"{desc} failed ({code}) evaluating its 'when' guard, before its action was sent"
+            )
+        elif first.get("scrolls"):
+            parts.append(
+                f"{desc} failed ({code}) after scrolling {first['scrolls']} time(s):"
+                " the view has moved, so observe before resuming"
             )
         elif code in _NOT_DISPATCHED_CODES:
             parts.append(f"{desc} failed ({code}) before its action was sent")
@@ -536,9 +615,15 @@ def run_batch(
         output. ``verify: "focus"`` (click_element only) checks that
         keyboard focus landed on the clicked element or a descendant —
         the cheap guard against typing into the wrong field.
-      - ``as``: optional name (element actions and wait_for_element
-        only) — capture the produced element's ref so later steps can
-        reference it as ``"$name"``
+      - ``as``: optional name (element actions, wait_for_element and
+        scroll_until only) — capture the produced element's ref so later
+        steps can reference it as ``"$name"``
+      - ``when``: optional guard — ``{"exists": locator, "timeout": s}``
+        (poll up to ``s``, default 0.5) or ``"$name"`` (that capture
+        exists). If unmet, the step is ``skipped`` with ``reason``
+        ``condition_not_met``. A step whose ``ref``/``parent_ref``/
+        ``container`` names a capture whose step was skipped or
+        ``optional_failed`` is skipped with ``capture_unavailable``.
 
     Batch-level parameters:
       - ``auto_verify``: when True, element actions without an explicit
@@ -596,13 +681,20 @@ def run_batch(
     verify_state (``ref``, ``state``),
     verify_visible (``ref``)
 
+    **Search actions**:
+    scroll_until (``locator``; optional ``container`` ref, ``dx``, ``dy``
+    (default -3, down; 0 when only ``dx`` is given), ``max_scrolls`` (20), ``settle`` (0.2s),
+    ``timeout`` (10s)) — scrolls until the locator matches; returns
+    ``element`` and ``scrolls``, ``end_reached`` when the list stopped moving
+
     ``on_error`` controls what happens when a step fails:
     - ``stop`` (default): stop executing; overall status ``failed``
     - ``continue``: continue executing remaining steps
     - ``abort``: stop executing; overall status ``aborted``
 
     Every step in ``steps`` gets a result: steps not run are ``skipped`` with
-    ``reason`` ``previous_step_failed`` or ``batch_timeout``.
+    ``reason`` ``previous_step_failed``, ``batch_timeout``,
+    ``condition_not_met`` or ``capture_unavailable``.
 
     ``step_timeout`` (default 10s) and ``batch_timeout`` (default 60s)
     bound worst-case execution time. Both are soft: waits are cut to the
@@ -725,7 +817,7 @@ def run_batch(
     try:
         for step in steps:
             if isinstance(step, dict):
-                for key in ("ref", "parent_ref"):
+                for key in _CAPTURE_KEYS:
                     pin_ref(step.get(key))
 
         results: list[dict] = []
@@ -733,6 +825,8 @@ def run_batch(
         aborted = False
         skip_reason: str | None = None
         batch_deadline = time.monotonic() + batch_timeout
+        # 'as' names that produced no element (skipped or optional_failed).
+        absent: dict[str, int] = {}
         for i, step in enumerate(steps):
             window._desktop.check_cancelled()
             if skip_reason:
@@ -764,8 +858,49 @@ def run_batch(
                 skip_reason = "batch_timeout"
                 continue
 
+            ctx["batch_deadline"] = batch_deadline
+            guard: dict | None = None
+            skip = run._dependency_skip(step, absent)
+            if skip is None:
+                try:
+                    guard = run._check_when(step, ctx)
+                except OperationCancelled:
+                    raise
+                except Exception as exc:
+                    guard = {"met": False, "error": exc}
+                if guard is not None and guard["met"] is False and "error" not in guard:
+                    skip = {"reason": "condition_not_met", "when": guard}
+            if skip is not None:
+                if step.get("as"):
+                    absent[step["as"]] = i
+                results.append(
+                    {
+                        "step": i,
+                        "id": step.get("id"),
+                        "action": step.get("action", ""),
+                        "status": "skipped",
+                        **skip,
+                        "has_side_effects": False,
+                    }
+                )
+                continue
+
             step, sub_error = run._substitute_captures(step, ctx["captured"])
-            if sub_error:
+            if guard is not None and "error" in guard:
+                # The guard could not be evaluated.
+                exc = guard.pop("error")
+                result = {
+                    "step": i,
+                    "id": step.get("id"),
+                    "action": step.get("action", ""),
+                    "status": "failed",
+                    "action_ok": False,
+                    "has_side_effects": False,
+                    "error": f"when: {exc}",
+                    "error_code": error_code(exc),
+                    "when": {"met": None, "detail": "the guard could not be evaluated"},
+                }
+            elif sub_error:
                 result = {
                     "step": i,
                     "id": step.get("id") if isinstance(step, dict) else None,
@@ -776,15 +911,18 @@ def run_batch(
                     "error": sub_error,
                     "error_code": "invalid_argument",
                 }
+                if guard is not None:
+                    result["when"] = guard
             else:
                 step_start = time.monotonic()
                 ctx["step_deadline"] = step_start + step_timeout
-                ctx["batch_deadline"] = batch_deadline
                 result = run._execute_batch_step(i, step, ctx)
+                if guard is not None:
+                    result["when"] = guard
                 activate_elapsed = ctx.pop("activate_elapsed", 0.0)
                 if (
                     result["status"] == "success"
-                    and step.get("action", "") not in _BATCH_WAIT_ACTIONS
+                    and step.get("action", "") not in _BATCH_BOUNDED_ACTIONS
                     and time.monotonic() - step_start - activate_elapsed > step_timeout
                 ):
                     # The action already happened; failing it would stop the batch wrongly.
@@ -795,6 +933,8 @@ def run_batch(
                 and result["status"] in ("failed", "verification_failed")
             ):
                 result["status"] = "optional_failed"
+                if step.get("as") and step["as"] not in ctx["captured"]:
+                    absent[step["as"]] = i
             results.append(result)
             if result["status"] not in ("success", "optional_failed"):
                 failed += 1
@@ -844,7 +984,7 @@ class _BatchRun:
         if not isinstance(step, dict):
             return step, None
         out = step
-        for key in ("ref", "parent_ref"):
+        for key in _CAPTURE_KEYS:
             val = step.get(key)
             if isinstance(val, str) and val.startswith("$"):
                 ref = captured.get(val[1:])
@@ -856,6 +996,69 @@ class _BatchRun:
                     out = dict(step)
                 out[key] = ref
         return out, None
+
+    @staticmethod
+    def _dependency_skip(step: dict, absent: dict[str, int]) -> dict | None:
+        """Skip info when *step* uses a ``$name`` that produced no element."""
+        for key in _CAPTURE_KEYS:
+            val = step.get(key)
+            if isinstance(val, str) and val.startswith("$") and val[1:] in absent:
+                return {
+                    "reason": "capture_unavailable",
+                    "detail": f"{key}={val!r}: step {absent[val[1:]]} produced no element "
+                    "(skipped or optional_failed)",
+                }
+        return None
+
+    def _check_when(self, step: dict, ctx: dict) -> dict | None:
+        """Evaluate the step's ``when`` guard (None if it has none); registers nothing.
+
+        Unmet means absent: a search that kept failing or hit its cap raises.
+        """
+        when = step.get("when")
+        if when is None:
+            return None
+        if isinstance(when, str):
+            if when[1:] in ctx["captured"]:
+                return {"met": True}
+            return {"met": False, "detail": f"{when} was not captured"}
+        loc = when["exists"]
+        role, name, aid = loc.get("role"), loc.get("name"), loc.get("automation_id")
+        timeout = when.get("timeout", WHEN_DEFAULT_TIMEOUT)
+        deadline = ctx.get("batch_deadline")
+        if deadline is not None:
+            timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+        started = time.monotonic()
+        limit = started + timeout
+        while True:
+            last_error: ProviderError | None = None
+            capped = False
+            try:
+                _raw, pool, capped = self.w._search_capped(
+                    role, name, aid, None, DEEP_MAX_DEPTH, DEEP_MAX_ELEMENTS, True
+                )
+                met = bool(Locator(pool).find(role=role, name=name, automation_id=aid))
+            except (WindowNotFoundError, SearchCapError):
+                raise  # retrying can't help
+            except ProviderError as exc:  # maybe transient: retry
+                last_error, met = exc, False
+            if met or time.monotonic() >= limit:
+                break
+            self.w._desktop._pause(0.1)
+        info: dict[str, Any] = {
+            "met": met,
+            "waited_ms": round((time.monotonic() - started) * 1000, 1),
+        }
+        if not met:
+            if last_error is not None:
+                raise last_error
+            if capped:
+                raise SearchCapError(
+                    f"search for {loc} hit its cap ({DEEP_MAX_ELEMENTS} elements): "
+                    "absence not proven, so the guard cannot decide"
+                )
+            info["detail"] = f"no element matched {loc} within {round(timeout, 3)}s"
+        return info
 
     def _resolve_batch_ref(self, step: dict, action: str, ctx: dict | None = None) -> ElementHandle:
         """Resolve a ref or locator to an ElementHandle for batch steps.
@@ -1024,6 +1227,176 @@ class _BatchRun:
         ctx["capture_fn"](fresh=True)
         return True
 
+    def _ensure_input_target(self, result: dict, ctx: dict) -> None:
+        """Apply the batch focus policy before raw input; records ``delivered_to``."""
+        desktop = self.w._desktop
+        if ctx["focus_policy"] != "ignore":
+
+            def on_target(win: Window | None) -> bool:
+                return desktop.receives_input_for(self.w.window_id, win and win.window_id)
+
+            active = desktop.get_active_window()
+            if not on_target(active) and ctx["focus_policy"] == "require":
+                raise NotForegroundError(
+                    "input would be delivered to "
+                    f"{active.title if active else 'no active window'!r}, "
+                    f"not this window ({self.w.title!r}); focus_policy='require' "
+                    "does not activate it"
+                )
+            if not on_target(active):
+                activate_start = time.monotonic()
+                act_result = self.w.activate()
+                ctx["activate_elapsed"] = time.monotonic() - activate_start
+                active = desktop.get_active_window()
+                if not on_target(active):
+                    raise NotForegroundError(
+                        "input would be delivered to "
+                        f"{active.title if active else 'no active window'!r}, "
+                        f"not this window ({self.w.title!r}); auto-activate "
+                        f"failed (attempts={act_result['attempts']}, "
+                        f"foreground={act_result.get('foreground')}); "
+                        "set focus_policy='ignore' to bypass"
+                    )
+                result["auto_activated"] = True
+        result["delivered_to"] = desktop.focus_snapshot()
+
+    def _scroll_until(self, step: dict, result: dict, ctx: dict) -> None:
+        """Wheel-scroll ``container`` (default: the window) until ``locator`` matches.
+
+        Stops at ``max_scrolls``, the deadlines, or the list end (two scrolls
+        with pixels and tree unchanged). View-only: no side effects.
+        """
+        opts = {**_SCROLL_UNTIL_DEFAULTS, **step}
+        if "dx" in step and "dy" not in step:
+            opts["dy"] = 0  # horizontal only
+        loc = step["locator"]
+        role, name, aid = loc.get("role"), loc.get("name"), loc.get("automation_id")
+        desktop = self.w._desktop
+        started = time.monotonic()
+        limit = started + opts["timeout"]
+        for deadline in (ctx.get("step_deadline"), ctx.get("batch_deadline")):
+            if deadline is not None:
+                limit = min(limit, deadline)
+        depth = step.get("max_depth", DEEP_MAX_DEPTH)
+        budget = step.get("max_elements", DEEP_MAX_ELEMENTS)
+
+        capped = False
+
+        def probe() -> Element | None:
+            nonlocal capped
+            raw, pool, capped = self.w._search_capped(role, name, aid, None, depth, budget, True)
+            els = Locator(pool).find(role=role, name=name, automation_id=aid)
+            if len(els) > 1:
+                raise LookupError(
+                    f"Ambiguous locator: {len(els)} elements match "
+                    f"role={role!r} name={name!r} automation_id={aid!r}"
+                )
+            if els:
+                self.w._state.new_snapshot(self.w.window_id, raw)
+                return els[0]
+            return None
+
+        def area():
+            container = step.get("container")
+            if container:
+                live = ElementHandle(self.w, self.w._state.get_element(container))._resolved()
+                rect = live.rect
+            else:
+                live, rect = None, self.w.info().rect
+            if rect.width <= 0 or rect.height <= 0:
+                raise ProviderError(f"scroll area has no size: {rect}")
+            return live, rect
+
+        def fingerprint(rect) -> bytes:
+            return desktop.screenshot(rect, max_width=160).png_bytes
+
+        def tree_signature(container: Element | None) -> tuple | None:
+            """The container's rows (else the window tree); None if unreadable."""
+            provider = self.w._provider
+            try:
+                if container is not None:
+                    with contextlib.suppress(NotImplementedError):
+                        kids = provider.get_children(container, limit=DEEP_MAX_ELEMENTS)
+                        return tuple((k.identity, k.rect, k.offscreen) for k in kids)
+                cap = provider.capture_tree(self.w.window_id, max_depth=8, max_elements=500)
+            except WindowNotFoundError:
+                raise
+            except ProviderError:
+                return None
+            return tuple((e.identity, e.rect) for e in cap.elements)
+
+        scrolls = unchanged = 0
+        rect = last = last_tree = container_el = None
+
+        def give_up(exc: ProviderError) -> ProviderError:
+            result["scrolls"] = scrolls
+            if capped:  # absence not proven
+                return SearchCapError(
+                    f"{exc}; the last search hit its cap, so the element may exist: "
+                    "narrow the locator or raise max_elements"
+                )
+            return exc
+
+        found = probe()
+        while found is None:
+            if scrolls >= opts["max_scrolls"]:
+                raise give_up(
+                    ElementNotFoundError(
+                        f"{role}/{name!r} not found after max_scrolls={scrolls} scrolls"
+                    )
+                )
+            if unchanged >= 2:
+                result["end_reached"] = not capped
+                raise give_up(
+                    ElementNotFoundError(
+                        f"{role}/{name!r} not found: reached the end after {scrolls} scrolls"
+                    )
+                )
+            if time.monotonic() >= limit:
+                allowed = round(limit - started, 3)
+                raise give_up(
+                    WaitTimeout(f"{role}/{name!r} not found within {allowed}s ({scrolls} scrolls)")
+                )
+            if rect is None:
+                # Activation may move the window: read the rect after it.
+                self._ensure_input_target(result, ctx)
+                container_el, rect = area()
+                last = fingerprint(rect)
+                last_tree = tree_signature(container_el)
+            center = rect.center
+            desktop.scroll(
+                center.x,
+                center.y,
+                dx=opts.get("dx", 0),
+                dy=opts["dy"],
+                method=opts.get("method", "input"),
+            )
+            scrolls += 1
+            result["scrolls"] = scrolls  # kept if a later read fails
+            # The cached tree shows the old rows.
+            ctx["cache"]["elements"] = None
+            ctx["cache"]["snapshot"] = None
+            desktop._pause(opts["settle"])
+            now = fingerprint(rect)
+            if now == last:
+                # Pixels may never change (no capture permission, covered
+                # window), so the tree must agree from the second still frame.
+                tree = tree_signature(container_el)
+                if last_tree is None or tree is None or tree == last_tree:
+                    unchanged += 1
+                else:
+                    unchanged = 0
+                last_tree = tree
+            else:
+                unchanged, last_tree = 0, None
+            last = now
+            found = probe()
+        result["scrolls"] = scrolls
+        handle = ElementHandle(self.w, found, capture=ctx.get("capture_fn"))
+        self.w._scroll_if_offscreen(handle, found, "scroll_until", result)
+        result["_handle"] = handle
+        result["element"] = handle.element.to_dict()
+
     def _execute_batch_step(self, i: int, step: dict, ctx: dict) -> dict:
         """Execute a single batch step and return its result dict."""
         action = step.get("action", "")
@@ -1115,7 +1488,9 @@ class _BatchRun:
 
     def _run_batch_action(self, action: str, step: dict, result: dict, ctx: dict) -> None:
         """Dispatch a single batch action. May set keys on result."""
-        if action in _BATCH_ELEMENT_ACTIONS:
+        if action == "scroll_until":
+            self._scroll_until(step, result, ctx)
+        elif action in _BATCH_ELEMENT_ACTIONS:
             handle, live = self._actionable(step, action, ctx, result)
             result["_handle"] = handle
             if result.get("auto_scrolled"):
@@ -1145,35 +1520,7 @@ class _BatchRun:
                 handle.scroll_into_view(resolved=live)
         elif action in _BATCH_INPUT_ACTIONS:
             desktop = self.w._desktop
-            if ctx["focus_policy"] != "ignore":
-
-                def on_target(win: Window | None) -> bool:
-                    return desktop.receives_input_for(self.w.window_id, win and win.window_id)
-
-                active = desktop.get_active_window()
-                if not on_target(active) and ctx["focus_policy"] == "require":
-                    raise NotForegroundError(
-                        "input would be delivered to "
-                        f"{active.title if active else 'no active window'!r}, "
-                        f"not this window ({self.w.title!r}); focus_policy='require' "
-                        "does not activate it"
-                    )
-                if not on_target(active):
-                    activate_start = time.monotonic()
-                    act_result = self.w.activate()
-                    ctx["activate_elapsed"] = time.monotonic() - activate_start
-                    active = desktop.get_active_window()
-                    if not on_target(active):
-                        raise NotForegroundError(
-                            "input would be delivered to "
-                            f"{active.title if active else 'no active window'!r}, "
-                            f"not this window ({self.w.title!r}); auto-activate "
-                            f"failed (attempts={act_result['attempts']}, "
-                            f"foreground={act_result.get('foreground')}); "
-                            "set focus_policy='ignore' to bypass"
-                        )
-                    result["auto_activated"] = True
-            result["delivered_to"] = desktop.focus_snapshot()
+            self._ensure_input_target(result, ctx)
             method = step.get("method", "input")
             # From here on input may reach the app: a later failure can leave
             # it partly delivered (a typed line and its Enter, a pressed key).

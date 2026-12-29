@@ -1,12 +1,14 @@
 ---
 name: python-computer-use
-description: 'Windows desktop automation through the python-computer-use MCP server. Use to drive native apps and desktop UIs: inspect accessibility trees and screenshots, act on controls, run multi-step batches, wait for UI conditions, and verify results.'
+description: 'Windows and macOS desktop automation through the python-computer-use MCP server. Use to drive native apps and desktop UIs: inspect accessibility trees and screenshots, act on controls, run multi-step batches, wait for UI conditions, and verify results.'
 license: MIT
 ---
 
 # Python Computer Use
 
-Drive Windows apps using UI Automation (UIA) and screenshots.
+Drive Windows and macOS apps through the accessibility tree (UI Automation
+on Windows, the Accessibility API on macOS) and screenshots. On macOS the
+host app needs Accessibility permission, or every tool fails `unavailable`.
 
 Prefer element actions (refs or locators) when the accessibility tree exposes the required controls. Use screenshots when visual appearance, layout, spatial relationships, or information unavailable in the tree matters. Use coordinates when interaction requires visual targeting.
 
@@ -36,7 +38,7 @@ Prefer element actions (refs or locators) when the accessibility tree exposes th
 ### observe
 
 Use the tree (`find` to locate, `tree` to read) for controls; use a
-screenshot for appearance, layout, or anything UIA doesn't expose.
+screenshot for appearance, layout, or anything the tree doesn't expose.
 Combine them when both matter.
 
 - `tree` (default): pruned tree (depth 8, 500 elements) with
@@ -57,11 +59,11 @@ Combine them when both matter.
   (`left`/`top`/`width`/`height`). Desktop and window shots are capped at
   1600px wide; regions stay at full resolution, so crop to read small
   text. `image_format` `png`/`jpeg`, `quality`.
-- Coordinates are physical screen pixels (negative left of the primary
-  monitor). To click what you see in a screenshot, pass its image
-  pixels with `coordinate_space="image"` and the screenshot's `image_id`
-  (from its metadata); the response reports the `desktop_coordinates`
-  it used.
+- Coordinates are physical screen pixels on Windows and points on macOS
+  (negative left of the primary monitor). To click what you see in a
+  screenshot, pass its image pixels with `coordinate_space="image"` and
+  the screenshot's `image_id` (from its metadata); the response reports
+  the `desktop_coordinates` it used.
 
 ### act
 
@@ -79,7 +81,8 @@ view:
 | `get_value` | returns `value` |
 
 Input actions go to the focused window: `type_text`, `keypress`
-(`enter`, `backspace`, `ctrl+s`, `ctrl++`, `win+d`, `f5`, `num5`, ...),
+(`enter`, `backspace`, `ctrl+s`, `ctrl++`, `win+d`, `f5`, `num5`, ...;
+on macOS use `cmd+s`, `cmd+l`; `win` is Command),
 `hotkey` (`keys` list), `click` / `double_click` / `right_click` (`x`, `y`),
 `scroll` (`x`, `y`, `dy` > 0 up), `drag` (`start_x`/`start_y` →
 `end_x`/`end_y`).
@@ -113,7 +116,8 @@ JSON array:
 - **Steps.** Every `act` action, `wait_for_element` / `_hidden` /
   `_enabled` / `_state` / `_state_change` / `_value` / `_stable` /
   `_active`, `verify_value` / `_state` / `_visible`, `screenshot`,
-  `observe`. Unknown step keys fail validation, so nothing runs.
+  `observe`, `scroll_until`. Unknown step keys fail validation, so
+  nothing runs.
 - **Targeting.** `ref`, or a `locator` (`role` / `name` /
   `automation_id`, exact and unique) resolved when the step runs.
   Locators need no prior `observe` and keep working after re-renders.
@@ -121,21 +125,38 @@ JSON array:
   (`auto_wait`, 5s; per step `timeout`) and scroll it into view, so a
   `wait_for_element` before them is rarely needed.
   For UI that appears mid-batch, name it with `as` (element actions,
-  `wait_for_element`) and use `ref: "$name"` later.
+  `wait_for_element`, `scroll_until`) and use `ref: "$name"` later.
 - **Check each effect in the batch.** `set_value` + `verify: "value"`;
   `click_element` + a wait for its effect. `type_text` steps read back
   like `act`. A failed check stops the batch before later steps run on
   the wrong state. `auto_verify: true` gives every element action the
   `act` check.
 - **Step options.**
-  - `verify` on element actions and `wait_for_element`: `value` /
-    `state` / `visible`, with the value or state name in `expected`.
+  - `verify` on element actions, `wait_for_element` and `scroll_until`:
+    `value` / `state` / `visible`, with the value or state name in
+    `expected`.
   - `timeout` / `interval` on waits; `settle` on `wait_for_stable`.
   - `id`: echoed in the result.
   - `optional: true`: a failure becomes `optional_failed` and the batch
-    goes on. Use it with `timeout: 0` for dialogs that only sometimes
-    appear.
+    goes on.
+  - `when`: run the step only if the condition holds; otherwise it is
+    `skipped` (`condition_not_met`), not failed. Use it for UI that only
+    sometimes appears: `"when": {"exists": {"role": "button", "name":
+    "Replace"}, "timeout": 0.5}` (the default) waits up to 0.5s; the
+    step's own `timeout` is separate. `"when": "$name"` needs that
+    capture. Steps using a `$name` whose step was skipped or
+    `optional_failed` are skipped too (`capture_unavailable`). A guard
+    that can't decide (search errors, `search_cap`) fails the step.
   - `format: "outline"` / `interactive_only` on `observe`.
+- **Long lists.** `scroll_until` scrolls until `locator` matches, for
+  virtualized lists whose far rows don't exist yet:
+  `{"action": "scroll_until", "container": "e12", "locator": {"role":
+  "listitem", "name": "Invoice 0412"}, "as": "row"}`. `container`: the
+  list's ref (default: the window). `dy` (-3 = down; 0 if only `dx` is
+  given), `max_scrolls` (20), `settle` (0.2s), `timeout` (10s). Fails
+  `not_found` at the list end (`end_reached`); returns `scrolls`. No side
+  effects, but the view has moved even if it fails: take x/y from a fresh
+  screenshot.
 - **Batch options.**
   - `step_timeout` (10s), `batch_timeout` (60s; raise for long batches).
   - `on_error`: `stop` (default), `abort` (status `aborted`), or
@@ -174,7 +195,7 @@ JSON array:
 
 ## Patterns
 
-**Refs** reuse cached UIA references from their snapshot instead
+**Refs** reuse cached accessibility references from their snapshot instead
 of re-walking the tree. They go stale when the element is removed
 or the UI changes: re-observe and use fresh refs. Use `locator`
 steps for elements that come and go.
@@ -211,8 +232,9 @@ and end with `Next:`, the suggested recovery.
 - `stale_ref` → re-observe; never retry the old ref.
 - `ambiguous` → several identical controls: re-observe and use the ref
   of the one you mean, or add `automation_id` to the locator.
-- `search_cap` → the element is too deep to act on by ref: use the
-  keyboard, or `click` at the center of its `rect`.
+- `search_cap` → the search was cut off, so the element may exist. On
+  an action by ref: use the keyboard, or `click` at the center of its
+  `rect`. On a `when` guard or `scroll_until`: narrow the locator.
 - `not_foreground` → read `foreground`, re-activate the target.
 - `outcome_unknown` → the action was issued but errored on return, so it may
   have happened: observe first; never repeat it blindly.

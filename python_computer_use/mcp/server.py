@@ -886,9 +886,11 @@ def build_server() -> MCPServer:
     @server.tool(
         description=(
             "Run known steps in one call. steps = JSON array of {action, ...params}; unknown keys fail validation before anything runs.\n"
-            "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible.\n"
+            "Actions: the act actions, wait_for_element/hidden/enabled/state/state_change/value/stable/active, screenshot, observe, verify_value/state/visible, scroll_until.\n"
             "- Element steps take ref or locator {role, name, automation_id} and wait up to auto_wait (5s; per step: timeout) for the target to exist and be enabled; offscreen targets are scrolled into view.\n"
             "- optional: true = a failure is reported as optional_failed and does not stop the batch.\n"
+            "- when: {exists: locator, timeout: 0.5} or '$name' runs the step only if the element appears / the capture exists; otherwise it is skipped (reason condition_not_met), not failed. Steps using a '$name' whose step was skipped or optional_failed are skipped (capture_unavailable).\n"
+            "- scroll_until: locator, container (ref; default the window), dy (-3; <0 = down; 0 if only dx is given), dx, max_scrolls (20), settle (0.2s), timeout (10s). Scrolls until the locator matches (for virtualized lists); stops at the list end. Returns element, scrolls; supports 'as'.\n"
             "- observe steps take format ('outline' is ~4x smaller) and interactive_only.\n"
             "- 'as': 'name' captures a step's element; later steps use ref '$name'.\n"
             "- Mouse steps take coordinate_space='image' + image_id like act; the step result reports desktop_coordinates. The image must come from an earlier call, not a screenshot step in this batch.\n"
