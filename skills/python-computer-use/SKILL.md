@@ -204,8 +204,17 @@ of re-walking the tree. They go stale when the element is removed
 or the UI changes: re-observe and use fresh refs. Use `locator`
 steps for elements that come and go.
 
-**Owner-drawn UI** (no useful tree): screenshot → `click` at image
-pixels (`coordinate_space="image"`) → `type_text` → screenshot to confirm.
+**Clicking by coordinates** (owner-drawn UI, nothing usable in the tree):
+1. Prefer the tree: if `find` returns the control, use `click_element`
+   or the center of its `rect`.
+2. Otherwise, for small or closely spaced targets, take a
+   `screenshot_region` around the target; full shots are downscaled.
+3. Find the target's edges and its neighbors; click well inside it,
+   near the center, away from adjacent controls, using that region's
+   `image_id` with `coordinate_space="image"`.
+4. If you still can't tell the target from its neighbors, don't guess:
+   capture a tighter region or look for it in the tree.
+5. Afterwards, screenshot the region or `verify` to confirm the result.
 
 **Offscreen elements** (`offscreen: true`): `scroll_into_view` first;
 if the element has no scroll support, `scroll` its container.
